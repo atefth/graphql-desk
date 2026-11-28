@@ -27,6 +27,7 @@ from graphql_desk.source_graph import (
     ProjectBindings,
     resolve_project,
 )
+from graphql_desk.validation import validate_document
 
 
 class FactoryGenerationTests(unittest.TestCase):
@@ -134,6 +135,33 @@ if TYPE_CHECKING:
         )
         self.assertEqual(index.diagnostics, ())
         return config, contexts, modules, index
+
+    def test_schema_validation_runs_once_per_factory_document(self) -> None:
+        config, contexts, modules, index = self.multi_schema()
+        with (
+            patch(
+                "graphql_desk.document_validation.validate_document",
+                wraps=validate_document,
+            ) as check_original,
+            patch(
+                "graphql_desk.operation_types.validate_document",
+                wraps=validate_document,
+            ) as check_render,
+        ):
+            actual = generate_project_factory_artifacts(
+                config, contexts, index, modules=modules, project_id="p"
+            )
+        self.assertEqual(actual.diagnostics, ())
+        self.assertEqual(check_original.call_count, len(index.documents))
+        check_render.assert_not_called()
+        with patch(
+            "graphql_desk.document_validation.RegisteredDocumentValidator.covers",
+            return_value=False,
+        ):
+            revalidated = generate_project_factory_artifacts(
+                config, contexts, index, modules=modules, project_id="p"
+            )
+        self.assertEqual(actual, revalidated)
 
     def test_project_assembly_merges_source_aliases_and_isolates_schema_files(
         self,

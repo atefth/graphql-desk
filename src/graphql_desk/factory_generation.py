@@ -1085,6 +1085,7 @@ def _generate_factory_artifacts(
                         fragment_index=index,
                         fixture_input=True,
                         _shared_schema=shared_schema,
+                        _validation=validate_originals,
                     )
                     helpers = render_fragment_helpers(
                         reader, name=name, identity_name=name + "Identity"
@@ -1133,6 +1134,7 @@ def _generate_factory_artifacts(
                         fragment_index=index,
                         fixture_input=True,
                         _shared_schema=shared_schema,
+                        _validation=validate_originals,
                     )
                 fixture_name = name + "ResultFixtureInput"
                 unsafe_helper = render_unsafe_result_helper(

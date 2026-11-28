@@ -35,6 +35,7 @@ from graphql import (
 )
 
 from .config import ScalarMapping
+from .document_validation import RegisteredDocumentValidator
 from .fragment_refs import fragment_identity_key
 from .fragments import FragmentIndex, IndexedDocument, SchemaContext
 from .schema_types import mapped_type_declarations, render_schema_types
@@ -149,6 +150,7 @@ def _render_operation_types(
     reader_branches: list[FragmentReaderBranch] | None = None,
     fixture_input: bool = False,
     _shared_schema: bool = False,
+    _validated: bool = False,
 ) -> str:
     """Render validated operation declarations, rejecting unsupported semantics.
 
@@ -181,9 +183,12 @@ def _render_operation_types(
         document,
         _SupportedSyntax(disable_masking=disable_masking or fragment_keys is not None),
     )
-    errors = validate_document(schema, document, client_directives=client_directives)
-    if errors:
-        raise ValueError("; ".join(error.message for error in errors))
+    if not _validated:
+        errors = validate_document(
+            schema, document, client_directives=client_directives
+        )
+        if errors:
+            raise ValueError("; ".join(error.message for error in errors))
     fragments = {
         definition.name.value: definition
         for definition in document.definitions
@@ -902,6 +907,7 @@ def render_indexed_operation_types(
     fixture_input: bool = False,
     _shared_schema: bool = False,
     unmasked_fragments: frozenset[str] = frozenset(),
+    _validation: RegisteredDocumentValidator | None = None,
 ) -> str:
     """Render trusted index facts with their selected operation and context.
 
@@ -937,6 +943,8 @@ def render_indexed_operation_types(
         unmasked_fragments=unmasked_fragments,
         fixture_input=fixture_input,
         _shared_schema=_shared_schema,
+        _validated=_validation is not None
+        and _validation.covers(context, document, client_directives),
     )
 
 
@@ -995,6 +1003,7 @@ def render_indexed_fragment_reader_types(
     fragment_index: FragmentIndex | None = None,
     fixture_input: bool = False,
     _shared_schema: bool = False,
+    _validation: RegisteredDocumentValidator | None = None,
 ) -> FragmentReaderTypes:
     """Render mutable fragment results and readonly reader input projections."""
     keys = _indexed_fragment_keys(context, document, fragment_index, disable_masking)
@@ -1024,6 +1033,8 @@ def render_indexed_fragment_reader_types(
         reader_branches=branches,
         fixture_input=fixture_input,
         _shared_schema=_shared_schema,
+        _validated=_validation is not None
+        and _validation.covers(context, document, client_directives),
     )
     return FragmentReaderTypes(
         text, name + "ResultInput", name + "Result", tuple(branches)
