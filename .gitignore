@@ -23,4 +23,7 @@ editor/test/discovery.host.cjs
 editor/test/featureFixtures.cjs
 editor/test/crashDuringGeneration.cjs
 editor/test/projectConfigDriver/extension.cjs
+editor/test/doctor.test.cjs
+editor/test/highlighting.test.cjs
+editor/test/minimatchCompatibility.test.cjs
 tests/host-temp/
