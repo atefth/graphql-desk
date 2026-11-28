@@ -792,7 +792,9 @@ test("analysis artifacts validate operation provenance at the worker boundary", 
   const packed = packOperationRows([record]);
   const wrongRef = { ...packed, rows: [{ ...packed.rows[0], schema_dependencies: [99] }] };
   const packedWrongProject = packOperationRows([malformed[3]]);
-  for (const reply of [valid, wrap(packed), wrap(wrongRef), wrap(packedWrongProject),
+  const mixed = { ...valid, projects: [project, { project: "q", generated_package: "other",
+    files: [], diagnostics: [], provenance: packOperationRows([]) }] };
+  for (const reply of [valid, wrap(packed), wrap(wrongRef), wrap(packedWrongProject), mixed,
     ...malformed.map(provenance => wrap([provenance]))]) {
     const fake = fakeSpawn(child => child.stdout.write(JSON.stringify(reply) + "\n"));
     const { worker, workspace } = setup(t, fake);

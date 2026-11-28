@@ -3,7 +3,7 @@ const { spawn: spawnProcess }: typeof import("node:child_process") = require("no
 const { createHash }: typeof import("node:crypto") = require("node:crypto");
 import os = require("node:os");
 import path = require("node:path");
-import { MAX_PROVENANCE_REFERENCES, unpackOperationRows } from "./operationProvenance";
+import { MAX_OPERATION_ROWS, operationProvenanceBudget, unpackOperationRows } from "./operationProvenance";
 const { TextDecoder }: typeof import("node:util") = require("node:util");
 const { gunzipSync }: typeof import("node:zlib") = require("node:zlib");
 const { MAX_OPERATION_MANIFEST_BYTES, validOperationManifest }: typeof import("./analysisGenerations") = require("./analysisGenerations");
@@ -301,8 +301,10 @@ function validReply(reply: unknown, request: WorkerRequest) {
   }
   if (request.op === "artifacts") {
     if (keys(reply, ["ok", "id", "current"])) return string(reply.id) && reply.id === request.id && reply.current === false;
-    const provenanceBudget = { remainingReferences: MAX_PROVENANCE_REFERENCES };
+    const provenanceBudget = operationProvenanceBudget();
     let provenanceBytes = MAX_OPERATION_MANIFEST_BYTES;
+    let packedRows = 0;
+    let compactReply: boolean | undefined;
     const identifier = (value: unknown): value is string => typeof value === "string" && /^[\p{ID_Start}_][\p{ID_Continue}_]*$/u.test(value);
     const span = (value: unknown): value is Span => keys(value, ["start", "end"]) && Number.isSafeInteger(value.start) && value.start >= 0 && Number.isSafeInteger(value.end) && value.end >= value.start;
     const module = (value: unknown): value is ModuleIdentity => keys(value, ["project", "module", "uri", "version"]) && [value.project, value.module, value.uri].every(string) && Number.isSafeInteger(value.version) && value.version >= 0;
@@ -338,12 +340,17 @@ function validReply(reply: unknown, request: WorkerRequest) {
           return previous.kind < item.kind || previous.kind === item.kind && previous.name < item.name;
         }));
     const validProvenance = (project: { project: string; generated_package: string; provenance: unknown; files: Array<{ relative_path: string }> }) => {
-      if (!Array.isArray(project.provenance)) {
+      const compact = !Array.isArray(project.provenance);
+      if (compactReply !== undefined && compactReply !== compact) return false;
+      compactReply = compact;
+      if (compact) {
         const json = JSON.stringify(project.provenance);
         if (!json) return false;
         provenanceBytes -= Buffer.byteLength(json, "utf8");
         if (provenanceBytes < 0) return false;
-        project.provenance = unpackOperationRows(project.provenance, provenanceBudget);
+        const rows = unpackOperationRows(project.provenance, provenanceBudget);
+        if (!rows || (packedRows += rows.length) > MAX_OPERATION_ROWS) return false;
+        project.provenance = rows;
       }
       if (!Array.isArray(project.provenance) || !project.provenance.every(provenance)) return false;
       const prefix = `${project.generated_package.replaceAll(".", "/")}/`;
