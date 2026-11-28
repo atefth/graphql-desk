@@ -1025,7 +1025,7 @@ test("owner replacement requires an explicit lifecycle guard before setup", asyn
   assert.deepEqual(fs.readdirSync(f.root), ["pyrightconfig.json"]);
 });
 
-function activateConfigExtension(t, f, state) {
+function activateConfigExtension(t, f, state, { realPublisher = false } = {}) {
   const Module = require("node:module");
   const filename = require.resolve("../src/extension");
   const cached = require.cache[filename];
@@ -1063,7 +1063,7 @@ function activateConfigExtension(t, f, state) {
       if (request === "./languageFeatures") return { registerLanguageFeatures: provider };
       if (request === "./highlighting") return { registerHighlighting: provider };
       if (request === "./renameLanguageClient") return { createRenameLanguageClient: () => ({ start: async () => {}, stop: async () => {} }) };
-      if (request === "./analysisGenerations") return { createAnalysisGenerations: () => ({ current: () => [], publish: async () => false }) };
+      if (request === "./analysisGenerations" && !realPublisher) return { createAnalysisGenerations: () => ({ current: () => [], publish: async () => false }) };
     }
     return load.call(this, request, ...args);
   });
@@ -1130,6 +1130,29 @@ test("actual extension disposal during an owner wait rejects unfinished setup", 
   assert.equal(state.get(stateKey(f.root)), undefined);
   assert.equal(fs.existsSync(stage), false);
   assert.equal(extension.lines.some(line => line.includes("phase or Python settings changed")), true);
+});
+
+test("deactivation drains a project generation whose Python setting just changed", async t => {
+  const original = '{"stubPath":"project-user-stubs"}';
+  const f = fixture(t, { json: original });
+  const state = stateStore();
+  let entered, resume;
+  const changing = new Promise(resolve => { entered = resolve; });
+  const blocked = new Promise(resolve => { resume = resolve; });
+  f.onPythonSettingChange(async value => {
+    if (!value?.includes("/generations/")) return;
+    entered();
+    await blocked;
+  });
+  const extension = activateConfigExtension(t, f, state, { realPublisher: true });
+  await changing;
+  const stopping = extension.deactivate();
+  resume();
+  await stopping;
+  assert.equal(extension.lines.some(line => line.includes("failed:")), false, extension.lines.join("\n"));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, "pyrightconfig.json"))).stubPath, "project-user-stubs");
+  assert.equal(f.pythonStubPath, undefined);
+  assert.equal(state.get(stateKey(f.root)), undefined);
 });
 
 test("config replacement retries a transient Windows lock without changing write ownership", async t => {

@@ -2238,14 +2238,25 @@ test("automatic HTTP is aborted on trust loss, interpreter changes and workspace
   }
 });
 
+function serveIntrospection(request, response, payload, completed) {
+  const chunks = [];
+  request.on("data", chunk => chunks.push(chunk));
+  request.once("end", () => {
+    const { operationName } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    response.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) });
+    response.end(payload, () => completed.push(operationName));
+  });
+}
+
 test("explicit refresh preempts automatic HTTP while retaining normal foreground notifications", async t => {
   let requests = 0;
   let automaticClosed = false;
+  const completed = [];
   const payload = JSON.stringify({ data: introspectionFromSchema(buildSchema("type Query { title: String }")) });
   const server = http.createServer((request, response) => {
-    requests += 1; request.resume();
-    if (requests === 1) { request.socket.once("close", () => { automaticClosed = true; }); return; }
-    response.setHeader("Content-Type", "application/json"); response.end(payload);
+    requests += 1;
+    if (requests === 1) { request.resume(); request.socket.once("close", () => { automaticClosed = true; }); return; }
+    serveIntrospection(request, response, payload, completed);
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
@@ -2261,13 +2272,14 @@ test("explicit refresh preempts automatic HTTP while retaining normal foreground
   await controller.refresh();
   assert.equal(automaticClosed, true);
   assert.ok(requests > 1);
-  assert.deepEqual(reports, ["Schema refreshed."]);
+  assert.deepEqual(reports, ["Schema refreshed."], `Completed loopback responses: ${JSON.stringify(completed)}`);
   assert.equal((await controller.analyze(snapshot)).request.schemas.length, 1);
 });
 
 test("cancelling a resolved automatic prepare cannot install its watchers before foreground refresh", async t => {
   const payload = JSON.stringify({ data: introspectionFromSchema(buildSchema("type Query { title: String }")) });
-  const server = http.createServer((request, response) => { request.resume(); response.setHeader("Content-Type", "application/json"); response.end(payload); });
+  const completed = [];
+  const server = http.createServer((request, response) => serveIntrospection(request, response, payload, completed));
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
   const fixture = await setup(t, `schema="http://127.0.0.1:${server.address().port}/graphql"\nschema_refresh_interval=1\n`);
@@ -2295,7 +2307,8 @@ test("cancelling a resolved automatic prepare cannot install its watchers before
   await eventually(() => foreground !== undefined);
   await foreground;
   assert.equal(fixture.watchers.some(watcher => watcher.pattern.pattern === "cancelled-schema.graphql"), false);
-  assert.equal((await controller.analyze(controller.snapshot(fixture.main))).request.schemas.length, 1);
+  assert.equal((await controller.analyze(controller.snapshot(fixture.main))).request.schemas.length, 1,
+    `Completed loopback responses: ${JSON.stringify(completed)}`);
 });
 
 test("edit storms coalesce into one latest capture and cancelling one provider preserves shared work", async t => {
