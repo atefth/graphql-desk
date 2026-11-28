@@ -573,7 +573,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     const existing = currentGenerations(managed);
     const groups = [...packages].filter(([, files]) => files.length).sort(([a], [b]) => a.localeCompare(b));
     if (groups.reduce((count, [, files]) => count + files.length, 0) > MAX_FILES) throw new Error("Too many generation artifacts");
-    let totalInputBytes = 0;
+    let totalStoredBytes = 0;
     const paths = new Set<string>();
     const outputFiles: FileDigest[] = [];
     for (const [packageName, files] of groups) {
@@ -581,15 +581,17 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       const prefix = `${packageName.replaceAll(".", "/")}/`;
       for (const file of files) {
         const parts = file.relative_path.split("/");
-        const bytes = Buffer.byteLength(file.text, "utf8");
+        const textBytes = Buffer.byteLength(file.text, "utf8");
         const parserOverlayFile = packageName === "graphql_desk-stubs" && ["graphql_desk-stubs/__init__.pyi", "graphql_desk-stubs/typed_document.pyi",
           "graphql_desk-stubs/fragment_refs.pyi", "graphql_desk-stubs/testing.pyi", "graphql_desk-stubs/py.typed"].includes(file.relative_path);
         if (paths.has(file.relative_path) || !file.relative_path.startsWith(prefix) || !parserOverlayFile &&
         (parts.some((part, index) => !/^[A-Za-z_]\w*$/.test(part) && !(index === parts.length - 1 && /^[A-Za-z_]\w*\.pyi?$/.test(part))) || !/\.pyi?$/.test(file.relative_path)) ||
-        bytes > MAX_FILE_BYTES || totalInputBytes + bytes > MAX_TOTAL_BYTES) throw new Error("Invalid or oversized generation artifact");
+        textBytes > MAX_FILE_BYTES) throw new Error("Invalid or oversized generation artifact");
+        const stored = renderOwnedAnalysisArtifact(packageName, file.relative_path.slice(prefix.length), file.text);
+        totalStoredBytes += stored.length;
+        if (totalStoredBytes > MAX_TOTAL_BYTES) throw new Error("Invalid or oversized generation artifact");
         paths.add(file.relative_path);
-        totalInputBytes += bytes;
-        outputFiles.push({ path: file.relative_path, sha256: digest(renderOwnedAnalysisArtifact(packageName, file.relative_path.slice(prefix.length), file.text)) });
+        outputFiles.push({ path: file.relative_path, sha256: digest(stored) });
       }
     }
     for (const file of paths) {
@@ -656,7 +658,8 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       const directoryIdentity = fs.lstatSync(directory);
       for (const [packageName, files] of groups) {
         if (isCurrent() !== true) throw new Error("Superseded analysis");
-        handles.push(createOwnedAnalysisArtifacts(vscode, workspace, directory, packageName, files, stagingToken));
+        handles.push(createOwnedAnalysisArtifacts(vscode, workspace, directory, packageName, files, stagingToken,
+          { generationByteLimit: MAX_TOTAL_BYTES }));
       }
       const manifestFiles = [];
       for (const [packageName, files] of groups) for (const item of files) {
