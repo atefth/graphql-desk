@@ -3,9 +3,10 @@ const { spawn: spawnProcess }: typeof import("node:child_process") = require("no
 const { createHash }: typeof import("node:crypto") = require("node:crypto");
 import os = require("node:os");
 import path = require("node:path");
+import { MAX_PROVENANCE_REFERENCES, unpackOperationRows } from "./operationProvenance";
 const { TextDecoder }: typeof import("node:util") = require("node:util");
 const { gunzipSync }: typeof import("node:zlib") = require("node:zlib");
-const { validOperationManifest }: { validOperationManifest: (value: unknown) => boolean } = require("./analysisGenerations");
+const { MAX_OPERATION_MANIFEST_BYTES, validOperationManifest }: typeof import("./analysisGenerations") = require("./analysisGenerations");
 const { validWorkerHealth }: { validWorkerHealth: (value: unknown) => boolean } = require("./doctor");
 
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
@@ -300,6 +301,8 @@ function validReply(reply: unknown, request: WorkerRequest) {
   }
   if (request.op === "artifacts") {
     if (keys(reply, ["ok", "id", "current"])) return string(reply.id) && reply.id === request.id && reply.current === false;
+    const provenanceBudget = { remainingReferences: MAX_PROVENANCE_REFERENCES };
+    let provenanceBytes = MAX_OPERATION_MANIFEST_BYTES;
     const identifier = (value: unknown): value is string => typeof value === "string" && /^[\p{ID_Start}_][\p{ID_Continue}_]*$/u.test(value);
     const span = (value: unknown): value is Span => keys(value, ["start", "end"]) && Number.isSafeInteger(value.start) && value.start >= 0 && Number.isSafeInteger(value.end) && value.end >= value.start;
     const module = (value: unknown): value is ModuleIdentity => keys(value, ["project", "module", "uri", "version"]) && [value.project, value.module, value.uri].every(string) && Number.isSafeInteger(value.version) && value.version >= 0;
@@ -335,11 +338,18 @@ function validReply(reply: unknown, request: WorkerRequest) {
           return previous.kind < item.kind || previous.kind === item.kind && previous.name < item.name;
         }));
     const validProvenance = (project: { project: string; generated_package: string; provenance: unknown; files: Array<{ relative_path: string }> }) => {
+      if (!Array.isArray(project.provenance)) {
+        const json = JSON.stringify(project.provenance);
+        if (!json) return false;
+        provenanceBytes -= Buffer.byteLength(json, "utf8");
+        if (provenanceBytes < 0) return false;
+        project.provenance = unpackOperationRows(project.provenance, provenanceBudget);
+      }
       if (!Array.isArray(project.provenance) || !project.provenance.every(provenance)) return false;
       const prefix = `${project.generated_package.replaceAll(".", "/")}/`;
       const files = new Set(project.files.map(file => file.relative_path));
       const owners = new Set(project.provenance.map(value => JSON.stringify(value.owner)));
-      return new Set(project.provenance.map(value => JSON.stringify(value.owner))).size === project.provenance.length &&
+      return owners.size === project.provenance.length &&
         project.provenance.every(value => {
           const references = [...(value.direct_fragments ?? []), ...(value.definition_owners ?? []), ...(value.canonical_owner ? [value.canonical_owner] : [])];
           return value.owner.module.project === project.project &&
@@ -488,7 +498,7 @@ function createAnalysisWorker({ python, workspace, isTrusted, timeoutMs = 10000,
             return;
           }
           if (!validReply(reply, active.request)) throw failure();
-          if (active.replyPages) checkReplyDeadline(active);
+          if (active.replyPages || active.request.op === "artifacts") checkReplyDeadline(active);
           pending = null;
           active.cleanup();
           active.resolve(reply);

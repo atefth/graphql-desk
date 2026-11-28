@@ -11,6 +11,7 @@ const { EventEmitter } = require("node:events");
 const { PassThrough, Writable } = require("node:stream");
 const { gzipSync } = require("node:zlib");
 const { createAnalysisWorker, MAX_FRAME_BYTES } = require("../src/analysisWorker");
+const { packOperationRows } = require("../src/operationProvenance");
 
 // Same caller-selected interpreter convention as the existing Python fixture helper.
 const root = path.resolve(__dirname, "../..");
@@ -787,12 +788,16 @@ test("analysis artifacts validate operation provenance at the worker boundary", 
     { ...record, config_dependencies: [{ kind: "enum", name: "Color", value: "app.Color" }, { kind: "enum", name: "Color", value: "app.OtherColor" }] },
     { ...record, unexpected: true },
   ];
-  for (const reply of [valid, ...malformed.map(provenance => ({ ...valid,
-    projects: [{ ...project, provenance: [provenance] }] }))]) {
+  const wrap = provenance => ({ ...valid, projects: [{ ...project, provenance }] });
+  const packed = packOperationRows([record]);
+  const wrongRef = { ...packed, rows: [{ ...packed.rows[0], schema_dependencies: [99] }] };
+  const packedWrongProject = packOperationRows([malformed[3]]);
+  for (const reply of [valid, wrap(packed), wrap(wrongRef), wrap(packedWrongProject),
+    ...malformed.map(provenance => wrap([provenance]))]) {
     const fake = fakeSpawn(child => child.stdout.write(JSON.stringify(reply) + "\n"));
     const { worker, workspace } = setup(t, fake);
     const request = { ...message(workspace), op: "artifacts", id: "job", schema_buffers: [] };
-    if (reply === valid) assert.deepEqual(await worker.request(request), valid);
+    if (reply === valid || reply.projects[0].provenance === packed) assert.deepEqual(await worker.request(request), valid);
     else await assert.rejects(worker.request(request), generic);
   }
 });
