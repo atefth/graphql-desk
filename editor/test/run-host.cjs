@@ -6,7 +6,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 const { once } = require("node:events");
-const { runTests, runVSCodeCommand } = require("@vscode/test-electron");
+const { downloadAndUnzipVSCode, runTests, runVSCodeCommand } = require("@vscode/test-electron");
 let mappingFixtureCleanup;
 
 function generatedFactoryFiles(python, workspace, sourcePath, typingMatrix, externalMappings, mixedLists = false, fragmentSourcePath = null) {
@@ -533,7 +533,8 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
     },
     launchArgs: [launchTarget, ...isolation, "--disable-updates", "--disable-telemetry", "--skip-welcome", "--skip-release-notes", "--disable-workspace-trust"],
   };
-  const sessions = suite === "restartRecovery" || ["projectConfig", "projectConfigEnvironment", "projectConfigToml"].includes(suite) ? ["before-restart", "after-restart"]
+  const projectConfigRestart = ["projectConfig", "projectConfigEnvironment", "projectConfigToml"].includes(suite);
+  const sessions = suite === "restartRecovery" ? ["before-restart", "after-restart"]
     : suite === "restartRecoveryChangedInputs" ? ["before-restart", "after-input-change"] : [null];
   let beforeRestart;
   let interruptedGenerationFile;
@@ -544,7 +545,17 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
   for (const phase of sessions) {
     const sessionEnv = phase ? { ...options.extensionTestsEnv, GRAPHQL_DESK_RESTART_PHASE: phase } : options.extensionTestsEnv;
     try {
-      await runTests({ ...options, extensionTestsEnv: sessionEnv });
+      if (projectConfigRestart) {
+        // --extensionTestsPath forces VS Code's workspace database into memory.
+        const executable = await downloadAndUnzipVSCode({ version, cachePath });
+        const run = spawnSync(python, ["-m", "scripts.check_project_config_restart", executable,
+          `--extensionDevelopmentPath=${options.extensionDevelopmentPath}`,
+          `--extensionDevelopmentPath=${path.join(__dirname, "projectConfigDriver")}`, ...options.launchArgs], {
+          cwd: path.resolve(__dirname, "../.."), env: { ...process.env, ...sessionEnv }, stdio: "inherit",
+        });
+        if (run.error) throw run.error;
+        assert.equal(run.status, 0, "Persistent VS Code project-config host failed");
+      } else await runTests({ ...options, extensionTestsEnv: sessionEnv });
     } catch (error) {
       try {
         const observed = JSON.parse(await fs.readFile(result, "utf8"));
@@ -595,12 +606,6 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
     }
     if (phase === "before-restart") {
       beforeRestart = JSON.parse(await fs.readFile(result, "utf8"));
-      if (["projectConfig", "projectConfigEnvironment", "projectConfigToml"].includes(suite)) {
-        assert.equal(beforeRestart.outcome, "project-config-live-typing-observed");
-        assert.ok(beforeRestart.managedConfigGeneration.includes("generations"));
-        await fs.access(path.join(workspace, beforeRestart.managedConfigGeneration, "complete.json"));
-        continue;
-      }
       assert.equal(beforeRestart.outcome, "owned-output-restart-observed");
       const oldStubPath = beforeRestart.lifecycle.stubPath;
       assert.ok(oldStubPath.includes("generations"), "The first host must select a complete owned generation");

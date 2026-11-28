@@ -135,6 +135,12 @@ async function run() {
   const extension = vscode.extensions.getExtension("graphql-desk.graphql-desk-editor");
   assert.ok(extension);
   await extension.activate();
+  const entry = require.resolve("../src/extension");
+  const canonical = file => process.platform === "win32" ? file.toLowerCase() : file;
+  const active = Object.values(require.cache).filter(module => canonical(module.filename) === canonical(entry));
+  assert.equal(active.length, 1, "The fixture must instrument the active product module");
+  assert.equal(active[0], require.cache[entry]);
+  assert.ok(active[0].children.includes(require.cache[require.resolve("../src/projectPyrightConfig")]));
 
   const file = path.join(workspace, "consumer.py");
   let document = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
@@ -234,9 +240,18 @@ async function run() {
     pylance: vscode.extensions.getExtension("ms-python.vscode-pylance").packageJSON.version,
     managedConfigGeneration: current.setting, initialPylanceType: initialType, refreshedPylanceType: refreshedType };
   if (phase === "before-restart") {
+    assert.ok(fixtureState, "The real GraphQL Desk manager supplied its workspace state");
+    const marker = { workspace: vscode.workspace.workspaceFolders[0].uri.toString(), process: process.pid };
+    assert.equal(fixtureState.get("graphqlDesk.fixture.projectConfigRestart"), undefined);
+    await fixtureState.update("graphqlDesk.fixture.projectConfigRestart", marker);
     await fs.writeFile(resultPath, JSON.stringify(evidence, null, 2));
     return;
   }
+  const marker = fixtureState?.get("graphqlDesk.fixture.projectConfigRestart");
+  assert.equal(marker?.workspace, vscode.workspace.workspaceFolders[0].uri.toString(),
+    "The second process must recover the product's real workspace state");
+  assert.notEqual(marker.process, process.pid);
+  evidence.persistedWorkspaceState = { previousProcess: marker.process, currentProcess: process.pid };
   const settingsFile = path.join(workspace, ".vscode", "settings.json");
   const settingsBefore = JSON.parse(await fs.readFile(settingsFile, "utf8"));
   delete settingsBefore["python.analysis.stubPath"];
