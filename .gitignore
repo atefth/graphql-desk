@@ -28,4 +28,7 @@ editor/test/highlighting.test.cjs
 editor/test/minimatchCompatibility.test.cjs
 editor/test/activation.host.cjs
 editor/test/features.host.cjs
+editor/test/configExtraPaths.host.cjs
+editor/test/provision-vscode.cjs
+editor/test/run-config-extra-paths.cjs
 tests/host-temp/
