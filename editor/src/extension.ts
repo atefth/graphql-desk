@@ -522,8 +522,10 @@ function activate(context: ExtensionContext) {
       if (!folder) return false;
       try {
         const managed = await promise;
-        const stillOwnsSetting = await managed.checkSettingOwnership();
-        if (!stillOwnsSetting || managed.routingSettingsCurrent?.() === false) {
+        const settingCurrent = managed.ownsSetting
+          ? await managed.checkSettingOwnership()
+          : managed.customSettingCurrent();
+        if (!settingCurrent || managed.routingSettingsCurrent?.() === false) {
           output.appendLine(`GraphQL Desk trace: ownership details ${JSON.stringify(managed.ownershipStatus?.() ?? { managerCurrent: false })}`);
           return false;
         }
@@ -958,10 +960,10 @@ function activate(context: ExtensionContext) {
   const visible = vscode.window.onDidChangeVisibleTextEditors(() => refreshVisible());
   const configChanged = vscode.workspace.onDidChangeConfiguration(event => {
     void dispatchConfigurationChange(roots, event, async () => {
-      const ownedSelection = await managedStubPathsAreCurrent();
+      const settingsCurrent = await managedStubPathsAreCurrent();
       if (disposed) return true;
-      output.appendLine(`GraphQL Desk trace: stubPath event owned=${ownedSelection}`);
-      if (ownedSelection) return false;
+      output.appendLine(`GraphQL Desk trace: stubPath event current=${settingsCurrent}`);
+      if (settingsCurrent) return false;
       generation += 1;
       try { await reconfigureRoots(); await refreshVisible(null, true); }
       catch { status.text = "GraphQL Desk: managed typing unavailable"; status.show(); refreshVisible(null, true); }
