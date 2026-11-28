@@ -19,7 +19,11 @@ from scripts.check_distributions import (
     checked_distributions,
     task_directory,
 )
-from scripts.check_installed_editor import activation_environment, check_activation
+from scripts.check_installed_editor import (
+    activation_environment,
+    check_activation,
+    prepare_pylance_tools,
+)
 from scripts.check_runtime_licenses import check_release_inventory
 
 VSCODE_VERSIONS = ("1.141.0", "1.142.0")
@@ -315,7 +319,14 @@ def _run(*command: str, cwd: Path, env: dict[str, str]) -> str:
     return result.stdout
 
 
-def _install(code: Path, archive: Path, task: Path, env: dict[str, str]) -> str:
+def install_vsix(
+    code: Path,
+    archive: Path,
+    task: Path,
+    env: dict[str, str],
+    *,
+    pylance_tools: dict[str, dict[str, str]] | None = None,
+) -> str:
     executable = code.resolve(strict=True)
     if not executable.is_file():
         raise ValueError("Select a provisioned VS Code executable")
@@ -335,7 +346,7 @@ def _install(code: Path, archive: Path, task: Path, env: dict[str, str]) -> str:
         env = {**env, "ELECTRON_RUN_AS_NODE": "1"}
     profile = task / "profile"
     extensions = task / "extensions"
-    extensions.mkdir(parents=True)
+    extensions.mkdir(parents=True, exist_ok=bool(pylance_tools))
     _write(
         profile,
         "User/settings.json",
@@ -363,7 +374,11 @@ def _install(code: Path, archive: Path, task: Path, env: dict[str, str]) -> str:
     with zipfile.ZipFile(archive) as package:
         manifest = json.loads(package.read("extension/package.json"))
         identifier = f"{manifest['publisher']}.{manifest['name']}"
-        if output.split() != [f"{identifier}@{manifest['version']}"]:
+        expected = [f"{identifier}@{manifest['version']}"]
+        expected.extend(
+            f"{name}@{tool['version']}" for name, tool in (pylance_tools or {}).items()
+        )
+        if sorted(output.split()) != sorted(expected):
             raise ValueError("Unexpected extensions in the isolated VS Code profile")
         installed = tuple(extensions.glob(f"{identifier}-*/package.json"))
         if len(installed) != 1:
@@ -413,12 +428,22 @@ def main() -> None:
         action="store_true",
         help="Run trusted and restricted editor hosts with the checked wheel",
     )
+    parser.add_argument(
+        "--pylance-extensions",
+        type=Path,
+        help=(
+            "Also test installed Pylance using a provisioned "
+            "repository-local Windows x64 tool cache"
+        ),
+    )
     args = parser.parse_args()
     if args.provision_only:
         if args.activate or args.code:
             parser.error("--provision-only does not take an editor or --activate")
     elif not args.code:
         parser.error("--code is required to verify a VSIX")
+    if args.pylance_extensions and (not args.activate or args.provision_only):
+        parser.error("--pylance-extensions requires --activate")
     root = Path(__file__).resolve().parents[1]
     cache = Path(os.environ.get("NPM_CONFIG_CACHE", ""))
     check_repository_path(root, cache)
@@ -476,6 +501,7 @@ def main() -> None:
             NPM_CONFIG_GLOBALCONFIG=str(task / "global-npmrc"),
             NPM_CONFIG_PREFIX=str(task / "npm-prefix"),
             NPM_CONFIG_UPDATE_NOTIFIER="false",
+            NPM_CONFIG_LOGS_MAX="0",
             NPM_CONFIG_REGISTRY="https://registry.npmjs.org/",
             SOURCE_DATE_EPOCH=subprocess.check_output(
                 ["git", "log", "-1", "--format=%ct"], cwd=root, text=True
@@ -534,7 +560,9 @@ def main() -> None:
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         for index, code in enumerate(args.code):
             if python is None:
-                version = _install(code, archive, task / f"install-{index}", offline)
+                version = install_vsix(
+                    code, archive, task / f"install-{index}", offline
+                )
                 print(
                     f"VS Code {version} verified fresh local VSIX install", flush=True
                 )
@@ -561,7 +589,7 @@ def main() -> None:
                 mode = "trusted" if trusted else "restricted"
                 case = task / f"{index}{'t' if trusted else 'r'}"
                 case_env = activation_environment(case, offline)
-                version = _install(cli, archive, case, case_env)
+                version = install_vsix(cli, archive, case, case_env)
                 print(f"VS Code {version} checking {mode} activation", flush=True)
                 check_activation(
                     root,
@@ -572,6 +600,28 @@ def main() -> None:
                     version,
                     trusted=trusted,
                 )
+            if args.pylance_extensions:
+                # Tools must exist before the CLI creates its first extension registry.
+                # A separate disposable profile keeps them out of the restricted test.
+                with task_directory(root, prefix="p-") as case:
+                    case_env = activation_environment(case, offline)
+                    pylance_tools = prepare_pylance_tools(
+                        root, args.pylance_extensions, case
+                    )
+                    version = install_vsix(
+                        cli, archive, case, case_env, pylance_tools=pylance_tools
+                    )
+                    print(f"VS Code {version} checking installed Pylance", flush=True)
+                    check_activation(
+                        root,
+                        desktop,
+                        python,
+                        case,
+                        case_env,
+                        version,
+                        trusted=True,
+                        pylance_tools=pylance_tools,
+                    )
         if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
             raise ValueError("VSIX changed during install verification")
         print(f"VSIX SHA-256 {digest}", flush=True)
