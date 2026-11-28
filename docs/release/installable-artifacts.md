@@ -227,8 +227,16 @@ On the macOS 15 Arm64 runner, provisioning and the direct registry control
 also run first. The package checks and both installed editors then run under
 a per-process macOS profile that denies outbound IP connections. The check
 requires a permission error at the same public address before launching the
-verifier. Local Unix sockets remain available to the editors. Windows still
-uses offline tooling options and needs OS-enforced egress evidence.
+verifier. Local Unix sockets remain available to the editors.
+
+On the Windows Server 2025 CI runner, the verifier runs as a temporary
+standard user with an outbound firewall rule scoped to that user. Both the
+runner and the test user must reach the same public address before the rule
+is applied. During verification, the runner must still reach that address
+and the test user must receive a permission error. The package checks then
+install the wheel and VSIX and run both editors in trusted and restricted
+workspaces. Native Windows 11 x64 has separate offline-tooling coverage.
+An OS-enforced offline replay on Windows 11 remains open.
 
 On Windows 11 x64, the installed extension and wheel passed a Pylance startup
 check on both pinned editors. Pylance inferred the selected field type, rejected
