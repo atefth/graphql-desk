@@ -1,49 +1,67 @@
-"use strict";
+import test = require("node:test");
+import assert = require("node:assert/strict");
+import fs = require("node:fs/promises");
+import os = require("node:os");
+import path = require("node:path");
+import { spawn as spawnProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { PassThrough, Writable } from "node:stream";
+import { gzipSync } from "node:zlib";
+import workerModule = require("../src/analysisWorker");
+const { createAnalysisWorker, MAX_FRAME_BYTES } = workerModule;
+import { packOperationRows } from "../src/operationProvenance";
+import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
+import type { TestContext } from "node:test";
+import { bundle } from "./featureFixtures.cjs";
 
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const fs = require("node:fs/promises");
-const os = require("node:os");
-const path = require("node:path");
-const { spawn: spawnProcess } = require("node:child_process");
-const { createHash } = require("node:crypto");
-const { EventEmitter } = require("node:events");
-const { PassThrough, Writable } = require("node:stream");
-const { gzipSync } = require("node:zlib");
-const { createAnalysisWorker, MAX_FRAME_BYTES } = require("../src/analysisWorker");
-const { packOperationRows } = require("../src/operationProvenance");
+type WorkerOptions = Parameters<typeof createAnalysisWorker>[0];
+type ModuleIdentity = { project: string; module: string; uri: string; version: number };
+type SourceMapAtom = { host: { module: ModuleIdentity | number; range: { start: number; end: number } } };
+type SourceMap = { codepoint: SourceMapAtom[]; utf16: SourceMapAtom[] };
+type AnalysisFixtureResponse = { modules: ModuleIdentity[]; calls: { map: SourceMap }[] };
+type AnalysisReply = { request: { schemas: { text: string; version: number }[] };
+  response: { schemas: unknown[]; calls: unknown[] } };
+type RefreshReply = { id: string; status: string };
+type SpawnCall = [command: string, args: readonly string[], options: SpawnOptionsWithoutStdio];
+interface FakeProcess extends EventEmitter {
+  stdout: PassThrough; stderr: PassThrough; stdin: Writable; killed: boolean; pid?: number; kill(): void;
+}
 
 // Same caller-selected interpreter convention as the existing Python fixture helper.
 const root = path.resolve(__dirname, "../..");
 const python = process.env.GRAPHQL_DESK_PYTHON ?? path.join(root, ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
-const message = workspace => ({ op: "prepare", workspace, candidates: [], buffers: [], documents: [], editor_fallback: null });
+const message = (workspace: string) => ({ op: "prepare" as const, workspace, candidates: [], buffers: [], documents: [], editor_fallback: null });
 const reply = { ok: true, id: "job", local_schemas: [], remote_schemas: [], required_buffers: [], configuration_diagnostics: [] };
 const generic = { message: "GraphQL Desk worker request failed" };
+type PrepareReply = Omit<typeof reply, "remote_schemas"> & { remote_schemas: { project: string; schema_name: string }[] };
 
 test("hung process times out and a fresh worker succeeds", async t => {
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "graphql-desk-hung-worker-"));
   const workspace = path.join(temporary, "workspace");
   await fs.mkdir(workspace);
-  let hung;
-  let hungExit;
-  const spawn = (command, args, options) => {
+  let hung: ChildProcessWithoutNullStreams | undefined;
+  let hungExit: Promise<{ code: number | null; signal: NodeJS.Signals | null }> | undefined;
+  const spawn = (command: string, args: readonly string[], options: SpawnOptionsWithoutStdio) => {
     if (command === python && !hung) {
       hung = spawnProcess(process.execPath, ["-e", "process.stdin.resume()"], options);
-      hungExit = new Promise(resolve => hung.once("exit", (code, signal) => resolve({ code, signal })));
+      const child = hung;
+      hungExit = new Promise(resolve => child.once("exit", (code, signal) => resolve({ code, signal })));
       return hung;
     }
     return spawnProcess(command, args, options);
   };
-  const worker = createAnalysisWorker({ python, workspace, isTrusted: () => true, timeoutMs: 3000, spawn });
+  const worker = createAnalysisWorker({ python, workspace, isTrusted: () => true, timeoutMs: 3000, spawn: spawn as typeof spawnProcess });
   t.after(async () => {
     worker.dispose();
     await fs.rm(temporary, { recursive: true, force: true });
   });
 
   await assert.rejects(worker.request(message(workspace)), generic);
+  assert.ok(hungExit);
   const exit = await hungExit;
   assert.ok(exit.code !== null || exit.signal !== null);
-  const result = await worker.request(message(workspace));
+  const result = await worker.request(message(workspace)) as PrepareReply;
   assert.equal(result.ok, true);
   assert.equal(typeof result.id, "string");
   assert.deepEqual(result.local_schemas, []);
@@ -57,7 +75,7 @@ test("prepare accepts only bounded file configuration diagnostics with UTF-16 po
     message: "Invalid GraphQL Desk project configuration", range: { start: { line: 1, character: 0 }, end: { line: 2, character: 5 } } };
   const fake = fakeSpawn(child => child.stdout.write(JSON.stringify({ ...reply, configuration_diagnostics: [diagnostic] }) + "\n"));
   const { worker, workspace } = setup(t, fake);
-  const prepared = await worker.request(message(workspace));
+  const prepared = await worker.request(message(workspace)) as PrepareReply;
   assert.deepEqual(prepared.configuration_diagnostics, [diagnostic]);
 
   const invalid = { ...diagnostic, code: "graphql-desk.configuration", range: { ...diagnostic.range, end: { line: 0, character: 0 } } };
@@ -80,40 +98,41 @@ test("Pyright TOML worker permits only a GraphQL Desk immutable generation rotat
       execution_environments: [], ownership: { top_level: false, execution_environment_roots: [] } }) + "\n");
   });
   const { worker } = setup(t, fake);
-  const accepted = await worker.request({ op: "pyright_config", workspace, text: source, action: "set_stub_path",
+  const accepted = await worker.request({ op: "pyright_config" as const, workspace, text: source, action: "set_stub_path",
     managed_path: generation, ownership: { topLevel: false, executionEnvironmentRoots: [],
-      expected_stub_path_present: true, expected_stub_path: ".graphql-desk/live-typings" } });
+      expected_stub_path_present: true, expected_stub_path: ".graphql-desk/live-typings" } }) as { stub_path: string };
   assert.equal(accepted.stub_path, generation);
 
   for (const managedPath of ["../vendor/stubs", ".graphql-desk/live-typings/generations/../../vendor/stubs",
     ".graphql-desk/other/generations/g-7-01234567-89ab-cdef-0123-456789abcdef"]) {
     const invalid = fakeSpawn();
     const fixture = setup(t, invalid);
-    await assert.rejects(fixture.worker.request({ op: "pyright_config", workspace, text: source, action: "set_stub_path",
+    await assert.rejects(fixture.worker.request({ op: "pyright_config" as const, workspace, text: source, action: "set_stub_path",
       managed_path: managedPath, ownership: { topLevel: false, executionEnvironmentRoots: [],
         expected_stub_path_present: true, expected_stub_path: ".graphql-desk/live-typings" } }), generic);
     assert.equal(invalid.calls.length, 0, "invalid generation paths must be rejected before launching the worker");
   }
 });
 
-function fakeSpawn(onWrite = () => {}) {
-  const children = [];
-  const calls = [];
-  const spawn = (...args) => {
+function fakeSpawn(onWrite: (child: FakeProcess, chunk: Buffer) => void = () => {}) {
+  const children: FakeProcess[] = [];
+  const calls: SpawnCall[] = [];
+  const spawn = (...args: SpawnCall) => {
     calls.push(args);
-    const child = new EventEmitter();
-    child.stdout = new PassThrough();
-    child.stderr = new PassThrough();
-    child.stdin = new Writable({ write(chunk, _encoding, done) { onWrite(child, chunk); done(); } });
-    child.killed = false;
-    child.kill = () => { child.killed = true; };
+    const child: FakeProcess = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      stdin: new Writable({ write(chunk: Buffer, _encoding, done) { onWrite(child, chunk); done(); } }),
+      killed: false,
+      kill() { child.killed = true; },
+    });
     children.push(child);
     return child;
   };
-  return { spawn, children, calls };
+  return { spawn: spawn as unknown as typeof spawnProcess, children, calls };
 }
 
-function setup(t, fake, options = {}) {
+function setup(t: TestContext, fake: ReturnType<typeof fakeSpawn>, options: Partial<WorkerOptions> = {}) {
   const workspace = path.join(os.tmpdir(), "graphql-desk-transport-fixture");
   const worker = createAnalysisWorker({ python, workspace, isTrusted: () => true, spawn: fake.spawn, ...options });
   t.after(() => worker.dispose());
@@ -121,18 +140,18 @@ function setup(t, fake, options = {}) {
 }
 
 const analysisPageBytes = 4 * 1024 * 1024;
-const analysisPage = (index, count, bytes, tag = "gzip-analysis-page") =>
+const analysisPage = (index: number, count: number, bytes: string | Buffer, tag = "gzip-analysis-page") =>
   JSON.stringify([tag, index, count, gzipSync(bytes).toString("base64")]) + "\n";
-const analyze = { op: "analyze", id: "job", schema_buffers: [] };
-const jsonLine = value => JSON.stringify(value) + "\n";
+const analyze = { op: "analyze" as const, id: "job", schema_buffers: [] };
+const jsonLine = (value: unknown) => JSON.stringify(value) + "\n";
 
 function indexedAnalysisFixture() {
-  const { bundle } = require("./featureFixtures.cjs");
   const complete = { ok: true, id: "job", unavailable_schemas: [], remote_schemas: [],
     ...bundle("from graphql_desk import gql\nfrom query_text import QUERY\nquery = gql(QUERY)\n", {
       modules: [{ project: "p", module: "query_text", uri: "file:///workspace/query_text.py", version: 7,
         source: "from typing import Final\r\nQUERY: Final = '# 😀\\nquery Viewer { user { id } }'\r\n", is_package: false }],
-    }) };
+    }) } as { ok: boolean; id: string; unavailable_schemas: unknown[]; remote_schemas: unknown[];
+      request: ReturnType<typeof bundle>["request"]; response: AnalysisFixtureResponse };
   const indexed = structuredClone(complete);
   const [call] = indexed.response.calls;
   assert.notDeepEqual(call.map.codepoint, call.map.utf16);
@@ -213,13 +232,13 @@ test("analysis pages reject invalid envelopes and provenance before publication"
   const single = analysisPage(0, 1, line);
   const space = Buffer.alloc(analysisPageBytes, 32);
   const first = analysisPage(0, 2, space);
-  const change = mutate => {
+  const change = (mutate: (value: typeof indexed, map: SourceMap) => void) => {
     const copy = structuredClone(indexed);
     mutate(copy, copy.response.calls[0].map);
     return analysisPage(0, 1, jsonLine(copy));
   };
-  const malformed = [
-    [single, { op: "prepare" }],
+  const malformed: [string, Pick<ReturnType<typeof message>, "op">?][] = [
+    [single, { op: "prepare" as const }],
     [single + single],
     [analysisPage(0, 17, line)],
     [analysisPage(1, 2, line)],
@@ -230,12 +249,12 @@ test("analysis pages reject invalid envelopes and provenance before publication"
     [analysisPage(0, 1, Buffer.alloc(analysisPageBytes + 1, 32))],
     [jsonLine(["gzip-analysis-page", 0, 1, JSON.parse(single)[3] + " "])],
     ...[line.slice(0, -1), line + "\n", Buffer.from([0xff, 10]), '{"ok":true,' + line.slice(1),
-      '{"\\u006fk":true,' + line.slice(1), 'null\n', line.replace('"ok":true', '"ok":1e999')].map(bytes =>
+      '{"\\u006fk":true,' + line.slice(1), 'null\n', line.replace('"ok":true', '"ok":1e999')].map((bytes): [string] =>
       [analysisPage(0, 1, bytes)]),
     [change(value => { value.id = "stale"; })],
     [change(value => { value.response.modules[1] = value.response.modules[0]; })],
     [change(value => { value.response.modules[1].version += 1; })],
-    ...["module", "uri"].map(key => [change(value => {
+    ...(["module", "uri"] as const).map((key): [string] => [change(value => {
       const alias = value.response.modules[0][key];
       value.response.modules[1][key] = alias;
       value.request.modules[1][key] = alias;
@@ -265,7 +284,7 @@ test("doctor accepts only bounded health for its current analyzed job", async t 
     { ...valid, report: { ...report, checks: [{ ...report.checks[0], message: "x".repeat(4097) }] } }]) {
     const fake = fakeSpawn(child => child.stdout.write(JSON.stringify(reply) + "\n"));
     const { worker, workspace } = setup(t, fake);
-    const request = { ...message(workspace), op: "doctor", id: "job", schema_buffers: [] };
+    const request = { ...message(workspace), op: "doctor" as const, id: "job", schema_buffers: [] };
     if (reply === valid || reply === stale) assert.deepEqual(await worker.request(request), reply);
     else await assert.rejects(worker.request(request), generic);
   }
@@ -274,24 +293,24 @@ test("doctor accepts only bounded health for its current analyzed job", async t 
 test("config staging is opt-in and requires bounded exact requests and matching receipts", async t => {
   const token = "a".repeat(32);
   const receipt = Buffer.from("opaque-native-proof").toString("base64");
-  const hash = value => createHash("sha256").update(value).digest("hex");
-  const seen = [];
+  const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+  const seen: { action: string }[] = [];
   const fake = fakeSpawn((child, chunk) => {
-    const request = JSON.parse(chunk.toString("utf8"));
+    const request: { action: string; expected_hash: string; text: string } = JSON.parse(chunk.toString("utf8"));
     seen.push(request);
     child.stdout.write(JSON.stringify(request.action === "stage"
       ? { ok: true, token, receipt, original_hash: request.expected_hash, staged_hash: hash(request.text) }
       : { ok: true, token }) + "\n");
   });
   const fixture = setup(t, fake, { configFiles: true });
-  const stage = { op: "config_file", workspace: fixture.workspace, action: "stage", file: "pyrightconfig.json",
+  const stage = { op: "config_file" as const, workspace: fixture.workspace, action: "stage", file: "pyrightconfig.json",
     temporary: path.join(fixture.workspace, ".graphql-desk-01234567-89ab-cdef-0123-456789abcdef.tmp"),
     expected_hash: hash("original"), text: '{"stubPath":"managed"}' };
-  assert.equal((await fixture.worker.request(stage)).receipt, receipt);
+  assert.equal((await fixture.worker.request(stage) as { receipt: string }).receipt, receipt);
   for (const action of ["verify", "verify_discard", "discard", "finish"]) {
-    assert.equal((await fixture.worker.request({ op: "config_file", workspace: fixture.workspace, action, token })).token, token);
+    assert.equal((await fixture.worker.request({ op: "config_file" as const, workspace: fixture.workspace, action, token }) as { token: string }).token, token);
   }
-  assert.equal((await fixture.worker.request({ op: "config_file", workspace: fixture.workspace, action: "resume", receipt })).token, token);
+  assert.equal((await fixture.worker.request({ op: "config_file" as const, workspace: fixture.workspace, action: "resume", receipt }) as { token: string }).token, token);
   assert.deepEqual(seen.map(request => request.action), ["stage", "verify", "verify_discard", "discard", "finish", "resume"]);
   assert.deepEqual(fake.calls[0][1], ["-I", "-B", "-X", "utf8", "-m", "graphql_desk.editor_worker", "--config-workspace", fixture.workspace]);
   assert.notEqual(fake.calls[0][2].cwd, fixture.workspace);
@@ -307,9 +326,9 @@ test("config staging is opt-in and requires bounded exact requests and matching 
     { ...stage, text: "x".repeat(1024 * 1024 + 1) },
     { ...stage, expected_hash: "not-a-hash" },
     { ...stage, extra: true },
-    { op: "config_file", workspace: fixture.workspace, action: "verify", token: "bad-token" },
-    { op: "config_file", workspace: fixture.workspace, action: "resume", receipt: "../invalid" },
-    { op: "config_file", workspace: fixture.workspace, action: "resume", receipt: "a".repeat(32769) },
+    { op: "config_file" as const, workspace: fixture.workspace, action: "verify", token: "bad-token" },
+    { op: "config_file" as const, workspace: fixture.workspace, action: "resume", receipt: "../invalid" },
+    { op: "config_file" as const, workspace: fixture.workspace, action: "resume", receipt: "a".repeat(32769) },
   ]) {
     const invalidSpawn = fakeSpawn();
     const candidate = setup(t, invalidSpawn, { configFiles: true });
@@ -328,7 +347,7 @@ test("config staging is opt-in and requires bounded exact requests and matching 
   }
   const malformed = fakeSpawn(child => child.stdout.write(JSON.stringify({ ok: true, token: "b".repeat(32) }) + "\n"));
   const candidate = setup(t, malformed, { configFiles: true });
-  await assert.rejects(candidate.worker.request({ op: "config_file", workspace: fixture.workspace, action: "verify", token }), generic);
+  await assert.rejects(candidate.worker.request({ op: "config_file" as const, workspace: fixture.workspace, action: "verify", token }), generic);
 });
 
 test("config stage failures expose only fixed phases and bounded native codes and stop the worker", async t => {
@@ -342,7 +361,7 @@ test("config stage failures expose only fixed phases and bounded native codes an
   ]) {
     const fake = fakeSpawn(child => child.stdout.write(JSON.stringify(response) + "\n"));
     const fixture = setup(t, fake, { configFiles: true });
-    await assert.rejects(fixture.worker.request({ op: "config_file", workspace: fixture.workspace, action: "stage",
+    await assert.rejects(fixture.worker.request({ op: "config_file" as const, workspace: fixture.workspace, action: "stage",
       file: "pyrightconfig.json", temporary: path.join(fixture.workspace, ".graphql-desk-01234567-89ab-cdef-0123-456789abcdef.tmp"),
       expected_hash: "a".repeat(64), text: "PRIVATE_CONFIG" }), expected);
     assert.equal(fake.children[0].killed, true);
@@ -363,18 +382,18 @@ test("real isolated persistent worker uses Unicode dirty external schema and rej
   const worker = createAnalysisWorker({ python, workspace, isTrusted: () => true });
   t.after(() => worker.dispose());
   const capture = { ...message(workspace), candidates: [sourcePath], documents: [{ id: "external", path: schemaPath, version: 2, is_dirty: true }] };
-  const prepared = await worker.request(capture);
+  const prepared = await worker.request(capture) as PrepareReply;
   assert.deepEqual(prepared.required_buffers, ["external"]);
   const schema = { path: schemaPath, version: 2, is_dirty: true, text: "# 😀 café\ntype Query { value: String }" };
   const request = { ...capture, id: prepared.id, schema_buffers: [schema] };
-  const analyzed = await worker.request({ ...request, op: "analyze" });
+  const analyzed = await worker.request({ ...request, op: "analyze" as const }) as AnalysisReply;
   assert.equal(analyzed.request.schemas[0].text, schema.text);
   assert.equal(analyzed.request.schemas[0].version, 2);
   assert.equal(analyzed.response.calls.length, 1);
-  assert.deepEqual(await worker.request({ ...request, op: "current" }), { ok: true, current: true });
+  assert.deepEqual(await worker.request({ ...request, op: "current" as const }), { ok: true, current: true });
   worker.invalidate();
-  await assert.rejects(worker.request({ ...request, op: "current" }), generic);
-  const refreshed = await worker.request(capture);
+  await assert.rejects(worker.request({ ...request, op: "current" as const }), generic);
+  const refreshed = await worker.request(capture) as PrepareReply;
   assert.notEqual(refreshed.id, prepared.id);
   assert.equal(await fs.readFile(sourcePath, "utf8"), source);
   assert.equal(await fs.readFile(schemaPath, "utf8"), "type Query { disk: String }");
@@ -400,7 +419,7 @@ test("exact launch flags, one active request and no queued concurrent work", asy
   const split = bytes.indexOf(Buffer.from("😀")) + 1;
   fake.children[0].stdout.write(bytes.subarray(0, split));
   fake.children[0].stdout.write(bytes.subarray(split));
-  assert.equal((await unicode).id, "😀");
+  assert.equal((await unicode as PrepareReply).id, "😀");
 });
 
 test("untrusted calls never spawn and disposal is final", async t => {
@@ -440,6 +459,7 @@ test("Windows teardown kills the interpreter process tree and falls back to the 
     fake.children[0].pid = 4321;
     worker.dispose();
     await assert.rejects(active, generic);
+    assert.ok(process.env.SystemRoot);
     assert.deepEqual(fake.calls[1].slice(0, 2), [path.join(process.env.SystemRoot, "System32", "taskkill.exe"), ["/PID", "4321", "/T", "/F"]]);
     fake.children[1].emit("exit", exitCode);
     assert.equal(fake.children[0].killed, exitCode !== 0, "failed tree termination falls back to killing the worker directly");
@@ -481,7 +501,7 @@ test("malformed, duplicate, nonfinite, invalid UTF8 and oversized replies kill s
 });
 
 test("stderr, process errors and unexpected exits are sanitized and force restart", async t => {
-  for (const kind of ["stderr", "error", "exit", "stdin", "stdout"]) {
+  for (const kind of ["stderr", "error", "exit", "stdin", "stdout"] as const) {
     const fake = fakeSpawn();
     const { worker, workspace } = setup(t, fake);
     const active = worker.request(message(workspace));
@@ -501,7 +521,7 @@ test("oversized request never spawns; mismatched analyze identity rejects", asyn
   const { worker, workspace } = setup(t, fake);
   await assert.rejects(worker.request({ ...message(workspace), padding: "x".repeat(MAX_FRAME_BYTES) }), generic);
   assert.equal(fake.calls.length, 0);
-  const active = worker.request({ ...message(workspace), op: "analyze", id: "expected", schema_buffers: [] });
+  const active = worker.request({ ...message(workspace), op: "analyze" as const, id: "expected", schema_buffers: [] });
   fake.children[0].stdout.write(JSON.stringify({ ok: true, id: "wrong", request: {}, response: {}, unavailable_schemas: [] }) + "\n");
   await assert.rejects(active, generic);
 });
@@ -539,7 +559,7 @@ test("analyze replies validate persisted facts against captured source identitie
   ].entries()) {
     const fake = fakeSpawn(child => child.stdout.write(JSON.stringify({ ...valid, ...result }) + "\n"));
     const { worker, workspace } = setup(t, fake);
-    const pending = worker.request({ ...message(workspace), op: "analyze", id: "job", schema_buffers: [] });
+    const pending = worker.request({ ...message(workspace), op: "analyze" as const, id: "job", schema_buffers: [] });
     if (index < 2) assert.deepEqual(await pending, { ...valid, ...result });
     else await assert.rejects(pending, generic);
   }
@@ -564,7 +584,7 @@ test("unused selection facts require matching diagnostic, document and decoded r
       response: { ...value.response, unused_selections: [item] }, unavailable_schemas: [], remote_schemas: [] };
     const fake = fakeSpawn(child => child.stdout.write(JSON.stringify(reply) + "\n"));
     const { worker, workspace } = setup(t, fake);
-    const pending = worker.request({ ...message(workspace), op: "analyze", id: "job", schema_buffers: [] });
+    const pending = worker.request({ ...message(workspace), op: "analyze" as const, id: "job", schema_buffers: [] });
     if (index === 0) assert.deepEqual(await pending, reply);
     else await assert.rejects(pending, generic);
   }
@@ -603,8 +623,8 @@ test("temporary-directory workspace falls back to an outside filesystem-root cwd
   fake.children[0].stdout.write(JSON.stringify(reply) + "\n");
   assert.deepEqual(await active, reply);
 });
-const http = require("node:http");
-const gql = require("graphql");
+import http = require("node:http");
+import gql = require("graphql");
 
 test("explicit remote refresh reaches real HTTP and analysis; aborted refresh cannot survive restart", async t => {
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "graphql-desk-remote-"));
@@ -616,9 +636,9 @@ test("explicit remote refresh reaches real HTTP and analysis; aborted refresh ca
   const schema = gql.buildSchema("type Query { value: String }");
   let hits = 0;
   let slow = false;
-  let contacted;
+  let contacted: (() => void) | undefined;
   const server = http.createServer(async (req, res) => {
-    const chunks = [];
+    const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk);
     hits += 1;
     assert.equal(req.headers["x-key"], "PRIVATE_MARKER");
@@ -631,37 +651,39 @@ test("explicit remote refresh reaches real HTTP and analysis; aborted refresh ca
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify(result));
   });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
   const config = path.join(workspace, "pyproject.toml");
-  await fs.writeFile(config, `[tool.graphql-desk]\nschema={url="http://127.0.0.1:${server.address().port}/PRIVATE_MARKER",headers={"X-Key"="\${env:TOKEN}"}}\nschema_output="graphql_desk_generated/default.pyi"\n`);
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  await fs.writeFile(config, `[tool.graphql-desk]\nschema={url="http://127.0.0.1:${address.port}/PRIVATE_MARKER",headers={"X-Key"="\${env:TOKEN}"}}\nschema_output="graphql_desk_generated/default.pyi"\n`);
   const worker = createAnalysisWorker({ python, workspace, isTrusted: () => true });
   t.after(() => worker.dispose());
   const capture = { ...message(workspace), candidates: [source] };
-  const prepared = await worker.request(capture);
+  const prepared = await worker.request(capture) as PrepareReply;
   assert.equal(hits, 0);
   assert.equal(prepared.remote_schemas.length, 1);
   const target = prepared.remote_schemas[0];
-  const refresh = { ...capture, op: "refresh", id: prepared.id, schema_buffers: [], ...target,
+  const refresh = { ...capture, op: "refresh" as const, id: prepared.id, schema_buffers: [], ...target,
     credential_revision: "credentials-1", environment: { TOKEN: "PRIVATE_MARKER" } };
-  const loaded = await worker.request(refresh);
+  const loaded = await worker.request(refresh) as RefreshReply;
   assert.equal(loaded.status, "ready");
   assert.notEqual(loaded.id, prepared.id);
   assert.equal(hits, 2);
   assert.equal(JSON.stringify(loaded).includes("PRIVATE_MARKER"), false);
-  const analyzedRequest = { ...capture, op: "analyze", id: loaded.id, schema_buffers: [],
+  const analyzedRequest = { ...capture, op: "analyze" as const, id: loaded.id, schema_buffers: [],
     remote_revisions: [{ ...target, revision: "credentials-1" }] };
-  const analyzed = await worker.request(analyzedRequest);
+  const analyzed = await worker.request(analyzedRequest) as AnalysisReply;
   assert.equal(analyzed.request.schemas.length, 1);
   assert.equal(analyzed.response.schemas.length, 1);
   assert.equal(analyzed.response.calls.length, 1);
-  const artifacts = await worker.request({ ...analyzedRequest, op: "artifacts" });
+  const artifacts = await worker.request({ ...analyzedRequest, op: "artifacts" as const }) as { input_fingerprint: string };
   assert.match(artifacts.input_fingerprint, /^[a-f0-9]{64}$/);
   assert.equal(JSON.stringify(artifacts).includes("PRIVATE_MARKER"), false);
-  assert.deepEqual(await worker.request({ ...analyzedRequest, op: "current" }), { ok: true, current: true });
+  assert.deepEqual(await worker.request({ ...analyzedRequest, op: "current" as const }), { ok: true, current: true });
   assert.equal(hits, 2);
   slow = true;
-  const contactedPromise = new Promise(resolve => { contacted = resolve; });
+  const contactedPromise = new Promise<void>(resolve => { contacted = resolve; });
   const abort = new AbortController();
   const active = worker.request({ ...refresh, id: loaded.id }, { signal: abort.signal });
   const rejected = assert.rejects(active, generic);
@@ -669,19 +691,19 @@ test("explicit remote refresh reaches real HTTP and analysis; aborted refresh ca
   abort.abort();
   await rejected;
   slow = false;
-  const restarted = await worker.request(capture);
+  const restarted = await worker.request(capture) as PrepareReply;
   assert.notEqual(restarted.id, loaded.id);
   await new Promise(resolve => setTimeout(resolve, 125));
-  const fresh = await worker.request({ ...refresh, id: restarted.id });
+  const fresh = await worker.request({ ...refresh, id: restarted.id }) as RefreshReply;
   assert.equal(fresh.status, "ready");
-  await assert.rejects(worker.request({ ...analyzedRequest, op: "current" }), generic);
+  await assert.rejects(worker.request({ ...analyzedRequest, op: "current" as const }), generic);
 });
 // A late refresh reply cannot pass the final trust check or pollute a restart.
 test("refresh replies are redacted and guarded after the await", async t => {
   let trusted = true;
   const fake = fakeSpawn();
   const { worker, workspace } = setup(t, fake, { isTrusted: () => trusted });
-  const request = { ...message(workspace), op: "refresh", id: "previous", schema_buffers: [],
+  const request = { ...message(workspace), op: "refresh" as const, id: "previous", schema_buffers: [],
     project: "project", schema_name: "default", credential_revision: "revision", environment: { TOKEN: "PRIVATE_MARKER" } };
   const refreshed = { ok: true, id: "next", project: "project", schema_name: "default",
     status: "ready", last_good: false, error: null };
@@ -727,7 +749,7 @@ test("analysis artifacts require captured live and saved-source fingerprints", a
   for (const reply of [valid, { ...valid, input_fingerprint: "private" }, { ...valid, saved_source_fingerprint: "private" }]) {
     const fake = fakeSpawn(child => child.stdout.write(JSON.stringify(reply) + "\n"));
     const { worker, workspace } = setup(t, fake);
-    const request = { ...message(workspace), op: "artifacts", id: "job", schema_buffers: [] };
+    const request = { ...message(workspace), op: "artifacts" as const, id: "job", schema_buffers: [] };
     if (reply.input_fingerprint === "private" || reply.saved_source_fingerprint === "private") await assert.rejects(worker.request(request), generic);
     else assert.deepEqual(await worker.request(request), valid);
   }
@@ -740,13 +762,13 @@ test("analysis artifacts require captured live and saved-source fingerprints", a
     body.subarray(i * analysisPageBytes, (i + 1) * analysisPageBytes), "gzip-artifacts-page"));
   const fake = fakeSpawn(child => frames.forEach(frame => child.stdout.write(frame)));
   const { worker, workspace } = setup(t, fake);
-  const request = { ...message(workspace), op: "artifacts", id: "job", schema_buffers: [] };
+  const request = { ...message(workspace), op: "artifacts" as const, id: "job", schema_buffers: [] };
   assert.deepEqual(await worker.request(request), large);
   for (const [frame, override] of [
     [frames[0], analyze],
     [analysisPage(0, 1, jsonLine(valid)), {}],
     [analysisPage(0, 1, jsonLine({ ...valid, id: "stale" }), "gzip-artifacts-page"), {}],
-  ]) {
+  ] as const) {
     const invalid = fakeSpawn(child => child.stdout.write(frame));
     const fixture = setup(t, invalid);
     await assert.rejects(fixture.worker.request({ ...request, ...override }), generic);
@@ -788,7 +810,7 @@ test("analysis artifacts validate operation provenance at the worker boundary", 
     { ...record, config_dependencies: [{ kind: "enum", name: "Color", value: "app.Color" }, { kind: "enum", name: "Color", value: "app.OtherColor" }] },
     { ...record, unexpected: true },
   ];
-  const wrap = provenance => ({ ...valid, projects: [{ ...project, provenance }] });
+  const wrap = (provenance: ReturnType<typeof packOperationRows> | Record<string, unknown>[]) => ({ ...valid, projects: [{ ...project, provenance }] });
   const packed = packOperationRows([record]);
   const wrongRef = { ...packed, rows: [{ ...packed.rows[0], schema_dependencies: [99] }] };
   const packedWrongProject = packOperationRows([malformed[3]]);
@@ -798,7 +820,7 @@ test("analysis artifacts validate operation provenance at the worker boundary", 
     ...malformed.map(provenance => wrap([provenance]))]) {
     const fake = fakeSpawn(child => child.stdout.write(JSON.stringify(reply) + "\n"));
     const { worker, workspace } = setup(t, fake);
-    const request = { ...message(workspace), op: "artifacts", id: "job", schema_buffers: [] };
+    const request = { ...message(workspace), op: "artifacts" as const, id: "job", schema_buffers: [] };
     if (reply === valid || reply.projects[0].provenance === packed) assert.deepEqual(await worker.request(request), valid);
     else await assert.rejects(worker.request(request), generic);
   }
@@ -818,6 +840,6 @@ test("parser overlay accepts only the fixed PEP 561 partial package paths", asyn
   ]) {
     const fake = fakeSpawn(child => child.stdout.write(JSON.stringify({ ...valid, parser_overlay: value }) + "\n"));
     const { worker, workspace } = setup(t, fake);
-    await assert.rejects(worker.request({ ...message(workspace), op: "artifacts", id: "job", schema_buffers: [] }), generic);
+    await assert.rejects(worker.request({ ...message(workspace), op: "artifacts" as const, id: "job", schema_buffers: [] }), generic);
   }
 });

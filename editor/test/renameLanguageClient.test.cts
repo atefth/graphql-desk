@@ -1,17 +1,64 @@
-"use strict";
+import assert = require("node:assert/strict");
+import { EventEmitter } from "node:events";
+import Module = require("node:module");
+import test = require("node:test");
+import type { Middleware } from "vscode-languageclient/node";
+import type { ApplyWorkspaceEditParams, ApplyWorkspaceEditResponse, CancellationToken, RenameParams, WorkspaceEdit } from "vscode-languageserver/node";
+import type { ExtractParams, RenameBridgeOptions, RenameLanguage, RenamePlan } from "../src/renameBridge";
+import { createRenameLanguageClient, stopLanguageClient } from "../src/renameLanguageClient";
 
-const assert = require("node:assert/strict");
-const { EventEmitter } = require("node:events");
-const Module = require("node:module");
-const test = require("node:test");
-const { createRenameLanguageClient, stopLanguageClient } = require("../src/renameLanguageClient");
+type Request = { method: string };
+type Send = (request: Request, params: unknown, token?: CancellationToken) => unknown;
+type ApplyEdit = (params: ApplyWorkspaceEditParams) => ApplyWorkspaceEditResponse | Promise<ApplyWorkspaceEditResponse>;
+type TestMiddleware = {
+  sendRequest(request: Request, params: unknown, token: CancellationToken | undefined, next: Send): unknown;
+  workspace: { handleApplyEdit(params: ApplyWorkspaceEditParams, next: ApplyEdit): ReturnType<ApplyEdit> };
+};
+type Launch = { module: string; transport: number; options?: { execArgv: string[] } };
+type State = {
+  starts: number; disposed: number; outputDisposed: number; requests: string[];
+  handlers: Map<string, (params: Omit<RenameParams, "newName"> & { newName?: string }) => Promise<unknown>>;
+  validatedEdits: WorkspaceEdit[]; launches: Launch[]; cwdBarrier?: Promise<void>;
+  startBarrier?: Promise<void>; debug?: boolean; validEdit?: boolean;
+  onRequest?: (request: Request) => void; reply?: boolean | Promise<boolean>;
+};
+type Options = RenameBridgeOptions & {
+  trusted?: boolean; language?: Partial<RenameLanguage>; middleware?: Partial<TestMiddleware>;
+};
+type MockUri = { scheme: string; toString?: () => string };
+type MockDocument = { uri: MockUri; languageId: string; version?: number; getText?: () => string };
+class MockPosition {
+  constructor(readonly line: number, readonly character: number) {}
+}
+type MockVscode = {
+  workspace: {
+    isTrusted: boolean;
+    onDidGrantWorkspaceTrust(handler: () => unknown): { dispose(): void };
+    openTextDocument?: () => Promise<MockDocument>;
+  };
+  window: { createOutputChannel(): { appendLine(): void; dispose(): void } };
+  Uri?: { parse(): MockUri }; Position?: typeof MockPosition;
+};
+const loader = Module as typeof Module & {
+  _load(request: string, parent?: NodeModule, isMain?: boolean): unknown;
+};
+const extraction: ExtractParams = { textDocument: { uri: "file:///fixture.py" }, version: 1, selection: { start: 0, end: 1 } };
+function deferred<T = void>() {
+  let release!: (value: T) => void;
+  const ready = new Promise<T>(resolve => { release = resolve; });
+  return { ready, release };
+}
 
-function fixture(t, { trusted = false, middleware, language = {}, ...bridgeOptions } = {}) {
-  const grants = new Set();
-  const state = { starts: 0, disposed: 0, outputDisposed: 0, requests: [], handlers: new Map(), validatedEdits: [], launches: [] };
+function fixture(t: test.TestContext, { trusted = false, middleware, language = {}, ...bridgeOptions }: Options = {}) {
+  const grants = new Set<() => unknown>();
+  const state: State = { starts: 0, disposed: 0, outputDisposed: 0, requests: [], handlers: new Map(), validatedEdits: [], launches: [] };
   class LanguageClient {
-    constructor(_id, _name, server, options) { this.options = options; this.server = server; }
-    onRequest(type, handler) { state.handlers.set(type.method, handler); }
+    private running = false;
+    constructor(
+      _id: string, _name: string, readonly server: { run: Launch; debug: Launch },
+      readonly options: { middleware: TestMiddleware },
+    ) {}
+    onRequest(type: Request, handler: NonNullable<ReturnType<State["handlers"]["get"]>>) { state.handlers.set(type.method, handler); }
     async start() {
       if (!this.running) {
         this.running = true;
@@ -24,7 +71,7 @@ function fixture(t, { trusted = false, middleware, language = {}, ...bridgeOptio
       }
       await state.startBarrier;
     }
-    async sendRequest(type, params, token) {
+    async sendRequest(type: Request, params: unknown, token?: CancellationToken) {
       // The installed client also routes automatic request startup through start().
       await this.start();
       const next = async () => { state.requests.push(type.method); state.onRequest?.(type); return state.reply ?? true; };
@@ -32,21 +79,24 @@ function fixture(t, { trusted = false, middleware, language = {}, ...bridgeOptio
         ? this.options.middleware.sendRequest(type, params, token, next) : next();
     }
     async dispose() { state.disposed += 1; this.running = false; }
-    validateWorkspaceEdit(edit) { state.validatedEdits.push(edit); return state.validEdit !== false; }
+    validateWorkspaceEdit(edit: WorkspaceEdit) { state.validatedEdits.push(edit); return state.validEdit !== false; }
   }
-  const originalLoad = Module._load;
-  const load = t.mock.method(Module, "_load", function(request, ...args) {
+  const originalLoad = loader._load;
+  const load = t.mock.method(loader, "_load", function(this: typeof loader, request: string, ...args: [NodeModule?, boolean?]) {
     return request === "vscode-languageclient/node" ? { LanguageClient, TransportKind: { ipc: 1 } }
       : originalLoad.call(this, request, ...args);
   });
-  const vscode = {
+  const vscode: MockVscode = {
     workspace: { isTrusted: trusted, onDidGrantWorkspaceTrust(handler) {
       grants.add(handler); return { dispose() { grants.delete(handler); } };
     } },
     window: { createOutputChannel() { return { appendLine() {}, dispose() { state.outputDisposed += 1; } }; } },
   };
-  const client = createRenameLanguageClient(vscode, language, { middleware, ...bridgeOptions });
+  const api = createRenameLanguageClient(vscode as unknown as Parameters<typeof createRenameLanguageClient>[0],
+    { prepareRename: () => null, rename: () => null, extractFragment: () => null, ...language },
+    { middleware: middleware as unknown as Middleware | undefined, ...bridgeOptions });
   load.mock.restore();
+  const client = { ...api, client: api.client as unknown as LanguageClient };
   t.after(() => client.stop());
   return { client, state, vscode, async grant() {
     vscode.workspace.isTrusted = true;
@@ -58,7 +108,7 @@ test("untrusted activation and requests never start the rename process", async t
   const f = fixture(t, { isTrusted: () => true });
   await f.client.start();
   assert.equal(f.state.starts, 0);
-  assert.equal(await f.client.extract({}), false);
+  assert.equal(await f.client.extract(extraction), false);
   await assert.rejects(f.client.client.sendRequest({ method: "textDocument/rename" }, {}), /trusted|Trust/);
   assert.equal(f.state.starts, 0);
   assert.deepEqual(f.state.requests, []);
@@ -70,7 +120,7 @@ test("a trust grant starts the existing provider after an untrusted no-op", asyn
   await f.grant();
   assert.equal(f.state.starts, 1);
   await f.client.start();
-  assert.equal(await f.client.extract({}), true);
+  assert.equal(await f.client.extract(extraction), true);
   assert.equal(f.state.starts, 1);
   assert.deepEqual(f.state.requests, ["graphqlDesk/extractFragment"]);
 });
@@ -78,7 +128,7 @@ test("a trust grant starts the existing provider after an untrusted no-op", asyn
 test("a trusted extract request can lazily start without relying on the grant event", async t => {
   const f = fixture(t);
   f.vscode.workspace.isTrusted = true;
-  assert.equal(await f.client.extract({}), true);
+  assert.equal(await f.client.extract(extraction), true);
   assert.equal(f.state.starts, 1);
 });
 
@@ -88,7 +138,7 @@ test("disposal removes the grant listener and prevents subsequent automatic star
   assert.equal(f.grants.size, 0);
   await f.grant();
   await f.client.start();
-  assert.equal(await f.client.extract({}), false);
+  assert.equal(await f.client.extract(extraction), false);
   await assert.rejects(f.client.client.sendRequest({ method: "textDocument/rename" }, {}), /trusted/);
   assert.equal(f.state.starts, 0);
   assert.equal(f.state.disposed, 1);
@@ -109,8 +159,8 @@ test("observed trust loss blocks requests and terminates the existing client", a
 
 test("trust loss during pending startup is rejected and the child is disposed", async t => {
   const f = fixture(t, { trusted: true });
-  let release;
-  f.state.startBarrier = new Promise(resolve => { release = resolve; });
+  const { ready, release } = deferred();
+  f.state.startBarrier = ready;
   const starting = f.client.start();
   assert.equal(f.state.starts, 1);
   f.vscode.workspace.isTrusted = false;
@@ -124,8 +174,8 @@ test("trust loss during pending startup is rejected and the child is disposed", 
 for (const dispose of [false, true]) {
   test(`${dispose ? "disposal" : "trust loss"} during cwd lookup prevents the initial child spawn`, async t => {
     const f = fixture(t, { trusted: true });
-    let release;
-    f.state.cwdBarrier = new Promise(resolve => { release = resolve; });
+    const { ready, release } = deferred();
+    f.state.cwdBarrier = ready;
     const starting = f.client.start();
     assert.equal(f.state.starts, 0);
     if (dispose) await f.client.stop();
@@ -150,14 +200,12 @@ test("trusted startup retains library IPC options and the existing debug argumen
   assert.equal(f.state.launches[0].options, undefined);
   assert.equal(d.state.launches[0].module, f.state.launches[0].module);
   assert.equal(d.state.launches[0].transport, 1);
-  assert.deepEqual(d.state.launches[0].options.execArgv, ["--nolazy", "--inspect=6009"]);
+  assert.deepEqual(d.state.launches[0].options?.execArgv, ["--nolazy", "--inspect=6009"]);
 });
 
 test("the final request and apply boundaries recheck trust after middleware waits", async t => {
-  let release;
-  let entered;
-  const waiting = new Promise(resolve => { entered = resolve; });
-  const held = new Promise(resolve => { release = resolve; });
+  const { ready: waiting, release: entered } = deferred();
+  const { ready: held, release } = deferred();
   const f = fixture(t, { trusted: true, middleware: {
     async sendRequest(type, params, token, next) { entered(); await held; return next(type, params, token); },
     workspace: { async handleApplyEdit(params, next) { await held; return next(params); } },
@@ -165,7 +213,7 @@ test("the final request and apply boundaries recheck trust after middleware wait
   await f.client.start();
   const request = f.client.client.sendRequest({ method: "textDocument/rename" }, {});
   let applied = false;
-  const applying = f.client.client.options.middleware.workspace.handleApplyEdit({}, () => { applied = true; return { applied: true }; });
+  const applying = f.client.client.options.middleware.workspace.handleApplyEdit({ edit: {} }, () => { applied = true; return { applied: true }; });
   await waiting;
   f.vscode.workspace.isTrusted = false;
   release();
@@ -180,7 +228,9 @@ test("trusted apply delegates the original versioned edit without rewriting it",
   const params = { edit: { documentChanges: [{ textDocument: { uri: "file:///a.py", version: 7 }, edits: [] }] } };
   const result = await f.client.client.options.middleware.workspace.handleApplyEdit(params, value => {
     assert.equal(value, params);
-    assert.equal(value.edit.documentChanges[0].textDocument.version, 7);
+    const change = value.edit.documentChanges?.[0];
+    assert.ok(change && "textDocument" in change);
+    assert.equal(change.textDocument.version, 7);
     return { applied: true };
   });
   assert.deepEqual(result, { applied: true });
@@ -189,10 +239,8 @@ test("trusted apply delegates the original versioned edit without rewriting it",
 test("trust loss during the delegated client's conversion wait blocks the final edit", async t => {
   const f = fixture(t, { trusted: true });
   await f.client.start();
-  let release;
-  let entered;
-  const waiting = new Promise(resolve => { entered = resolve; });
-  const converting = new Promise(resolve => { release = resolve; });
+  const { ready: waiting, release: entered } = deferred();
+  const { ready: converting, release } = deferred();
   let applied = false;
   const params = { edit: { documentChanges: [{ textDocument: { uri: "file:///a.py", version: 7 }, edits: [] }] } };
   const applying = f.client.client.options.middleware.workspace.handleApplyEdit(params, async value => {
@@ -224,22 +272,23 @@ test("trusted final validation preserves both accepted and rejected base version
 });
 
 test("a prepare response produced after trust loss cannot escape to the server", async t => {
-  let release;
-  let entered;
-  const waiting = new Promise(resolve => { entered = resolve; });
   const result = { placeholder: "Card", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 4 } } };
+  const { ready: waiting, release: entered } = deferred();
+  const pending = deferred<typeof result>();
   const f = fixture(t, { trusted: true, language: { prepareRename() {
-    entered(); return new Promise(resolve => { release = () => resolve(result); });
+    entered(); return pending.ready;
   } } });
   const uri = "file:///a.py";
   f.vscode.Uri = { parse: () => ({ scheme: "file" }) };
-  f.vscode.Position = class { constructor(line, character) { this.line = line; this.character = character; } };
+  f.vscode.Position = MockPosition;
   f.vscode.workspace.openTextDocument = async () => ({ uri: { scheme: "file", toString: () => uri }, languageId: "python" });
   await f.client.start();
-  const preparing = f.state.handlers.get("graphqlDesk/prepareFragmentRename")({ textDocument: { uri }, position: result.range.start });
+  const prepare = f.state.handlers.get("graphqlDesk/prepareFragmentRename");
+  assert.ok(prepare);
+  const preparing = prepare({ textDocument: { uri }, position: result.range.start });
   await waiting;
   f.vscode.workspace.isTrusted = false;
-  release();
+  pending.release(result);
   assert.equal(await preparing, null);
   assert.equal(f.state.disposed, 1);
 });
@@ -252,20 +301,21 @@ test("rename plans retain exact source versions and are withheld when trust chan
     positionRange: { start: { line: 0, character: 9 }, end: { line: 0, character: 13 } }, replacement: "UserCard",
   }] } });
   f.vscode.Uri = { parse: () => ({ scheme: "file" }) };
-  f.vscode.Position = class { constructor(line, character) { this.line = line; this.character = character; } };
+  f.vscode.Position = MockPosition;
   f.vscode.workspace.openTextDocument = async () => ({ uri: { scheme: "file", toString: () => uri },
     languageId: "python", version: 7, getText: () => source });
   const params = { textDocument: { uri }, position: { line: 0, character: 10 }, newName: "UserCard" };
   const plan = f.state.handlers.get("graphqlDesk/fragmentRenamePlan");
-  const result = await plan(params);
+  assert.ok(plan);
+  const result = await plan(params) as RenamePlan | null;
+  assert.ok(result);
   assert.equal(result.targets[0].version, 7);
   assert.equal(result.targets[0].text, source);
   assert.equal(result.targets[0].edits[0].newText, "UserCard");
-  let release;
-  let entered;
-  const waiting = new Promise(resolve => { entered = resolve; });
-  f.state.onRequest = entered;
-  f.state.reply = new Promise(resolve => { release = resolve; });
+  const { ready: waiting, release: entered } = deferred();
+  const { ready: reply, release } = deferred<boolean>();
+  f.state.onRequest = () => entered();
+  f.state.reply = reply;
   const pending = plan(params);
   await waiting;
   f.vscode.workspace.isTrusted = false;
@@ -274,10 +324,26 @@ test("rename plans retain exact source versions and are withheld when trust chan
   assert.equal(f.state.disposed, 1);
 });
 
+class TestChild extends EventEmitter {
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+  stdout?: { closed: boolean };
+  stderr?: { closed: boolean };
+  kill?: () => boolean;
+}
+
+function stop(
+  client: { serverProcess?: TestChild; dispose(): Promise<void> },
+  output: { dispose(): void; error?(message: string): void },
+) {
+  return stopLanguageClient({
+    get serverProcess() { return client.serverProcess as unknown as Parameters<typeof stopLanguageClient>[0]["serverProcess"]; },
+    dispose: () => client.dispose(),
+  }, { dispose: () => output.dispose(), error: message => output.error?.(String(message)) });
+}
+
 test("failed startup shuts down its child and disposes the output channel", async () => {
-  const server = new EventEmitter();
-  server.exitCode = null;
-  server.signalCode = null;
+  const server = new TestChild();
   server.kill = () => {
     queueMicrotask(() => {
       server.exitCode = 1;
@@ -287,9 +353,9 @@ test("failed startup shuts down its child and disposes the output channel", asyn
     return true;
   };
   let outputDisposed = false;
-  let currentServer = server;
+  let currentServer: TestChild | undefined = server;
 
-  await stopLanguageClient({
+  await stop({
     get serverProcess() { return currentServer; },
     async dispose() {
       currentServer = undefined;
@@ -302,15 +368,13 @@ test("failed startup shuts down its child and disposes the output channel", asyn
 });
 
 test("shutdown keeps its output channel until late child exit logging and stdio close", async () => {
-  const server = new EventEmitter();
-  server.exitCode = null;
-  server.signalCode = null;
+  const server = new TestChild();
   server.stdout = { closed: false };
   server.stderr = { closed: false };
   let disposed = false;
   let logged = false;
   server.on("exit", () => { assert.equal(disposed, false); logged = true; });
-  const stopping = stopLanguageClient({ serverProcess: server, async dispose() {} },
+  const stopping = stop({ serverProcess: server, async dispose() {} },
     { dispose() { disposed = true; } });
   await Promise.resolve();
   assert.equal(disposed, false);
@@ -327,26 +391,23 @@ test("shutdown keeps its output channel until late child exit logging and stdio 
 });
 
 test("an already exited child with closed streams does not wait for a past close event", async () => {
-  const server = new EventEmitter();
+  const server = new TestChild();
   server.exitCode = 0;
-  server.signalCode = null;
   server.stdout = { closed: true };
   server.stderr = { closed: true };
   let disposed = false;
-  await stopLanguageClient({ serverProcess: server, async dispose() {} }, { dispose() { disposed = true; } });
+  await stop({ serverProcess: server, async dispose() {} }, { dispose() { disposed = true; } });
   assert.equal(disposed, true);
   assert.equal(server.listenerCount("close"), 0);
 });
 
 for (const throws of [false, true]) {
   test(`failed child kill ${throws ? "throw" : "return"} reports pending cleanup until real close`, async () => {
-    const server = new EventEmitter();
-    server.exitCode = null;
-    server.signalCode = null;
+    const server = new TestChild();
     server.kill = () => { if (throws) throw new Error("PRIVATE_NATIVE_FAILURE"); return false; };
     let disposed = 0;
-    const messages = [];
-    const stopping = stopLanguageClient({ serverProcess: server, async dispose() { throw new Error("PRIVATE_DISPOSE_FAILURE"); } },
+    const messages: string[] = [];
+    const stopping = stop({ serverProcess: server, async dispose() { throw new Error("PRIVATE_DISPOSE_FAILURE"); } },
       { error(message) { messages.push(message); }, dispose() { disposed += 1; } });
     await assert.rejects(stopping, /cleanup is pending/);
     assert.equal(disposed, 0);
@@ -366,7 +427,7 @@ test("successful shutdown still disposes the owned output channel", async () => 
   let clientDisposed = false;
   let outputDisposed = false;
 
-  await stopLanguageClient({ async dispose() { clientDisposed = true; } },
+  await stop({ async dispose() { clientDisposed = true; } },
     { dispose() { outputDisposed = true; } });
 
   assert.equal(clientDisposed, true);

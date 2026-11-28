@@ -1,14 +1,27 @@
-"use strict";
-const assert = require("node:assert/strict");
-const path = require("node:path");
-const fsSync = require("node:fs");
-const { createHash } = require("node:crypto");
-const vscode = require("vscode");
-const fs = require("node:fs/promises");
-const artifactModule = require("../src/ownedAnalysisArtifacts");
+import assert = require("node:assert/strict");
+import path = require("node:path");
+import fsSync = require("node:fs");
+import { createHash } from "node:crypto";
+import vscode = require("vscode");
+import fs = require("node:fs/promises");
+import artifactModule = require("../src/ownedAnalysisArtifacts");
+import type generationTypes = require("../src/analysisGenerations");
+import type workerTypes = require("../src/analysisWorker");
+import { type HostResult, hoverText, requiredEnv } from "./recoveryHost.cjs";
+
+type ArtifactWorker = ReturnType<typeof workerTypes.createAnalysisWorker>;
+type Publisher = ReturnType<typeof generationTypes.createAnalysisGenerations>;
+type ReadGeneration = NonNullable<ReturnType<typeof generationTypes.generationFiles>>;
+type ColdTrace = Record<string, unknown> & { stage: string; elapsedMs: number; setting?: string; files?: number };
+type Doctor = { exitCode: number; checks: { name: string; status: string }[]; runtime: { executable: string }; versions: unknown };
+type FactoryResult = HostResult & { pylance: Record<string, unknown>; generatedFiles: boolean; doctor?: unknown; lifecycle: {
+  coldTrace: ColdTrace[]; skipTraces: string[];
+  unsavedEditBefore?: { embeddedOperation: string | null; [name: string]: unknown };
+  unsavedEditAfter?: { embeddedOperation: string | null; [name: string]: unknown };
+} };
 const { createOwnedAnalysisArtifacts } = artifactModule;
 
-async function until(check, label, milliseconds = 30000) {
+async function until(check: () => unknown | Promise<unknown>, label: string, milliseconds = 30000) {
   const deadline = Date.now() + milliseconds;
   while (Date.now() < deadline) {
     if (await check()) return true;
@@ -18,12 +31,12 @@ async function until(check, label, milliseconds = 30000) {
   return false;
 }
 
-exports.run = async () => {
+export async function run() {
   const started = Date.now();
-  const results = { host: vscode.version, pylance: {}, generatedFiles: true, lifecycle: { coldTrace: [], skipTraces: [] } };
-  const mark = (stage, details = {}) => results.lifecycle.coldTrace.push({ stage, elapsedMs: Date.now() - started, ...details });
-  const workerCalls = new Map();
-  const consumerUri = vscode.Uri.file(path.join(process.env.GRAPHQL_DESK_TEST_WORKSPACE, "consumer.py"));
+  const results: FactoryResult = { host: vscode.version, pylance: {}, generatedFiles: true, lifecycle: { coldTrace: [], skipTraces: [] } };
+  const mark = (stage: string, details: Record<string, unknown> = {}) => results.lifecycle.coldTrace.push({ stage, elapsedMs: Date.now() - started, ...details });
+  const workerCalls = new Map<string, number>();
+  const consumerUri = vscode.Uri.file(path.join(requiredEnv("GRAPHQL_DESK_TEST_WORKSPACE"), "consumer.py"));
   const settingChanges = vscode.workspace.onDidChangeConfiguration(event => {
     if (event.affectsConfiguration("python.analysis.stubPath", consumerUri)) {
       mark("pylance.stubPath.changed", {
@@ -33,11 +46,11 @@ exports.run = async () => {
     }
   });
   const executeCommand = vscode.commands.executeCommand.bind(vscode.commands);
-  vscode.commands.executeCommand = async (command, ...args) => {
-    if (command !== "python.analysis.restartLanguageServer") return executeCommand(command, ...args);
+  vscode.commands.executeCommand = async <T = unknown,>(command: string, ...args: unknown[]): Promise<T> => {
+    if (command !== "python.analysis.restartLanguageServer") return executeCommand<T>(command, ...args);
     mark("pylance.restart.started", { setting: vscode.workspace.getConfiguration("python", consumerUri).get("analysis.stubPath", "") });
     try {
-      const result = await executeCommand(command, ...args);
+      const result = await executeCommand<T>(command, ...args);
       mark("pylance.restart.returned", { setting: vscode.workspace.getConfiguration("python", consumerUri).get("analysis.stubPath", "") });
       return result;
     } catch (error) {
@@ -46,18 +59,18 @@ exports.run = async () => {
     }
   };
   const createOutputChannel = vscode.window.createOutputChannel.bind(vscode.window);
-  vscode.window.createOutputChannel = (name, ...args) => {
-    const channel = createOutputChannel(name, ...args);
+  vscode.window.createOutputChannel = ((name: string, ...args: unknown[]) => {
+    const channel = Reflect.apply(createOutputChannel, vscode.window, [name, ...args]) as vscode.OutputChannel;
     if (name !== "GraphQL Desk") return channel;
     return new Proxy(channel, { get(target, property) {
-      if (property === "appendLine") return value => {
+      if (property === "appendLine") return (value: string) => {
         results.lifecycle.skipTraces.push(value);
         return target.appendLine(value);
       };
       const value = Reflect.get(target, property, target);
       return typeof value === "function" ? value.bind(target) : value;
     } });
-  };
+  }) as typeof createOutputChannel;
   try {
     for (const id of ["ms-python.python", "ms-python.vscode-pylance"]) {
       const extension = vscode.extensions.getExtension(id);
@@ -66,25 +79,27 @@ exports.run = async () => {
       results.pylance[id] = extension.packageJSON.version;
       assert.equal(extension.packageJSON.version, id === "ms-python.python" ? "2026.10.0" : "2026.4.1");
     }
-    const generated = JSON.parse(await fs.readFile(process.env.GRAPHQL_DESK_ARTIFACTS_PATH, "utf8"));
+    const generated = JSON.parse(await fs.readFile(requiredEnv("GRAPHQL_DESK_ARTIFACTS_PATH"), "utf8"));
     assert.ok(generated.initial.length > 1 && generated.nullable.length > 1);
-    const workspace = process.env.GRAPHQL_DESK_TEST_WORKSPACE;
-    let stubRoot = process.env.GRAPHQL_DESK_STUB_ROOT;
-    const workerModule = require("../src/analysisWorker");
+    const workspace = requiredEnv("GRAPHQL_DESK_TEST_WORKSPACE");
+    let stubRoot = requiredEnv("GRAPHQL_DESK_STUB_ROOT");
+    const workerModule: typeof workerTypes = require("../src/analysisWorker");
     const createWorker = workerModule.createAnalysisWorker;
     workerModule.createAnalysisWorker = options => {
       const worker = createWorker(options);
       return new Proxy(worker, { get(target, property) {
-        if (property === "request") return async (message, requestOptions) => {
+        if (property === "request") return async (...requestArgs: Parameters<ArtifactWorker["request"]>) => {
+          const [message, requestOptions] = requestArgs;
           const count = (workerCalls.get(message.op) ?? 0) + 1;
           workerCalls.set(message.op, count);
           const traceCall = count === 1 || message.op === "artifacts";
-          if (traceCall) mark(`worker.${message.op}.started`, { candidates: message.candidates?.length, buffers: message.buffers?.length });
+          if (traceCall) mark(`worker.${message.op}.started`, { candidates: (message.candidates as unknown[] | undefined)?.length, buffers: (message.buffers as unknown[] | undefined)?.length });
           try {
             const reply = await target.request(message, requestOptions);
-            if (traceCall) mark(`worker.${message.op}.returned`, { ok: reply.ok, projects: reply.projects?.length,
-              files: reply.projects?.reduce((total, project) => total + (project.files?.length ?? 0), 0),
-              unavailableSchemas: reply.unavailable_schemas?.length });
+            const observed = reply as { ok?: boolean; projects?: { files?: unknown[] }[]; unavailable_schemas?: unknown[] };
+            if (traceCall) mark(`worker.${message.op}.returned`, { ok: observed.ok, projects: observed.projects?.length,
+              files: observed.projects?.reduce((total, project) => total + (project.files?.length ?? 0), 0),
+              unavailableSchemas: observed.unavailable_schemas?.length });
             return reply;
           } catch (error) { if (traceCall) mark(`worker.${message.op}.failed`, { error: String(error) }); throw error; }
         };
@@ -99,7 +114,7 @@ exports.run = async () => {
         const handle = createArtifacts(...args);
         mark("publisher.create.returned", { files: args[4]?.length });
         return new Proxy(handle, { get(target, property) {
-          if (property === "publish") return async (...publishArgs) => {
+          if (property === "publish") return async (...publishArgs: Parameters<typeof handle.publish>) => {
             const changed = await target.publish(...publishArgs);
             const signature = createHash("sha256").update(JSON.stringify(publishArgs[0])).digest("hex").slice(0, 12);
             mark("publisher.publish.returned", { files: publishArgs[0]?.length, root: args[2], generatedPackage: args[3], changed, signature });
@@ -110,18 +125,19 @@ exports.run = async () => {
         } });
       } catch (error) { mark("publisher.create.failed", { error: String(error) }); throw error; }
     };
-    const generationModule = require("../src/analysisGenerations");
+    const generationModule: typeof generationTypes = require("../src/analysisGenerations");
     const createGenerations = generationModule.createAnalysisGenerations;
     generationModule.createAnalysisGenerations = (...args) => {
       const publisher = createGenerations(...args);
       return new Proxy(publisher, { get(target, property) {
-        if (property === "recover" || property === "publish") return async (...methodArgs) => {
+        if (property === "recover" || property === "publish") return async (...methodArgs: Parameters<Publisher["publish"]> | Parameters<Publisher["recover"]>) => {
           const publishing = property === "publish";
           const inputFingerprint = methodArgs[publishing ? 4 : 2];
           const savedSourceFingerprint = methodArgs[publishing ? 5 : 3];
           const operationManifest = methodArgs[publishing ? 6 : 4];
           const operationManifestSignature = createHash("sha256").update(JSON.stringify(operationManifest)).digest("hex");
-          const outputFiles = publishing ? [...methodArgs[0]].flatMap(([packageName, files]) => files.map(file => {
+          const publishArgs = publishing ? methodArgs as Parameters<Publisher["publish"]> : null;
+          const outputFiles = publishArgs ? [...publishArgs[0]].flatMap(([packageName, files]) => files.map(file => {
             const prefix = `${packageName.replaceAll(".", "/")}/`;
             return { path: file.relative_path, sha256: createHash("sha256").update(
               artifactModule.renderOwnedAnalysisArtifact(packageName, file.relative_path.slice(prefix.length), file.text),
@@ -134,7 +150,7 @@ exports.run = async () => {
             operationManifestSignature, packagesSignature, selectedSetting,
           });
           try {
-            const changed = await target[property](...methodArgs);
+            const changed: unknown = await Reflect.apply(target[property], target, methodArgs);
             mark(`generation.${property}.returned`, {
               changed: Boolean(changed),
               analysisId: methodArgs[1],
@@ -145,7 +161,7 @@ exports.run = async () => {
             });
             return changed;
           } catch (error) {
-            mark(`generation.${property}.failed`, { error: error?.name || "Error" });
+            mark(`generation.${property}.failed`, { error: error instanceof Error ? error.name : "Error" });
             throw error;
           }
         };
@@ -163,22 +179,16 @@ exports.run = async () => {
         if (typeof projectStubPath === "string") return path.resolve(workspace, projectStubPath);
       } catch { /* Use the Pylance setting when no project stubPath is active. */ }
       return path.resolve(workspace, vscode.workspace.getConfiguration("python", consumerUri)
-        .get("analysis.stubPath", path.relative(workspace, process.env.GRAPHQL_DESK_STUB_ROOT)));
+        .get("analysis.stubPath", path.relative(workspace, requiredEnv("GRAPHQL_DESK_STUB_ROOT"))));
     };
     stubRoot = selectedStubRoot();
     const documentStubPath = () => path.join(selectedStubRoot(), "graphql_desk_generated", "_documents", "default", "d0.pyi");
     await extension.activate();
     mark("extension.activation.returned", { active: extension.isActive });
-    const hover = async (line, character) => {
-      const items = await vscode.commands.executeCommand("vscode.executeHoverProvider", consumerUri, new vscode.Position(line, character)) || [];
-      return items.flatMap(item => item.contents.map(content => typeof content === "string" ? content : content.value)).join("\n");
-    };
-    const hoverAt = async position => {
-      const items = await vscode.commands.executeCommand("vscode.executeHoverProvider", consumerUri, position) || [];
-      return items.flatMap(item => item.contents.map(content => typeof content === "string" ? content : content.value)).join("\n");
-    };
+    const hover = (line: number, character: number) => hoverText(consumerUri, new vscode.Position(line, character));
+    const hoverAt = (position: vscode.Position) => hoverText(consumerUri, position);
     const diagnostics = () => vscode.languages.getDiagnostics(consumerUri);
-    const observed = { result: "", selected: "", count: "", diagnostics: [] };
+    const observed = { result: "", selected: "", count: "", diagnostics: [] as string[] };
     const ready = await until(async () => {
       observed.result = await hover(7, 2);
       observed.selected = await hover(8, 2);
@@ -205,31 +215,31 @@ exports.run = async () => {
     }, "generated result and variable types");
     results.pylance = { ...results.pylance, ...observed };
     assert.ok(ready, JSON.stringify(observed));
-    let doctor;
+    let doctor: Doctor | undefined;
     const doctorReady = await until(async () => {
-      doctor = await vscode.commands.executeCommand("graphqlDesk.doctor");
-      return doctor.exitCode === 0;
+      doctor = await vscode.commands.executeCommand<Doctor>("graphqlDesk.doctor");
+      return doctor?.exitCode === 0;
     }, "Doctor verifies the selected live generation");
-    assert.ok(doctorReady, JSON.stringify(doctor));
+    assert.ok(doctorReady && doctor, JSON.stringify(doctor));
     for (const name of ["configuration", "project-ownership", "active-editor", "active-python-extension", "active-checker",
       "generated-ownership", "live-bridge"]) {
       assert.equal(doctor.checks.find(item => item.name === name)?.status, "ready", JSON.stringify(doctor));
     }
     assert.equal(fsSync.realpathSync.native(doctor.runtime.executable).toLowerCase(),
-      fsSync.realpathSync.native(process.env.GRAPHQL_DESK_PYTHON).toLowerCase());
+      fsSync.realpathSync.native(requiredEnv("GRAPHQL_DESK_PYTHON")).toLowerCase());
     results.doctor = { exitCode: doctor.exitCode, checks: doctor.checks, versions: doctor.versions };
     const trace = results.lifecycle.coldTrace;
-    const artifactsIndex = trace.findIndex(item => item.stage === "worker.artifacts.returned" && item.ok && item.files > 0);
+    const artifactsIndex = trace.findIndex(item => item.stage === "worker.artifacts.returned" && item.ok && (item.files ?? 0) > 0);
     const publicationIndex = trace.findIndex((item, index) => index > artifactsIndex &&
-      item.stage === "generation.publish.returned" && item.changed && item.setting.includes("/generations/"));
+      item.stage === "generation.publish.returned" && item.changed && item.setting?.includes("/generations/"));
     const hoverIndex = trace.findIndex(item => item.stage === "pylance.hover.indexed");
     assert.ok(artifactsIndex >= 0 && publicationIndex > artifactsIndex && hoverIndex > publicationIndex,
       JSON.stringify(trace));
     const hoverElapsedMs = trace[hoverIndex].elapsedMs;
     const publicationAtHover = trace.filter(item => item.stage === "generation.publish.returned" && item.changed &&
-      item.setting.includes("/generations/") && item.elapsedMs <= hoverElapsedMs).at(-1);
+      item.setting?.includes("/generations/") && item.elapsedMs <= hoverElapsedMs).at(-1);
     const rootAtHover = trace.filter(item => item.stage === "pylance.stubPath.changed" && item.elapsedMs <= hoverElapsedMs).at(-1)?.setting;
-    assert.ok(publicationAtHover, JSON.stringify(trace));
+    assert.ok(publicationAtHover?.setting && rootAtHover, JSON.stringify(trace));
     assert.equal(path.resolve(workspace, publicationAtHover.setting), path.resolve(workspace, rootAtHover));
     await Promise.all([
       fs.access(path.join(workspace, publicationAtHover.setting, "complete.json")),
@@ -239,11 +249,11 @@ exports.run = async () => {
     results.pylance.selectedType = observed.selected;
     results.pylance.countType = observed.count;
     results.pylance.variableError = observed.diagnostics;
-    assert.match(results.pylance.selectedType, /String|str/);
-    assert.match(results.pylance.countType, /Int|int/);
-    assert.ok(results.pylance.variableError.length);
+    assert.match(observed.selected, /String|str/);
+    assert.match(observed.count, /Int|int/);
+    assert.ok(observed.diagnostics.length);
     results.lifecycle.publishedRealWorkerArtifacts = generated.initial.length;
-    const snapshotKey = item => JSON.stringify([item.inputFingerprint, item.savedSourceFingerprint,
+    const snapshotKey = (item: ColdTrace) => JSON.stringify([item.inputFingerprint, item.savedSourceFingerprint,
       item.operationManifestSignature, item.packagesSignature, item.selectedSetting]);
     const previousSnapshots = new Set(trace.filter(item => item.stage === "generation.publish.started").map(snapshotKey));
     const peerUri = vscode.Uri.file(path.join(workspace, "peer.py"));
@@ -290,12 +300,13 @@ exports.run = async () => {
       const diagnostic = diagnostics().some(item => /Cannot query field.*missing/.test(item.message));
       const affectedHover = await hoverAt(selectedPosition);
       const unaffectedHover = await hoverAt(otherIdPosition);
-      results.lifecycle.invalidOperationProbe = { diagnostic, diagnosticMessages: diagnostics().map(item => `${item.source}:${item.message}`), affectedUnavailable: /GraphqlDeskUnavailable/.test(affected),
+      const probe = { diagnostic, diagnosticMessages: diagnostics().map(item => `${item.source}:${item.message}`), affectedUnavailable: /GraphqlDeskUnavailable/.test(affected),
         affectedHover, unaffectedHover, unaffectedPrecise: /\bID\b|\bstr\b/.test(unaffectedHover) && !/\bAny\b/.test(unaffectedHover),
         unaffectedDocumentTyped: /GraphqlDeskDocument/.test(unaffected) };
-      return diagnostic && results.lifecycle.invalidOperationProbe.affectedUnavailable &&
+      results.lifecycle.invalidOperationProbe = probe;
+      return diagnostic && probe.affectedUnavailable &&
         /Unknown/i.test(affectedHover) && !/String|\bstr\b/i.test(affectedHover) &&
-        results.lifecycle.invalidOperationProbe.unaffectedPrecise && results.lifecycle.invalidOperationProbe.unaffectedDocumentTyped;
+        probe.unaffectedPrecise && probe.unaffectedDocumentTyped;
     }, "invalid operation is unavailable with a diagnostic while the independent operation stays precisely typed", 45000);
     assert.ok(results.lifecycle.invalidOperationIsolation, JSON.stringify(results.lifecycle.invalidOperationProbe));
     const repair = new vscode.WorkspaceEdit();
@@ -307,25 +318,27 @@ exports.run = async () => {
       const affectedHover = await hoverAt(selectedPosition);
       const unaffectedHover = await hoverAt(otherIdPosition);
       const invalidDiagnostic = diagnostics().some(item => /Cannot query field.*missing/.test(item.message));
-      results.lifecycle.repairedOperationProbe = { affectedDocumentTyped: /GraphqlDeskDocument/.test(affected),
+      const probe = { affectedDocumentTyped: /GraphqlDeskDocument/.test(affected),
         affectedHover, unaffectedHover, invalidDiagnostic };
-      return results.lifecycle.repairedOperationProbe.affectedDocumentTyped && /String|str/.test(affectedHover) &&
+      results.lifecycle.repairedOperationProbe = probe;
+      return probe.affectedDocumentTyped && /String|str/.test(affectedHover) &&
         /\bID\b|\bstr\b/.test(unaffectedHover) && !invalidDiagnostic;
     }, "repair restores affected typing and removes its validation diagnostic", 45000);
     assert.ok(results.lifecycle.invalidOperationRepair, JSON.stringify(results.lifecycle.repairedOperationProbe));
     results.lifecycle.unaffectedOperationPreserved = true;
     const documentStubBefore = await fs.readFile(documentStubPath(), "utf8");
     const pinned = generationModule.generationFiles(vscode, workspace, selectedStubRoot());
+    assert.ok(pinned);
     const pinnedDocument = await vscode.workspace.openTextDocument(vscode.Uri.file(documentStubPath()));
     await vscode.window.showTextDocument(pinnedDocument, { viewColumn: vscode.ViewColumn.Two, preview: false, preserveFocus: true });
     assert.equal(pinnedDocument.isDirty, false);
     const pinnedVersion = pinnedDocument.version;
     const pinnedText = pinnedDocument.getText();
-    const sequence = directory => Number(/^g-(\d+)-/.exec(path.basename(directory))?.[1]);
-    async function preciseGenerationAfter(previous, integer) {
+    const sequence = (directory: string) => Number(/^g-(\d+)-/.exec(path.basename(directory))?.[1]);
+    async function preciseGenerationAfter(previous: string, integer: boolean) {
       const selected = selectedStubRoot();
       if (!(sequence(selected) > sequence(previous)) || !trace.some(item => item.stage === "generation.publish.returned" &&
-          item.changed && path.resolve(workspace, item.setting) === selected)) return null;
+          item.changed && item.setting && path.resolve(workspace, item.setting) === selected)) return null;
       const currentHover = await hover(8, 2);
       const siblingHover = await hoverAt(otherIdPosition);
       const errors = new Set(diagnostics().filter(item => item.severity === vscode.DiagnosticSeverity.Error)
@@ -362,8 +375,8 @@ exports.run = async () => {
       documentStub: await fs.readFile(documentStubPath(), "utf8").catch(() => null),
     };
     assert.ok(results.pylance.unsavedOperationRefresh);
-    let editedGeneration;
-    assert.ok(await until(async () => editedGeneration = await preciseGenerationAfter(pinned.directory, true),
+    const observedGenerations: { edited?: string | null; restored?: string | null } = {};
+    assert.ok(await until(async () => observedGenerations.edited = await preciseGenerationAfter(pinned.directory, true),
       "a newer generation provides precise Int hover and the expected assignment errors"));
     results.lifecycle.unsavedPythonBufferPreserved = consumer.isDirty && await fs.readFile(consumerUri.fsPath, "utf8").then(text => text === consumerOnDisk);
     assert.ok(results.lifecycle.unsavedPythonBufferPreserved, "The GraphQL edit must remain unsaved and leave the Python file unchanged on disk");
@@ -385,16 +398,19 @@ exports.run = async () => {
     restoreSource.replace(consumer.uri, new vscode.Range(consumer.positionAt(0), consumer.positionAt(consumer.getText().length)), originalSource);
     assert.equal(await vscode.workspace.applyEdit(restoreSource), true);
     assert.ok(await until(async () => /String/.test(await hover(8, 2)) && !/None/.test(await hover(8, 2)), "restored operation republishes its original type"));
-    let restoredGeneration;
-    assert.ok(await until(async () => restoredGeneration = await preciseGenerationAfter(editedGeneration, false),
+    const editedGeneration = observedGenerations.edited;
+    assert.ok(editedGeneration);
+    assert.ok(await until(async () => observedGenerations.restored = await preciseGenerationAfter(editedGeneration, false),
       "the restored operation has newer precise String typing and rejects bad variables"));
+    const restoredGeneration = observedGenerations.restored;
+    assert.ok(restoredGeneration);
     assert.notEqual(restoredGeneration, pinned.directory);
     assert.equal(pinnedDocument.isClosed, false);
     assert.equal(pinnedDocument.isDirty, false);
     assert.equal(pinnedDocument.version, pinnedVersion);
     assert.equal(pinnedDocument.getText(), pinnedText);
     const retained = pinned.verify();
-    const identities = generation => [generation.identity, generation.manifestIdentity,
+    const identities = (generation: ReadGeneration) => [generation.identity, generation.manifestIdentity,
       ...[...generation.files.values()].map(item => item.identity)].map(({ dev, ino }) => [dev, ino]);
     assert.deepEqual(identities(retained), identities(pinned));
     assert.deepEqual(retained.manifestBytes, pinned.manifestBytes);
@@ -434,11 +450,11 @@ exports.run = async () => {
     ].join("\n");
     const fragmentConsumerEdit = new vscode.WorkspaceEdit();
     fragmentConsumerEdit.replace(consumer.uri, new vscode.Range(consumer.positionAt(0), consumer.positionAt(consumer.getText().length)), fragmentConsumerSource);
-    const restartCalls = [];
+    const restartCalls: unknown[] = [];
     const executeCommand = vscode.commands.executeCommand.bind(vscode.commands);
-    vscode.commands.executeCommand = async (command, ...args) => {
+    vscode.commands.executeCommand = async <T = unknown,>(command: string, ...args: unknown[]): Promise<T> => {
       if (command === "python.analysis.restartLanguageServer") restartCalls.push({ time: Date.now() });
-      return executeCommand(command, ...args);
+      return executeCommand<T>(command, ...args);
     };
     try {
       assert.equal(await vscode.workspace.applyEdit(fragmentEdit), true);
@@ -446,21 +462,15 @@ exports.run = async () => {
       await vscode.window.showTextDocument(consumer, { preview: false });
       const valueOffset = fragmentConsumerSource.indexOf("user_id = read_card") + 1;
       const valuePosition = consumer.positionAt(valueOffset);
-      const fragmentHover = async () => {
-        const items = await vscode.commands.executeCommand("vscode.executeHoverProvider", consumerUri, valuePosition) || [];
-        return items.flatMap(item => item.contents.map(content => typeof content === "string" ? content : content.value)).join("\n");
-      };
+      const fragmentHover = () => hoverText(consumerUri, valuePosition);
       const conditionalOffset = fragmentConsumerSource.indexOf("conditional_user =") + 1;
       const conditionalPosition = consumer.positionAt(conditionalOffset);
-      const conditionalHover = async () => {
-        const items = await vscode.commands.executeCommand("vscode.executeHoverProvider", consumerUri, conditionalPosition) || [];
-        return items.flatMap(item => item.contents.map(content => typeof content === "string" ? content : content.value)).join("\n");
-      };
+      const conditionalHover = () => hoverText(consumerUri, conditionalPosition);
       const fragmentDiagnostics = () => diagnostics().map(item => ({
-        code: item.code?.value ?? item.code ?? "", source: item.source, severity: item.severity, message: item.message,
+        code: typeof item.code === "object" ? item.code.value : item.code ?? "", source: item.source, severity: item.severity, message: item.message,
       }));
-      const sourceLine = marker => fragmentConsumerSource.slice(0, fragmentConsumerSource.indexOf(marker)).split("\n").length - 1;
-      const lineDiagnostics = marker => diagnostics().filter(item => item.range.start.line === sourceLine(marker));
+      const sourceLine = (marker: string) => fragmentConsumerSource.slice(0, fragmentConsumerSource.indexOf(marker)).split("\n").length - 1;
+      const lineDiagnostics = (marker: string) => diagnostics().filter(item => item.range.start.line === sourceLine(marker));
       results.lifecycle.crossFileFragmentRefresh = await until(async () => {
         const fragmentStubs = path.join(selectedStubRoot(), "graphql_desk_generated");
         const defaultStub = await fs.readFile(path.join(fragmentStubs, "default.pyi"), "utf8").catch(() => "");
@@ -470,7 +480,7 @@ exports.run = async () => {
         const items = fragmentDiagnostics();
         const badReadDiagnostics = lineDiagnostics("conditional_bad:");
         const guardedReadDiagnostics = lineDiagnostics("conditional_good:");
-        results.lifecycle.crossFileFragmentProbe = {
+        const probe = {
           hover: hoverText,
           conditionalHover: conditionalText,
           badReadDiagnostics: badReadDiagnostics.map(item => item.message),
@@ -480,8 +490,9 @@ exports.run = async () => {
           generatedOperation: defaultStub.includes("query WithCard { user { ...Card } }"),
           generatedFragmentReader: fragmentStub.includes("GraphqlDeskReadFragment as read_card"),
         };
-        return results.lifecycle.crossFileFragmentProbe.generatedOperation &&
-          results.lifecycle.crossFileFragmentProbe.generatedFragmentReader &&
+      results.lifecycle.crossFileFragmentProbe = probe;
+        return probe.generatedOperation &&
+          probe.generatedFragmentReader &&
           /\bID\b/.test(hoverText) &&
           /FragmentAbsent/.test(conditionalText) &&
           !items.some(item => /reportMissingImports|reportMissingModuleSource|could not be resolved|No overload/i.test(`${JSON.stringify(item.code)} ${item.message}`)) &&
@@ -496,7 +507,7 @@ exports.run = async () => {
       await new Promise(resolve => setTimeout(resolve, 2000));
       assert.equal(restartCalls.length, settledRestartCount,
         "Pylance refreshes must settle after the generated fragment snapshot converges");
-      const generationRoot = path.join(process.env.GRAPHQL_DESK_STUB_ROOT, "generations");
+      const generationRoot = path.join(requiredEnv("GRAPHQL_DESK_STUB_ROOT"), "generations");
       const completeGenerationCount = async () => (await fs.readdir(generationRoot)).filter(name => /^g-\d+-/.test(name)).length;
       const countAfterConvergence = await completeGenerationCount();
       await new Promise(resolve => setTimeout(resolve, 2000));
@@ -520,8 +531,8 @@ exports.run = async () => {
     const diskRenamedUri = vscode.Uri.file(path.join(workspace, "lifecycle_disk_renamed.py"));
     const lifecycleSource = "from graphql_desk_generated.default import graphql\ndoc = graphql('query Lifecycle { selected }')\n";
     await fs.writeFile(lifecycleUri.fsPath, lifecycleSource);
-    const sourceAlias = name => path.join(selectedStubRoot(), "graphql_desk_generated", "sources", `${name}.pyi`);
-    const exists = file => fs.access(file).then(() => true, () => false);
+    const sourceAlias = (name: string) => path.join(selectedStubRoot(), "graphql_desk_generated", "sources", `${name}.pyi`);
+    const exists = (file: string) => fs.access(file).then(() => true, () => false);
     const factoryText = () => fs.readFile(path.join(selectedStubRoot(), "graphql_desk_generated", "default.pyi"), "utf8").catch(() => "");
     assert.ok(await until(async () => await exists(sourceAlias("lifecycle_source")) && (await factoryText()).includes("query Lifecycle { selected }"), "new closed source publishes its companion"));
     const lifecycleDocument = await vscode.workspace.openTextDocument(lifecycleUri);
@@ -567,7 +578,7 @@ exports.run = async () => {
     await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
     const diskSource = "from graphql_desk_generated.default import graphql\ndoc = graphql('query LifecycleDisk { selected }')\n";
     const diskEditedSource = diskSource.replace("{ selected }", "{ count(limit: 1) }");
-    const diskAlias = name => sourceAlias(name);
+    const diskAlias = (name: string) => sourceAlias(name);
     await fs.writeFile(diskUri.fsPath, diskSource);
     assert.equal(vscode.workspace.textDocuments.some(document => document.uri.toString() === diskUri.toString()), false,
       "the external source remains unopened before disk-only lifecycle checks");
@@ -593,7 +604,7 @@ exports.run = async () => {
     results.lifecycle.sourceUndoRedoCloseRenameDelete = true;
     const settingsPath = path.join(workspace, ".vscode", "settings.json");
     const settings = JSON.parse(await fs.readFile(settingsPath, "utf8"));
-    const managedRoot = path.relative(workspace, process.env.GRAPHQL_DESK_STUB_ROOT).replaceAll("\\", "/");
+    const managedRoot = path.relative(workspace, requiredEnv("GRAPHQL_DESK_STUB_ROOT")).replaceAll("\\", "/");
     assert.ok(settings["python.analysis.stubPath"].replaceAll("\\", "/").startsWith(`${managedRoot}/generations/g-`));
     assert.equal(settings["files.autoSave"], "off", "Automatic stub setup must preserve unrelated workspace settings");
     results.lifecycle.settingsPreserved = true;
@@ -613,7 +624,8 @@ exports.run = async () => {
     }, "managed project typing survives a lower-priority setting edit");
     if (!typingRestored) {
       const selected = selectedStubRoot();
-      const manifest = await fs.readFile(path.join(selected, "complete.json"), "utf8").then(JSON.parse).catch(() => null);
+      const manifest = await fs.readFile(path.join(selected, "complete.json"), "utf8")
+        .then(text => JSON.parse(text) as ReadGeneration["manifest"]).catch(() => null);
       results.lifecycle.projectPrecedenceProbe = {
         before: path.basename(previouslySelected),
         requested: path.basename(settings["python.analysis.stubPath"]),
@@ -714,12 +726,12 @@ exports.run = async () => {
     assert.ok(results.lifecycle.userFilesUntouched, "The extension must leave the user's GraphQL edit intact");
     results.outcome = "generated-factory-artifacts-observed";
   } catch (error) {
-    results.error = String(error.stack || error);
+    results.error = String(error instanceof Error ? error.stack || error : error);
     results.outcome = "generated-factory-artifacts-failed";
     throw error;
   } finally {
     settingChanges.dispose();
-    require("node:fs").writeFileSync(process.env.GRAPHQL_DESK_RESULT_PATH, JSON.stringify(results, null, 2));
+    require("node:fs").writeFileSync(requiredEnv("GRAPHQL_DESK_RESULT_PATH"), JSON.stringify(results, null, 2));
     console.log(`GRAPHQL_DESK_FACTORY_ARTIFACTS ${JSON.stringify(results)}`);
   }
-};
+}

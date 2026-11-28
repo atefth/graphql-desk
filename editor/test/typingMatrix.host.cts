@@ -1,11 +1,129 @@
-"use strict";
-const assert = require("node:assert/strict");
-const path = require("node:path");
-const { spawnSync } = require("node:child_process");
-const vscode = require("vscode");
-const fs = require("node:fs/promises");
+import assert = require("node:assert/strict");
+import path = require("node:path");
+import { spawnSync } from "node:child_process";
+import vscode = require("vscode");
+import fs = require("node:fs/promises");
+import { type HostResult, hoverText, requiredEnv } from "./recoveryHost.cjs";
 
-async function until(check, label, milliseconds = 30000) {
+type Definition = { uri: string; range: vscode.Range };
+type FixtureSettings = { "python.analysis.stubPath": string };
+type ManifestOperation = { binding: string; status: string; declaration_path?: string; declaration_symbol?: string };
+type FixtureManifest = { analysisId?: string; operationManifest: { operations: ManifestOperation[] }[] };
+type MatrixResult = HostResult & {
+  extensions: Record<string, { version: string; path: string; active: boolean }>;
+  pylance: PylanceEvidence;
+  lifecycle: { invalidationAndRepair: Record<string, unknown>; skipTraces: string[]; coldTrace: string[]; managedRootErrors: string[];
+    stubPathSelections: string[]; configuredStubPath?: string; activeStubRoot?: string; managedPackageFiles?: string[] };
+};
+type Observed = {
+  nullableList?: string;
+  nullableItems?: string;
+  nullableListType?: string;
+  nullableItemsType?: string;
+  nullableListPositiveErrors?: string[];
+  nullableItemsPositiveErrors?: string[];
+  nullableListNegativeErrors?: string[];
+  nullableItemsNegativeErrors?: string[];
+  basicDocument?: string;
+  basicResult?: string;
+  basicResultType?: string;
+  basicCallErrors?: string[];
+  basicBadVariableErrors?: string[];
+  basicCarrierErrors?: string[];
+  validConstructorErrors?: string[];
+  frozenConstructorErrors?: string[];
+  invalidConstructorAstErrors?: string[];
+  keywordOnlyConstructorErrors?: string[];
+  visibleName?: string;
+  fragmentDocument?: string;
+  fragmentResult?: string;
+  noVariableResult?: string;
+  typedDocument?: string;
+  carrierSubmodule?: string;
+  carrierBase?: string;
+  execute?: string;
+  fragmentCallErrors?: string[];
+  fragmentCarrierErrors?: string[];
+  noVariableErrors?: string[];
+  badVariableErrors?: string[];
+  visibleNameType?: string;
+  fragmentResultType?: string;
+  noVariableResultType?: string;
+  hiddenNameErrors?: string[];
+  hiddenNameRejected?: boolean;
+  positiveErrors?: string[];
+  partialNameErrors?: string[];
+  partialIdErrors?: string[];
+  completeNameErrors?: string[];
+  partialNameRejected?: boolean;
+  resolution?: { carrierBase: Definition[]; carrierSubmodule: Definition[]; [name: string]: unknown };
+  externalDate?: string;
+  externalColor?: string;
+  betaExternalDate?: string;
+  betaExternalColor?: string;
+  externalDateErrors?: string[];
+  externalColorErrors?: string[];
+  externalDateVariableErrors?: string[];
+  externalColorVariableErrors?: string[];
+  betaExternalDateErrors?: string[];
+  betaExternalColorErrors?: string[];
+  crossSchemaInputDiagnostics?: Record<string, string[]>;
+  crossSchemaResultDiagnostics?: Record<string, string[]>;
+  externalPositiveErrors?: string[];
+  externalMappingDiagnostics?: vscode.Diagnostic[];
+  nested?: string;
+  nullable?: string;
+  nestedType?: string;
+  nullableType?: string;
+  nestedErrors?: string[];
+  nullableErrors?: string[];
+  defaultsErrors?: string[];
+  defaultAcceptedErrors?: string[];
+};
+type PylanceEvidence = Record<string, unknown> & {
+  parserName?: string;
+  parserLiteralInference?: boolean;
+  multiOperationRestore?: string;
+  inputName?: string;
+  inputPositiveErrors?: string[];
+  inputDefaultNullErrors?: string[];
+  inputNullableNoneErrors?: string[];
+  inputScalarPositiveErrors?: string[];
+  inputLiteralPositiveErrors?: string[];
+  inputLiteralNegativeErrors?: string[];
+  inputLiteralExtraErrors?: string[];
+  inputNegativeErrors?: Record<string, string[]>;
+  inputContracts?: boolean;
+  directiveTypes?: Record<string, string>;
+  directivePositiveErrors?: string[];
+  directiveNegativeErrors?: [string, string[]][];
+  deferredPresenceVariants?: string[];
+  directiveSemantics?: boolean;
+  abstractName?: string;
+  abstractTitle?: string;
+  abstractNegative?: string[];
+  abstractNegativeOther?: string[];
+  abstractAliasName?: string;
+  abstractAliasNegative?: string[];
+  abstractNoFabricatedKeyErrors?: string[];
+  abstractGenerated?: boolean;
+  abstractRecoveredAfterRestart?: boolean;
+  abstractNameAfterRestart?: string;
+  abstractTitleAfterRestart?: string;
+  abstractErrorsAfterRestart?: string[];
+  abstractLiveTyping?: boolean;
+  conditionalGenerated?: boolean;
+  conditionalSelected?: string;
+  conditionalNullable?: string;
+  conditionalUser?: string;
+  conditionalId?: string;
+  conditionalNegative?: string[];
+  conditionalLiveTyping?: boolean;
+  aliasedTypenamePreservesRuntimeIdentity?: boolean;
+};
+
+
+async function until(check: () => unknown | Promise<unknown>, label: string, milliseconds = 30000) {
   const deadline = Date.now() + milliseconds;
   while (Date.now() < deadline) {
     if (await check()) return true;
@@ -15,13 +133,13 @@ async function until(check, label, milliseconds = 30000) {
   return false;
 }
 
-async function replace(document, text) {
+async function replace(document: vscode.TextDocument, text: string) {
   const edit = new vscode.WorkspaceEdit();
   edit.replace(document.uri, new vscode.Range(document.positionAt(0), document.positionAt(document.getText().length)), text);
   assert.equal(await vscode.workspace.applyEdit(edit), true);
 }
 
-async function replaceText(document, before, after) {
+async function replaceText(document: vscode.TextDocument, before: string, after: string) {
   const source = document.getText();
   const start = source.indexOf(before);
   assert.ok(start >= 0, `Expected source text ${before}`);
@@ -30,19 +148,19 @@ async function replaceText(document, before, after) {
   assert.equal(await vscode.workspace.applyEdit(edit), true);
 }
 
-function pythonVersion(python) {
+function pythonVersion(python: string) {
   const result = spawnSync(python, ["-I", "-X", "utf8", "-c", "import sys; print(sys.version.split()[0])"], { encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);
   return result.stdout.trim();
 }
 
-exports.run = async () => {
+export async function run() {
   const suite = process.env.GRAPHQL_DESK_TEST_SUITE;
-  const results = { host: vscode.version, extensions: {}, pylance: {}, lifecycle: { invalidationAndRepair: {}, skipTraces: [], coldTrace: [], managedRootErrors: [], stubPathSelections: [] } };
-  let settingChanges;
-  let diagnosticChanges;
-  let selectionChanges;
-  let originalCreateOutputChannel;
+  const results: MatrixResult = { host: vscode.version, extensions: {}, pylance: {}, lifecycle: { invalidationAndRepair: {}, skipTraces: [], coldTrace: [], managedRootErrors: [], stubPathSelections: [] } };
+  let settingChanges: vscode.Disposable | undefined;
+  let diagnosticChanges: vscode.Disposable | undefined;
+  let selectionChanges: vscode.Disposable | undefined;
+  let originalCreateOutputChannel: typeof vscode.window.createOutputChannel | undefined;
   try {
     const extensionsRoot = path.resolve(process.env.GRAPHQL_DESK_TEST_EXTENSIONS || "");
     assert.ok(process.env.GRAPHQL_DESK_TEST_EXTENSIONS, "The host runner must provide its isolated extensions directory");
@@ -62,14 +180,15 @@ exports.run = async () => {
       results.pylance[id] = version;
     }
 
-    const workspace = process.env.GRAPHQL_DESK_TEST_WORKSPACE;
+    const workspace = requiredEnv("GRAPHQL_DESK_TEST_WORKSPACE");
     const consumerUri = vscode.Uri.file(path.join(workspace, "consumer.py"));
     originalCreateOutputChannel = vscode.window.createOutputChannel;
-    vscode.window.createOutputChannel = (name, ...args) => {
-      const channel = originalCreateOutputChannel.call(vscode.window, name, ...args);
+    const createOutputChannel = originalCreateOutputChannel;
+    vscode.window.createOutputChannel = ((name: string, ...args: unknown[]) => {
+      const channel = Reflect.apply(createOutputChannel, vscode.window, [name, ...args]) as vscode.OutputChannel;
       if (name !== "GraphQL Desk") return channel;
       return new Proxy(channel, { get(target, property) {
-        if (property === "appendLine") return value => {
+        if (property === "appendLine") return (value: string) => {
           if (typeof value === "string" && value.startsWith("Live typing skipped: ") &&
               results.lifecycle.skipTraces.length < 80) results.lifecycle.skipTraces.push(value);
           if (typeof value === "string" && value.startsWith("Managed stub root unavailable: ") &&
@@ -83,7 +202,7 @@ exports.run = async () => {
         const value = Reflect.get(target, property, target);
         return typeof value === "function" ? value.bind(target) : value;
       } });
-    };
+    }) as typeof createOutputChannel;
     selectionChanges = vscode.workspace.onDidChangeConfiguration(event => {
       if (event.affectsConfiguration("python.analysis.stubPath", vscode.workspace.getWorkspaceFolder(consumerUri)?.uri)) {
         results.lifecycle.stubPathSelections.push(vscode.workspace.getConfiguration("python", consumerUri).get("analysis.stubPath", ""));
@@ -98,24 +217,21 @@ exports.run = async () => {
     const uri = consumerUri;
     const document = consumer;
     const originalConsumerSource = document.getText();
-    const position = name => {
+    const position = (name: string) => {
       const offset = document.getText().indexOf(name) + 1;
       assert.ok(offset > 0, `Expected fixture variable ${name}`);
       return document.positionAt(offset);
     };
-    const hover = async name => {
-      const items = await vscode.commands.executeCommand("vscode.executeHoverProvider", uri, position(name)) || [];
-      return items.flatMap(item => item.contents.map(content => typeof content === "string" ? content : content.value)).join("\n");
-    };
-    const lineDiagnostics = name => vscode.languages.getDiagnostics(uri)
+    const hover = (name: string) => hoverText(uri, position(name));
+    const lineDiagnostics = (name: string) => vscode.languages.getDiagnostics(uri)
       .filter(item => item.range.start.line === position(name).line).map(item => item.message);
-    const inferredType = (name, text) => text.match(new RegExp(`\\(variable\\) ${name}: ([^\\n]+)`))?.[1] || "";
-    const definitionPaths = async (anchor, symbol) => {
+    const inferredType = (name: string, text: string) => text.match(new RegExp(`\\(variable\\) ${name}: ([^\\n]+)`))?.[1] || "";
+    const definitionPaths = async (anchor: string, symbol: string) => {
       const offset = document.getText().indexOf(anchor) + anchor.indexOf(symbol) + Math.floor(symbol.length / 2);
-      const definitions = await vscode.commands.executeCommand("vscode.executeDefinitionProvider", uri, document.positionAt(offset)) || [];
+      const definitions = await vscode.commands.executeCommand<vscode.Location[]>("vscode.executeDefinitionProvider", uri, document.positionAt(offset)) || [];
       return definitions.map(item => ({ uri: item.uri.toString(), range: item.range }));
     };
-    const observed = {};
+    const observed: Observed = {};
     if (process.env.GRAPHQL_DESK_TEST_SUITE === "mixedLists") {
       const ready = await until(async () => {
         observed.nullableList = await hover("nullable_list_value");
@@ -133,7 +249,7 @@ exports.run = async () => {
       }, "Pylance distinguishes nullable list containers from nullable list items", 60000);
       assert.ok(ready, JSON.stringify(observed));
       results.pylance = { ...results.pylance, ...observed };
-      const settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8"));
+      const settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8")) as FixtureSettings;
       results.lifecycle.configuredStubPath = settings["python.analysis.stubPath"];
       results.lifecycle.activeStubRoot = path.resolve(workspace, results.lifecycle.configuredStubPath);
       results.outcome = "mixed-list-nullability-observed";
@@ -200,7 +316,7 @@ exports.run = async () => {
       }, "Pylance applies exact tuple read_result typing and keeps omitted nested fragment fields masked", 60000);
       assert.ok(ready, JSON.stringify(observed));
       results.pylance = { ...results.pylance, ...observed };
-      const settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8"));
+      const settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8")) as FixtureSettings;
       results.lifecycle.configuredStubPath = settings["python.analysis.stubPath"];
       results.lifecycle.activeStubRoot = path.resolve(workspace, results.lifecycle.configuredStubPath);
       const stubPackage = path.join(results.lifecycle.activeStubRoot, "graphql_desk-stubs");
@@ -264,7 +380,7 @@ exports.run = async () => {
       }, "Pylance keeps external scalar and enum mappings isolated between schemas", 60000);
       assert.ok(ready, JSON.stringify(observed));
       results.pylance = { ...results.pylance, ...observed };
-      const settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8"));
+      const settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8")) as FixtureSettings;
       results.lifecycle.configuredStubPath = settings["python.analysis.stubPath"];
       results.lifecycle.activeStubRoot = path.resolve(workspace, results.lifecycle.configuredStubPath);
       results.outcome = "external-mappings-observed";
@@ -293,13 +409,10 @@ exports.run = async () => {
     const parserDocument = await vscode.workspace.openTextDocument(parserUri);
     await vscode.window.showTextDocument(parserDocument, { preview: false });
     const parserPosition = () => parserDocument.positionAt(parserDocument.getText().indexOf("parsed_name") + 2);
-    const parserHover = async () => {
-      const items = await vscode.commands.executeCommand("vscode.executeHoverProvider", parserUri, parserPosition()) || [];
-      return items.flatMap(item => item.contents.map(content => typeof content === "string" ? content : content.value)).join("\n");
-    };
+    const parserHover = () => hoverText(parserUri, parserPosition());
     await until(async () => {
       let settings;
-      try { settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8")); }
+      try { settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8")) as FixtureSettings; }
       catch { return false; }
       if (typeof settings["python.analysis.stubPath"] !== "string") return false;
       const root = path.resolve(workspace, settings["python.analysis.stubPath"]);
@@ -326,7 +439,7 @@ exports.run = async () => {
       const diagnostics = vscode.languages.getDiagnostics(packageExportsUri)
         .filter(item => /cannot import|unknown import symbol/i.test(item.message));
       const gqlOffset = packageExports.getText().indexOf("gql") + 1;
-      const hovers = await vscode.commands.executeCommand("vscode.executeHoverProvider", packageExportsUri,
+      const hovers = await vscode.commands.executeCommand<vscode.Hover[]>("vscode.executeHoverProvider", packageExportsUri,
         packageExports.positionAt(gqlOffset)) || [];
       results.pylance.packageExports = { diagnostics: diagnostics.map(item => item.message), hoverCount: hovers.length };
       return diagnostics.length === 0 && hovers.length > 0;
@@ -336,7 +449,8 @@ exports.run = async () => {
     await vscode.window.showTextDocument(document, { preview: false });
     if (process.env.GRAPHQL_DESK_TEST_SUITE === "parserOverlay") {
       const configuration = vscode.workspace.getConfiguration("python", uri);
-      results.lifecycle.configuredStubPath = configuration.get("analysis.stubPath");
+      results.lifecycle.configuredStubPath = configuration.get<string>("analysis.stubPath");
+      assert.ok(results.lifecycle.configuredStubPath);
       results.lifecycle.activeStubRoot = path.resolve(workspace, results.lifecycle.configuredStubPath);
       results.outcome = "parser-overlay-observed";
       return;
@@ -366,15 +480,13 @@ exports.run = async () => {
     await replace(document, multiSource);
     const multiUri = uri;
     const multiDocument = document;
-    const multiPosition = marker => multiDocument.positionAt(multiSource.indexOf(marker) + 1);
-    const multiHover = async marker => {
-      const items = await vscode.commands.executeCommand("vscode.executeHoverProvider", multiUri, multiPosition(marker)) || [];
-      return items.flatMap(item => item.contents.map(content => typeof content === "string" ? content : content.value)).join("\n");
-    };
-    const multiLine = marker => multiSource.slice(0, multiSource.indexOf(marker)).split("\n").length - 1;
-    const multiDiagnostics = marker => vscode.languages.getDiagnostics(multiUri)
+    const multiPosition = (marker: string) => multiDocument.positionAt(multiSource.indexOf(marker) + 1);
+    const multiHover = (marker: string) => hoverText(multiUri, multiPosition(marker));
+    const multiLine = (marker: string) => multiSource.slice(0, multiSource.indexOf(marker)).split("\n").length - 1;
+    const multiDiagnostics = (marker: string) => vscode.languages.getDiagnostics(multiUri)
       .filter(item => item.range.start.line === multiLine(marker));
-    const multiProbe = {};
+    const multiProbe: Partial<Record<"textName" | "countName" | "textValue" | "countValue", string>
+      & Record<"textVariableErrors" | "countVariableErrors" | "textFieldErrors" | "countFieldErrors", string[]>> = {};
     const multiReady = await until(async () => {
       multiProbe.textName = await multiHover("text_name");
       multiProbe.countName = await multiHover("count_name");
@@ -483,16 +595,13 @@ exports.run = async () => {
     const semanticUri = vscode.Uri.file(semanticPath);
     const semanticDocument = await vscode.workspace.openTextDocument(semanticUri);
     await vscode.window.showTextDocument(semanticDocument, { preview: false });
-    const semanticPosition = name => {
+    const semanticPosition = (name: string) => {
       const offset = semanticDocument.getText().indexOf(name) + 1;
       assert.ok(offset > 0, `Expected semantic fixture variable ${name}`);
       return semanticDocument.positionAt(offset);
     };
-    const semanticHover = async name => {
-      const items = await vscode.commands.executeCommand("vscode.executeHoverProvider", semanticUri, semanticPosition(name)) || [];
-      return items.flatMap(item => item.contents.map(content => typeof content === "string" ? content : content.value)).join("\n");
-    };
-    const semanticErrors = name => vscode.languages.getDiagnostics(semanticUri)
+    const semanticHover = (name: string) => hoverText(semanticUri, semanticPosition(name));
+    const semanticErrors = (name: string) => vscode.languages.getDiagnostics(semanticUri)
       .filter(item => item.range.start.line === semanticPosition(name).line).map(item => item.message);
     const seedReady = await until(async () => /GraphqlDeskDocument|TypedDocument/.test(await semanticHover("seed")),
       "Pylance indexes the seed operation before the unsaved source edit", 60000);
@@ -541,7 +650,7 @@ exports.run = async () => {
         "directive_optional_bad", "directive_optional_alias_bad",
       ].map(name => [name, semanticErrors(name)]);
       let settings;
-      try { settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8")); }
+      try { settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8")) as FixtureSettings; }
       catch { return false; }
       const root = path.resolve(workspace, settings["python.analysis.stubPath"]);
       let sourceDeclarations = "";
@@ -578,7 +687,7 @@ exports.run = async () => {
       results.pylance.abstractAliasNegative = semanticErrors("aliased_wrong_title");
       results.pylance.abstractNoFabricatedKeyErrors = semanticErrors("without_implicit_typename");
       let settings;
-      try { settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8")); }
+      try { settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8")) as FixtureSettings; }
       catch { return false; }
       const root = path.resolve(workspace, settings["python.analysis.stubPath"]);
       const sourceStub = path.join(root, "graphql_desk_generated", "sources", "operation_semantics.pyi");
@@ -635,7 +744,7 @@ exports.run = async () => {
     await replace(semanticDocument, semanticSource + conditionalSource);
     const conditionalReady = await until(async () => {
       let settings;
-      try { settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8")); }
+      try { settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8")) as FixtureSettings; }
       catch { return false; }
       const root = path.resolve(workspace, settings["python.analysis.stubPath"]);
       const sourceStubPath = path.join(root, "graphql_desk_generated", "sources", "operation_semantics.pyi");
@@ -672,9 +781,9 @@ exports.run = async () => {
     assert.equal(await fs.readFile(semanticPath, "utf8"), semanticDiskBaseline,
       "Live operation typing does not write the user's Python source file");
     results.pylance.conditionalLiveTyping = true;
-    const semanticSettings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8"));
+    const semanticSettings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8")) as FixtureSettings;
     const semanticRoot = path.resolve(workspace, semanticSettings["python.analysis.stubPath"]);
-    const runtimeCheck = spawnSync(process.env.GRAPHQL_DESK_PYTHON, ["-B", "-c", [
+    const runtimeCheck = spawnSync(requiredEnv("GRAPHQL_DESK_PYTHON"), ["-B", "-c", [
       "from graphql_desk_generated.sources.operation_semantics import unsafe_read_abstract_result",
       "data = {'node': {'__typename': 'User', 'name': 'x'}, 'search': [{'kind': 'User', 'name': 'x'}]}",
       "result = unsafe_read_abstract_result(data)",
@@ -695,7 +804,7 @@ exports.run = async () => {
     await vscode.window.showTextDocument(document, { preview: false });
     const temporaryCompanionRemoved = await until(async () => {
       let settings;
-      try { settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8")); }
+      try { settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8")) as FixtureSettings; }
       catch { return false; }
       const root = path.resolve(workspace, settings["python.analysis.stubPath"]);
       return fs.access(path.join(root, "graphql_desk_generated", "sources", "operation_semantics.pyi"))
@@ -704,17 +813,11 @@ exports.run = async () => {
     assert.ok(temporaryCompanionRemoved);
 
     const otherIdPosition = position("other_id");
-    const otherIdHover = async () => {
-      const items = await vscode.commands.executeCommand("vscode.executeHoverProvider", uri, otherIdPosition) || [];
-      return items.flatMap(item => item.contents.map(content => typeof content === "string" ? content : content.value)).join("\n");
-    };
+    const otherIdHover = () => hoverText(uri, otherIdPosition);
     const selectedPosition = document.positionAt(document.getText().indexOf("selected = ") + 2);
-    const selectedHover = async () => {
-      const items = await vscode.commands.executeCommand("vscode.executeHoverProvider", uri, selectedPosition) || [];
-      return items.flatMap(item => item.contents.map(content => typeof content === "string" ? content : content.value)).join("\n");
-    };
-    const selectedStubPaths = [];
-    const typingDiagnostics = [];
+    const selectedHover = () => hoverText(uri, selectedPosition);
+    const selectedStubPaths: string[] = [];
+    const typingDiagnostics: { source?: string; message: string }[][] = [];
     settingChanges = vscode.workspace.onDidChangeConfiguration(event => {
       if (event.affectsConfiguration("python.analysis.stubPath", consumerUri)) {
         selectedStubPaths.push(vscode.workspace.getConfiguration("python", consumerUri).get("analysis.stubPath", ""));
@@ -725,7 +828,7 @@ exports.run = async () => {
         typingDiagnostics.push(vscode.languages.getDiagnostics(uri).map(item => ({ source: item.source, message: item.message })));
       }
     });
-    const observeQuarantine = async (label, after, selectionOffset) => {
+    const observeQuarantine = async (label: string, after: number, selectionOffset: number) => {
       const deadline = Date.now() + 30000;
       let observed;
       while (Date.now() < deadline) {
@@ -733,14 +836,19 @@ exports.run = async () => {
           try {
             if (typeof setting !== "string" || !setting) continue;
             const selectedGeneration = path.resolve(workspace, setting);
-            const manifest = JSON.parse(await fs.readFile(path.join(selectedGeneration, "complete.json"), "utf8"));
+            const manifest = JSON.parse(await fs.readFile(path.join(selectedGeneration, "complete.json"), "utf8")) as FixtureManifest;
             const quarantinedAt = Number(manifest.analysisId?.slice("quarantine-".length));
             if (!Number.isFinite(quarantinedAt) || quarantinedAt < after) continue;
             const operations = Object.fromEntries(manifest.operationManifest.flatMap(group => group.operations.map(item => [item.binding, item])));
             const declaration = operations.doc?.declaration_path;
             const stub = declaration ? await fs.readFile(path.join(selectedGeneration, ...declaration.split("/")), "utf8") : "";
+            const symbol = operations.doc?.declaration_symbol;
+            const lines = stub.split(/\r?\n/);
+            const target = typeof symbol === "string" ? lines.find(line => line.startsWith(`class ${symbol}(`)) : undefined;
+            const targetUsesUnavailableObject = Boolean(target?.includes("FixtureDocument[object, object, __graphql_desk_QuarantineMapping[str, object]]")
+              && lines.includes("from collections.abc import Mapping as __graphql_desk_QuarantineMapping"));
             observed = { selectedGeneration, analysisId: manifest.analysisId, targetStatus: operations.doc?.status,
-              siblingStatus: operations.other_doc?.status, targetUsesUnavailableObject: /FixtureDocument\[object, object, object\]/.test(stub) };
+              siblingStatus: operations.other_doc?.status, targetUsesUnavailableObject };
             if (observed.targetStatus === "unavailable" && observed.siblingStatus === "precise" && observed.targetUsesUnavailableObject) return observed;
           } catch { /* Wait for the complete selected quarantine generation. */ }
         }
@@ -782,25 +890,26 @@ exports.run = async () => {
       const selectedType = await selectedHover();
       const unaffectedType = await otherIdHover();
       let settings;
-      try { settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8")); }
+      try { settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8")) as FixtureSettings; }
       catch { return false; }
       const setting = settings["python.analysis.stubPath"];
       if (typeof setting !== "string" || !setting || setting === previousStubPath) return false;
       const selectedRoot = path.resolve(workspace, setting);
       let manifest;
-      try { manifest = JSON.parse(await fs.readFile(path.join(selectedRoot, "complete.json"), "utf8")); }
+      try { manifest = JSON.parse(await fs.readFile(path.join(selectedRoot, "complete.json"), "utf8")) as FixtureManifest; }
       catch { return false; }
       const operations = Object.fromEntries(manifest.operationManifest.flatMap(group => group.operations.map(item => [item.binding, item])));
       const declaration = operations.doc?.declaration_path;
       let stub = "";
       try { stub = declaration ? await fs.readFile(path.join(selectedRoot, ...declaration.split("/")), "utf8") : ""; }
       catch { return false; }
-      results.lifecycle.finalGenerationAfterRapidEditsProbe = { selectedType, unaffectedType,
+      const probe = { selectedType, unaffectedType,
         selectedStatus: operations.doc?.status, siblingStatus: operations.other_doc?.status,
         finalTypeInStub: /['\"]selected['\"]:\s*['\"]?Int\b/.test(stub), selectedRoot };
+      results.lifecycle.finalGenerationAfterRapidEditsProbe = probe;
       return /\bint\b|\bInt\b/.test(selectedType) && /\bID\b/.test(unaffectedType) &&
         operations.doc?.status === "precise" && operations.other_doc?.status === "precise" &&
-        results.lifecycle.finalGenerationAfterRapidEditsProbe.finalTypeInStub;
+        probe.finalTypeInStub;
     }, "rapid successive schema edits settle on the final Pylance types while the sibling stays precise", 60000);
     assert.ok(results.lifecycle.finalGenerationAfterRapidEdits,
       JSON.stringify(results.lifecycle.finalGenerationAfterRapidEditsProbe));
@@ -849,9 +958,9 @@ exports.run = async () => {
         item.source === "GraphQL Desk" && /suspended typing/i.test(item.message)));
       let manifestStatus;
       try {
-        const settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8"));
+        const settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8")) as FixtureSettings;
         const selectedGeneration = path.resolve(workspace, settings["python.analysis.stubPath"]);
-        const manifest = JSON.parse(await fs.readFile(path.join(selectedGeneration, "complete.json"), "utf8"));
+        const manifest = JSON.parse(await fs.readFile(path.join(selectedGeneration, "complete.json"), "utf8")) as FixtureManifest;
         const operations = manifest.operationManifest.flatMap(group => group.operations);
         manifestStatus = Object.fromEntries(operations.map(item => [item.binding, item.status]));
       } catch { /* Wait for the complete generation selected by GraphQL Desk. */ }
@@ -882,45 +991,46 @@ exports.run = async () => {
     assert.ok(results.lifecycle.invalidationAndRepair.invalidEditRepair,
       JSON.stringify(results.lifecycle.invalidationAndRepair.invalidEditRepairProbe));
 
-    const alternatePython = process.env.GRAPHQL_DESK_ALTERNATE_PYTHON;
+    const alternatePython = requiredEnv("GRAPHQL_DESK_ALTERNATE_PYTHON");
     assert.ok(path.isAbsolute(alternatePython ?? ""), "Set a second absolute Python environment for the interpreter-switch host proof");
     await fs.access(alternatePython);
     const deskConfiguration = vscode.workspace.getConfiguration("graphqlDesk", uri);
     const originalPython = vscode.workspace.getConfiguration("graphqlDesk", uri).get("pythonPath", "");
     await deskConfiguration.update("pythonPath", alternatePython, vscode.ConfigurationTarget.Workspace);
-    results.lifecycle.interpreterChange = {
+    const interpreterChange: Record<string, unknown> = {
       from: originalPython,
       to: alternatePython,
-      fromPythonVersion: pythonVersion(originalPython || process.env.GRAPHQL_DESK_PYTHON),
+      fromPythonVersion: pythonVersion(originalPython || requiredEnv("GRAPHQL_DESK_PYTHON")),
       toPythonVersion: pythonVersion(alternatePython),
     };
+    results.lifecycle.interpreterChange = interpreterChange;
     const interpreterSchema = await vscode.workspace.openTextDocument(vscode.Uri.file(path.join(workspace, "schema.graphql")));
     const interpreterOriginalSchema = interpreterSchema.getText();
     const interpreterBooleanSchema = interpreterOriginalSchema.replace("selected: String!", "selected: Boolean!");
     assert.notEqual(interpreterBooleanSchema, interpreterOriginalSchema);
     await replace(interpreterSchema, interpreterBooleanSchema);
-    results.lifecycle.interpreterChange.refreshed = await until(async () => {
+    interpreterChange.refreshed = await until(async () => {
       const selectedType = await selectedHover();
       const unaffectedType = await otherIdHover();
       const selectedPython = vscode.workspace.getConfiguration("graphqlDesk", uri).get("pythonPath", "");
-      results.lifecycle.interpreterChange.probe = { selectedType, unaffectedType, selectedPython };
+      interpreterChange.probe = { selectedType, unaffectedType, selectedPython };
       return path.resolve(selectedPython).toLowerCase() === path.resolve(alternatePython).toLowerCase() &&
         /Boolean|bool/.test(selectedType) && /\bID\b/.test(unaffectedType);
     }, "Pylance typing recovers after switching the configured worker interpreter", 60000);
-    assert.ok(results.lifecycle.interpreterChange.refreshed,
-      JSON.stringify(results.lifecycle.interpreterChange.probe));
+    assert.ok(interpreterChange.refreshed,
+      JSON.stringify(interpreterChange.probe));
     await deskConfiguration.update("pythonPath", originalPython, vscode.ConfigurationTarget.Workspace);
     await replace(interpreterSchema, interpreterOriginalSchema);
-    results.lifecycle.interpreterChange.restored = await until(async () => {
+    interpreterChange.restored = await until(async () => {
       const selectedType = await selectedHover();
       const unaffectedType = await otherIdHover();
       const selectedPython = vscode.workspace.getConfiguration("graphqlDesk", uri).get("pythonPath", "");
-      results.lifecycle.interpreterChange.restoreProbe = { selectedType, unaffectedType, selectedPython };
-      return path.resolve(selectedPython || process.env.GRAPHQL_DESK_PYTHON).toLowerCase() ===
-        path.resolve(originalPython || process.env.GRAPHQL_DESK_PYTHON).toLowerCase() &&
+      interpreterChange.restoreProbe = { selectedType, unaffectedType, selectedPython };
+      return path.resolve(selectedPython || requiredEnv("GRAPHQL_DESK_PYTHON")).toLowerCase() ===
+        path.resolve(originalPython || requiredEnv("GRAPHQL_DESK_PYTHON")).toLowerCase() &&
         /String/.test(selectedType) && /\bID\b/.test(unaffectedType);
     }, "Pylance typing recovers after restoring the original worker interpreter", 60000);
-    assert.ok(results.lifecycle.interpreterChange.restored);
+    assert.ok(interpreterChange.restored);
 
     if (suite === "typingMatrix") {
       await Promise.all([
@@ -951,16 +1061,13 @@ exports.run = async () => {
       const mappingUri = vscode.Uri.file(path.join(workspace, "mapping_consumer.py"));
       const mappingDocument = await vscode.workspace.openTextDocument(mappingUri);
       await vscode.window.showTextDocument(mappingDocument, { preview: false });
-      const mappingPosition = name => {
+      const mappingPosition = (name: string) => {
         const offset = mappingDocument.getText().indexOf(name) + 1;
         assert.ok(offset > 0, `Expected grouped mapping variable ${name}`);
         return mappingDocument.positionAt(offset);
       };
-      const mappingHover = async name => {
-        const items = await vscode.commands.executeCommand("vscode.executeHoverProvider", mappingUri, mappingPosition(name)) || [];
-        return items.flatMap(item => item.contents.map(content => typeof content === "string" ? content : content.value)).join("\n");
-      };
-      const mappingDiagnostics = name => vscode.languages.getDiagnostics(mappingUri)
+      const mappingHover = (name: string) => hoverText(mappingUri, mappingPosition(name));
+      const mappingDiagnostics = (name: string) => vscode.languages.getDiagnostics(mappingUri)
         .filter(item => item.range.start.line === mappingPosition(name).line).map(item => item.message);
       results.lifecycle.groupedMappingAlias = await until(async () => {
         const output = await mappingHover("output =");
@@ -990,19 +1097,19 @@ exports.run = async () => {
     }
 
     const configuration = vscode.workspace.getConfiguration("python", uri);
-    results.lifecycle.configuredStubPath = configuration.get("analysis.stubPath");
+    results.lifecycle.configuredStubPath = configuration.get<string>("analysis.stubPath");
     results.lifecycle.activeStubRoot = path.resolve(workspace, results.lifecycle.configuredStubPath || ".graphql-desk/typings");
     assert.ok(results.lifecycle.configuredStubPath);
     results.outcome = "live-typing-matrix-observed";
     results.lifecycle.skipTraces = [];
     results.lifecycle.stubPathSelections = [];
   } catch (error) {
-    results.error = String(error.stack || error);
+    results.error = String(error instanceof Error ? error.stack || error : error);
     results.outcome = "live-typing-matrix-failed";
     throw error;
   } finally {
     results.lifecycle.stubPathSelections = results.lifecycle.stubPathSelections.map(setting => {
-      const workspace = process.env.GRAPHQL_DESK_TEST_WORKSPACE;
+      const workspace = requiredEnv("GRAPHQL_DESK_TEST_WORKSPACE");
       const relative = path.relative(workspace, path.resolve(workspace, setting));
       return path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`)
         ? "<external>" : relative;
@@ -1011,8 +1118,8 @@ exports.run = async () => {
     settingChanges?.dispose();
     diagnosticChanges?.dispose();
     if (originalCreateOutputChannel) vscode.window.createOutputChannel = originalCreateOutputChannel;
-    await fs.writeFile(process.env.GRAPHQL_DESK_RESULT_PATH, JSON.stringify(results, null, 2));
+    await fs.writeFile(requiredEnv("GRAPHQL_DESK_RESULT_PATH"), JSON.stringify(results, null, 2));
     console.log(`GRAPHQL_DESK_TYPING_MATRIX ${JSON.stringify(results)}`);
   }
-};
+}
 

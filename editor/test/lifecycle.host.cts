@@ -1,46 +1,69 @@
-"use strict";
+import assert = require("node:assert/strict");
+import { createHash } from "node:crypto";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import fs = require("node:fs/promises");
+import path = require("node:path");
+import vscode = require("vscode");
+import workerModule = require("../src/analysisWorker");
+import artifactModule = require("../src/ownedAnalysisArtifacts");
+import { type HostResult, hoverText, requiredEnv, until as waitFor } from "./recoveryHost.cjs";
 
-const assert = require("node:assert/strict");
-const { createHash } = require("node:crypto");
-const { spawn } = require("node:child_process");
-const fs = require("node:fs/promises");
-const path = require("node:path");
-const vscode = require("vscode");
-const workerModule = require("../src/analysisWorker");
-const artifactModule = require("../src/ownedAnalysisArtifacts");
-const workerRequests = [];
-const publications = [];
-const freshnessChecks = [];
-const refreshCallbacks = [];
-const artifactCalls = [];
-const skipReasons = [];
+type WorkerRequest = Parameters<ReturnType<typeof workerModule.createAnalysisWorker>["request"]>;
+type BufferSnapshot = { path: string; is_dirty?: boolean; text?: string };
+type ArtifactStarted = { id?: unknown; signal?: AbortSignal | null };
+type ArtifactBarrier<T> = { started: (value: T) => void; release: Promise<void> };
+type WorkerTrace = { op: string; id: unknown; ok?: boolean; current?: boolean; error?: string;
+  buffers?: { path: string; dirty?: boolean; hasSelected?: boolean; hasChangedQuery?: boolean }[];
+  configs?: { dirty?: boolean; mapsStringToInt?: boolean }[];
+  schemas?: { path: string; hasBoolean?: boolean }[] };
+type Generation = { stubPath: string; files: [string, string][]; readError?: string; manifest?: {
+  owner: string; analysisId?: string; files: { path: string; sha256: string }[];
+  operationManifest: { operations: { operation_name: string | null; binding: string | null; status: string; declaration_path: string | null }[] }[];
+} };
+
+type DocumentNotice = vscode.TextDocument | vscode.TextDocumentChangeEvent;
+type DocumentObserver = (notice: DocumentNotice) => void;
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((accept, fail) => { resolve = accept; reject = fail; });
+  return { promise, resolve, reject };
+}
+const workerRequests: WorkerTrace[] = [];
+const publications: { count: number; paths: string[]; changed: unknown }[] = [];
+const freshnessChecks: { id: unknown; current: boolean | Promise<boolean> }[] = [];
+const refreshCallbacks: { visible: string[]; documents: { path: string; language: string; dirty: boolean }[] }[] = [];
+const artifactCalls: { result: boolean; id: unknown; cancelled?: boolean }[] = [];
+const skipReasons: string[] = [];
 let crashArtifactsRemaining = 0;
-let delayedArtifact = null;
-let pendingWorkerArtifact = null;
+let delayedArtifact: ArtifactBarrier<{ id?: unknown }> | null = null;
+let pendingWorkerArtifact: { started: (value: ArtifactStarted | null) => void; signal?: AbortSignal | null } | null = null;
 const createWorker = workerModule.createAnalysisWorker;
 workerModule.createAnalysisWorker = options => {
-  const worker = createWorker({ ...options, spawn: (...args) => {
-    const process = spawn(...args);
+  const worker = createWorker({ ...options, spawn: ((...args: unknown[]) => {
+    const process = Reflect.apply(spawn, undefined, args) as ChildProcessWithoutNullStreams;
     const write = process.stdin.write.bind(process.stdin);
-    process.stdin.write = (chunk, ...writeArgs) => {
+    process.stdin.write = ((chunk: string | Uint8Array, ...writeArgs: unknown[]) => {
       if (pendingWorkerArtifact && Buffer.from(chunk).includes(Buffer.from('"op":"artifacts"'))) {
         const held = pendingWorkerArtifact;
         pendingWorkerArtifact = null;
         process.stdout.pause();
         held.started({ id: JSON.parse(String(chunk)).id, signal: held.signal });
       }
-      return write(chunk, ...writeArgs);
-    };
+      return Reflect.apply(write, undefined, [chunk, ...writeArgs]) as boolean;
+    }) as typeof process.stdin.write;
     return process;
-  } });
+  }) as typeof spawn });
   return new Proxy(worker, { get(target, property) {
-    if (property === "request") return async (message, requestOptions) => {
-      const record = { op: message.op, id: message.id, buffers: message.buffers?.map(item => ({
+    if (property === "request") return async (message: WorkerRequest[0], requestOptions: WorkerRequest[1]) => {
+      const buffers = message.buffers as BufferSnapshot[] | undefined;
+      const schemas = message.schema_buffers as BufferSnapshot[] | undefined;
+      const record: WorkerTrace = { op: message.op, id: message.id, buffers: buffers?.map(item => ({
         path: item.path, dirty: item.is_dirty, hasSelected: item.text?.includes("{ selected count(limit: $limit) }"),
         hasChangedQuery: item.text?.includes("{ user { id } count(limit: $limit) }")
-      })), configs: message.buffers?.filter(item => /(?:^|[\\/])pyproject\.toml$/i.test(item.path)).map(item => ({
+      })), configs: buffers?.filter(item => /(?:^|[\\/])pyproject\.toml$/i.test(item.path)).map(item => ({
         dirty: item.is_dirty, mapsStringToInt: item.text?.includes('String = { input = "builtins.str", output = "builtins.int" }'),
-      })), schemas: message.schema_buffers?.map(item => ({ path: item.path, hasBoolean: item.text?.includes("selected: Boolean!") })) };
+      })), schemas: schemas?.map(item => ({ path: item.path, hasBoolean: item.text?.includes("selected: Boolean!") })) };
       try {
         if (message.op === "artifacts" && pendingWorkerArtifact) {
           pendingWorkerArtifact.signal = requestOptions?.signal;
@@ -53,8 +76,9 @@ workerModule.createAnalysisWorker = options => {
           await pending;
         }
         const reply = await target.request(message, requestOptions);
-        record.ok = reply.ok;
-        record.current = reply.current;
+        const observation = reply as { ok?: boolean; current?: boolean };
+        record.ok = observation.ok;
+        record.current = observation.current;
         workerRequests.push(record);
         return reply;
       } catch (error) { record.error = String(error); workerRequests.push(record); throw error; }
@@ -63,21 +87,22 @@ workerModule.createAnalysisWorker = options => {
     return typeof value === "function" ? value.bind(target) : value;
   } });
 };
-const controllerModule = require("../src/analysisController");
+import controllerModule = require("../src/analysisController");
 const createController = controllerModule.createAnalysisController;
 controllerModule.createAnalysisController = (...args) => {
   const [vscodeApi, options] = args;
-  const originalChanged = options.changed;
+  const originalChanged = options?.changed;
   const controller = createController(vscodeApi, { ...options, changed: () => {
     refreshCallbacks.push({ visible: vscodeApi.window.visibleTextEditors.map(editor => editor.document.uri.fsPath),
       documents: vscodeApi.workspace.textDocuments.map(document => ({ path: document.uri.fsPath, language: document.languageId, dirty: document.isDirty })) });
-    originalChanged();
+    originalChanged?.();
   } });
   const artifacts = controller.artifacts;
   controller.artifacts = async (...artifactArgs) => {
     const onSkip = artifactArgs[2];
     artifactArgs[2] = reason => { skipReasons.push(reason); onSkip?.(reason); };
-    const result = await artifacts(...artifactArgs);
+    const rawResult = await artifacts(...artifactArgs);
+    const result = rawResult as (typeof rawResult & { id?: unknown }) | null;
     artifactCalls.push({ result: Boolean(result), id: result?.id, cancelled: artifactArgs[1]?.isCancellationRequested });
     if (result) {
       if (delayedArtifact) {
@@ -87,11 +112,11 @@ controllerModule.createAnalysisController = (...args) => {
         await delay.release;
       }
       const isCurrent = result.isCurrent;
-      result.isCurrent = () => {
+      result.isCurrent = (() => {
         const current = isCurrent();
         freshnessChecks.push({ id: result.id, current });
         return current;
-      };
+      }) as typeof result.isCurrent;
     }
     return result;
   };
@@ -109,72 +134,69 @@ artifactModule.createOwnedAnalysisArtifacts = (...args) => {
   return handle;
 };
 
-async function until(check, label, timeout = 45000) {
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    if (await check()) return;
-    await new Promise(resolve => setTimeout(resolve, 100));
-  }
-  assert.fail(label);
+async function until(check: () => boolean | Promise<boolean>, label: string, timeout = 45000) {
+  await waitFor(check, label, timeout);
 }
 
-exports.run = async () => {
-  const workspace = process.env.GRAPHQL_DESK_TEST_WORKSPACE;
-  const results = { host: vscode.version, lifecycle: {} };
-  let releaseDelayedArtifact = null;
-  let delayedArtifactTimer = null;
+export async function run() {
+  const workspace = requiredEnv("GRAPHQL_DESK_TEST_WORKSPACE");
+  const managedStubRoot = requiredEnv("GRAPHQL_DESK_STUB_ROOT");
+  const results: HostResult & { extensions?: Record<string, string> } = { host: vscode.version, lifecycle: {} };
+  let releaseDelayedArtifact: (() => void) | null = null;
+  let delayedArtifactTimer: NodeJS.Timeout | null = null;
   const sourcePath = path.join(workspace, "consumer.py");
   const sourceUri = vscode.Uri.file(sourcePath);
-  const initialManagedStubRoot = path.resolve(process.env.GRAPHQL_DESK_STUB_ROOT);
+  const initialManagedStubRoot = path.resolve(managedStubRoot);
   const initialStubRoots = new Set([
     path.resolve(workspace, "typings"),
     initialManagedStubRoot,
   ]);
   const source = await fs.readFile(sourcePath, "utf8");
   let sourceChanges = 0;
-  const outputMessages = [];
-  const documentEvents = [];
-  for (const [eventName, subscribe] of [
+  const outputMessages: string[] = [];
+  const documentEvents: { eventName: string; path: string; language: string; dirty: boolean; source: boolean }[] = [];
+  const observers: [string, (handler: DocumentObserver) => vscode.Disposable][] = [
     ["open", handler => vscode.workspace.onDidOpenTextDocument(handler)],
     ["close", handler => vscode.workspace.onDidCloseTextDocument(handler)],
     ["change", handler => vscode.workspace.onDidChangeTextDocument(handler)],
-  ]) subscribe(document => {
-    const item = document.document ?? document;
+  ];
+  for (const [eventName, subscribe] of observers) subscribe(document => {
+    const item = "document" in document ? document.document : document;
     if (item.uri?.scheme === "file") documentEvents.push({ eventName, path: item.uri.fsPath,
       language: item.languageId, dirty: item.isDirty, source: item.uri.toString() === sourceUri.toString() });
   });
   const createOutputChannel = vscode.window.createOutputChannel.bind(vscode.window);
-  vscode.window.createOutputChannel = (name, ...args) => {
-    const channel = createOutputChannel(name, ...args);
+  vscode.window.createOutputChannel = ((name: string, ...args: unknown[]) => {
+    const channel = Reflect.apply(createOutputChannel, vscode.window, [name, ...args]) as vscode.OutputChannel;
     if (name !== "GraphQL Desk") return channel;
     return new Proxy(channel, { get(target, property) {
-      if (property === "appendLine") return value => { outputMessages.push(value); return target.appendLine(value); };
+      if (property === "appendLine") return (value: string) => { outputMessages.push(value); return target.appendLine(value); };
       const value = Reflect.get(target, property, target);
       return typeof value === "function" ? value.bind(target) : value;
     } });
-  };
+  }) as typeof createOutputChannel;
   const changedSubscription = vscode.workspace.onDidChangeTextDocument(event => {
     if (event.document.uri.toString() === sourceUri.toString()) sourceChanges += 1;
   });
   const oldQuery = "query Pick($limit: Int!) { selected count(limit: $limit) }";
   const newQuery = "query Pick($limit: Int!) { user { id } count(limit: $limit) }";
   const stubPath = () => vscode.workspace.getConfiguration("python", sourceUri)
-    .get("analysis.stubPath", path.relative(workspace, process.env.GRAPHQL_DESK_STUB_ROOT));
+    .get("analysis.stubPath", path.relative(workspace, managedStubRoot));
   let generationObserved = false;
-  const readGeneration = async (selectedOverride = null) => {
+  const readGeneration = async (selectedOverride: string | null = null): Promise<Generation> => {
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const selected = selectedOverride ?? stubPath();
       const root = path.resolve(workspace, selected);
-      const found = [];
+      const found: [string, string][] = [];
       let stale = false;
       let rootMissing = false;
       let manifestMissing = false;
-      async function visit(directory) {
+      async function visit(directory: string) {
         let entries;
         try {
           entries = await fs.readdir(directory, { withFileTypes: true });
         } catch (error) {
-          if (error.code !== "ENOENT") throw error;
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
           if (directory === root) rootMissing = true;
           else stale = true;
           return;
@@ -186,7 +208,7 @@ exports.run = async () => {
             try {
               found.push([file, await fs.readFile(file, "utf8")]);
             } catch (error) {
-              if (error.code !== "ENOENT") throw error;
+              if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
               stale = true;
               return;
             }
@@ -194,12 +216,12 @@ exports.run = async () => {
         }
       }
       await visit(root);
-      let manifest;
+      let manifest: Generation["manifest"];
       if (!rootMissing && !stale) {
         try {
           manifest = JSON.parse(await fs.readFile(path.join(root, "complete.json"), "utf8"));
         } catch (error) {
-          if (error.code !== "ENOENT") throw error;
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
           manifestMissing = true;
           stale = true;
         }
@@ -220,7 +242,9 @@ exports.run = async () => {
       assert.deepEqual(actual, expected, "The selected generation has missing or unexpected stubs");
       for (const [file, text] of found) {
         const relative = path.relative(root, file).replaceAll("\\", "/");
-        const record = manifest.files.find(item => item.path === relative);
+        const record: { path: string; sha256: string } | undefined =
+          manifest.files.find(item => item.path === relative);
+        assert.ok(record);
         assert.equal(createHash("sha256").update(text).digest("hex"), record.sha256,
           `Generated stub ${relative} does not match its manifest`);
       }
@@ -229,23 +253,28 @@ exports.run = async () => {
     }
     throw new Error("The selected generated typing directory changed repeatedly while being read");
   };
-  const hasSelected = generation => generation.files.some(([file, text]) =>
+  const hasSelected = (generation: Generation) => generation.files.some(([file, text]) =>
     file.includes(`${path.sep}_documents${path.sep}`) && text.split("\n").some(line =>
       line.startsWith("class GraphqlDeskDocument(") && line.includes("FixtureDocument[") && !line.includes("FixtureDocument[object,")));
-  const hasUnavailable = (generation, operationName) => generation.manifest?.operationManifest
+  const hasUnavailable = (generation: Generation, operationName: string) => generation.manifest?.operationManifest
     ?.some(group => group.operations.some(operation => operation.operation_name === operationName && operation.status === "unavailable")) ?? false;
-  const hasExtra = generation => generation.files.some(([, text]) => text.includes("query Extra { user { id } }"));
+  const assertRootTypedDocumentExport = (generation: Generation) => {
+    const rootStub = generation.files.find(([file]) =>
+      file.endsWith(path.join("graphql_desk-stubs", "__init__.pyi")))?.[1] ?? "";
+    const explicit = /^from \.typed_document import TypedDocument as TypedDocument$/m.test(rootStub);
+    const listed = /__all__ = \[[^\]]*['"]TypedDocument['"]/.test(rootStub);
+    assert.ok(explicit || listed, "The SDK overlay must publicly export TypedDocument from its root");
+  };
+  const hasExtra = (generation: Generation) => generation.files.some(([, text]) => text.includes("query Extra { user { id } }"));
   const selectedHover = async () => {
-    const items = await vscode.commands.executeCommand("vscode.executeHoverProvider", sourceUri, new vscode.Position(8, 2)) || [];
-    return items.flatMap(item => item.contents.map(content => typeof content === "string" ? content : content.value)).join("\n");
+    return hoverText(sourceUri, new vscode.Position(8, 2));
   };
   const otherIdHover = async () => {
-    const items = await vscode.commands.executeCommand("vscode.executeHoverProvider", sourceUri, new vscode.Position(14, 2)) || [];
-    return items.flatMap(item => item.contents.map(content => typeof content === "string" ? content : content.value)).join("\n");
+    return hoverText(sourceUri, new vscode.Position(14, 2));
   };
   const selectedDiagnostic = () => vscode.languages.getDiagnostics(sourceUri)
     .some(item => item.severity === vscode.DiagnosticSeverity.Error && item.range.start.line === 8);
-  const replaceQuery = async (editor, fromQuery, value) => {
+  const replaceQuery = async (editor: vscode.TextEditor, fromQuery: string, value: string) => {
     const text = editor.document.getText();
     const offset = text.indexOf(fromQuery);
     assert.notEqual(offset, -1, "The fixture query remains present");
@@ -253,7 +282,7 @@ exports.run = async () => {
       new vscode.Range(editor.document.positionAt(offset), editor.document.positionAt(offset + fromQuery.length)),
       `query Pick($limit: Int!) { ${value} }`)), true);
   };
-  const runEditorCommand = async (document, command) => {
+  const runEditorCommand = async (document: vscode.TextDocument, command: string) => {
     await vscode.window.showTextDocument(document, { preview: false });
     await vscode.commands.executeCommand(command);
   };
@@ -275,12 +304,13 @@ exports.run = async () => {
     await until(async () => hasSelected(await readGeneration()), "initial saved operation is published");
     await until(async () => /selected:\s*(?:str|String)\b/.test(await selectedHover()), "Pylance sees the saved result field type");
     const savedGeneration = await readGeneration();
+    assertRootTypedDocumentExport(savedGeneration);
     results.lifecycle.savedBaselinePublished = true;
 
     const schemaUri = vscode.Uri.file(path.join(workspace, "schema.graphql"));
     const schemaDocument = await vscode.workspace.openTextDocument(schemaUri);
     const baselineSelectedHover = await selectedHover();
-    const replaceSelectedSchemaType = async (from, to) => {
+    const replaceSelectedSchemaType = async (from: string, to: string) => {
       const text = schemaDocument.getText();
       const offset = text.indexOf(`selected: ${from}!`);
       assert.notEqual(offset, -1, `Schema contains selected: ${from}!`);
@@ -299,25 +329,26 @@ exports.run = async () => {
     const failedArtifact = failedArtifacts()[0];
     assert.ok(failedArtifact.schemas?.some(schema => schema.hasBoolean),
       "The interrupted artifact request contains the changed schema snapshot");
-    let failedGeneration;
-    let failedQuarantineGeneration;
+    const failure: { active?: Generation; quarantine?: Generation } = {};
     await until(async () => {
       const active = await readGeneration();
       if (active.stubPath === savedGeneration.stubPath || hasSelected(active)) return false;
-      const generationsRoot = path.join(process.env.GRAPHQL_DESK_STUB_ROOT, "generations");
+      const generationsRoot = path.join(managedStubRoot, "generations");
       for (const entry of await fs.readdir(generationsRoot, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
         try {
-          const candidate = await readGeneration(path.join(path.relative(workspace, process.env.GRAPHQL_DESK_STUB_ROOT), "generations", entry.name));
+          const candidate = await readGeneration(path.join(path.relative(workspace, managedStubRoot), "generations", entry.name));
           if (candidate.manifest?.analysisId?.startsWith("quarantine-") && hasUnavailable(candidate, "Pick")) {
-            failedQuarantineGeneration = candidate;
+            failure.quarantine = candidate;
           }
         } catch { /* Ignore a generation that has not finished publishing. */ }
       }
-      if (!failedQuarantineGeneration) return false;
-      failedGeneration = active;
+      if (!failure.quarantine) return false;
+      failure.active = active;
       return true;
     }, "worker failure publishes unavailable typing and leaves no stale type selected");
+    const { active: failedGeneration, quarantine: failedQuarantineGeneration } = failure;
+    assert.ok(failedGeneration && failedQuarantineGeneration);
     assert.notEqual(failedGeneration.stubPath, savedGeneration.stubPath,
       "The affected operation switches away from stale typing before analysis succeeds");
     assert.match(failedGeneration.manifest?.analysisId ?? "", /^quarantine-/,
@@ -326,6 +357,7 @@ exports.run = async () => {
       "The active generation either marks Pick unavailable or publishes no stubs");
     assert.equal(hasUnavailable(failedQuarantineGeneration, "Pick"), true,
       "A complete quarantine generation marks the failed Pick operation unavailable");
+    assertRootTypedDocumentExport(failedQuarantineGeneration);
     assert.equal(hasSelected(failedQuarantineGeneration), false,
       "The quarantine generation does not retain the stale selected-field type");
     assert.equal(hasSelected(failedGeneration), false,
@@ -386,20 +418,20 @@ exports.run = async () => {
     results.lifecycle.workerRecoveryOperations = recoveryRequests.filter(request => ["prepare", "analyze", "artifacts"].includes(request.op))
       .map(({ op, ok, error }) => ({ op, ok: Boolean(ok), ...(error ? { error } : {}) }));
 
-    let pendingWorkerStarted;
-    const pendingWorkerReady = new Promise(resolve => { pendingWorkerStarted = resolve; });
-    const pendingWorkerTimer = setTimeout(() => pendingWorkerStarted(null), 45000);
-    pendingWorkerArtifact = { signal: null, started: pendingWorkerStarted };
+    const pendingStart = deferred<ArtifactStarted | null>();
+    const pendingWorkerTimer = setTimeout(() => pendingStart.resolve(null), 45000);
+    pendingWorkerArtifact = { signal: null, started: pendingStart.resolve };
     const cancelBaseline = await readGeneration();
     await replaceSelectedSchemaType("Int", "Boolean");
     let cancelledWorker;
-    try { cancelledWorker = await pendingWorkerReady; }
+    try { cancelledWorker = await pendingStart.promise; }
     finally { clearTimeout(pendingWorkerTimer); }
     assert.ok(cancelledWorker?.signal, "The held live worker request has an abort signal");
     assert.notEqual(cancelledWorker.id, undefined);
     assert.equal(cancelledWorker.signal.aborted, false, "The worker request is pending before invalidation");
     await replaceSelectedSchemaType("Boolean", "String");
-    await until(() => cancelledWorker.signal.aborted, "schema invalidation aborts the pending worker request");
+    const cancelledSignal = cancelledWorker.signal;
+    await until(() => cancelledSignal.aborted, "schema invalidation aborts the pending worker request");
     await until(async () => {
       const current = await readGeneration();
       return current.stubPath !== cancelBaseline.stubPath &&
@@ -418,12 +450,7 @@ exports.run = async () => {
     await until(async () => /selected:\s*Int\b/.test(await selectedHover()),
       "restoring the schema baseline after cancellation restores Pylance typing");
 
-    let delayedArtifactStarted;
-    let rejectDelayedArtifact;
-    const delayedArtifactReady = new Promise((resolve, reject) => {
-      delayedArtifactStarted = resolve;
-      rejectDelayedArtifact = reject;
-    });
+    const delayedStart = deferred<{ id?: unknown }>();
     const settingsPath = path.join(workspace, ".vscode", "settings.json");
     const settingsBeforeRace = JSON.parse(await fs.readFile(settingsPath, "utf8"));
     const preservedSettings = { ...settingsBeforeRace };
@@ -435,14 +462,15 @@ exports.run = async () => {
     const configUri = vscode.Uri.file(configPath);
     const configDocument = await vscode.workspace.openTextDocument(configUri);
     const originalConfig = configDocument.getText();
-    delayedArtifactTimer = setTimeout(() => rejectDelayedArtifact(
+    delayedArtifactTimer = setTimeout(() => delayedStart.reject(
       new Error("The host never produced a result for the delayed schema snapshot"),
     ), 45000);
-    const delayedArtifactRelease = new Promise(resolve => { releaseDelayedArtifact = resolve; });
-    delayedArtifact = { started: delayedArtifactStarted, release: delayedArtifactRelease };
+    const delayedRelease = deferred<void>();
+    releaseDelayedArtifact = delayedRelease.resolve;
+    delayedArtifact = { started: delayedStart.resolve, release: delayedRelease.promise };
     await replaceSelectedSchemaType("Int", "Boolean");
     let delayed;
-    try { delayed = await delayedArtifactReady; }
+    try { delayed = await delayedStart.promise; }
     finally { clearTimeout(delayedArtifactTimer); delayedArtifactTimer = null; }
     const delayedRequest = workerRequests.find(request => request.op === "artifacts" && request.id === delayed.id);
     assert.ok(delayedRequest?.schemas?.some(schema => schema.hasBoolean),
@@ -529,7 +557,7 @@ exports.run = async () => {
     assert.deepEqual(settingsWithoutManagedPath, preservedSettings,
       "Config invalidation preserves every unrelated workspace setting");
     assert.ok(managedStubPath.replaceAll("\\", "/").startsWith(
-      `${path.relative(workspace, process.env.GRAPHQL_DESK_STUB_ROOT).replaceAll("\\", "/")}/generations/g-`),
+      `${path.relative(workspace, managedStubRoot).replaceAll("\\", "/")}/generations/g-`),
       "Only GraphQL Desk's authorized managed stubPath may rotate");
     results.lifecycle.delayedStaleCallbackRejected = {
       staleRequestId: delayed.id,
@@ -608,18 +636,19 @@ exports.run = async () => {
     assert.equal(await fs.readFile(sourcePath, "utf8"), savedChangedText);
     assert.equal(savedGeneration.files.length > 0, true);
     const finalGeneration = await readGeneration();
-    results.lifecycle.activeStubRoot = path.resolve(workspace, finalGeneration.stubPath);
+    const activeStubRoot = path.resolve(workspace, finalGeneration.stubPath);
+    results.lifecycle.activeStubRoot = activeStubRoot;
     results.lifecycle.configuredStubPath = finalGeneration.stubPath;
     results.lifecycle.activeStubFiles = finalGeneration.files.map(([file, text]) => [
-      path.relative(results.lifecycle.activeStubRoot, file).replaceAll("\\", "/"), text,
+      path.relative(activeStubRoot, file).replaceAll("\\", "/"), text,
     ]).sort(([left], [right]) => left.localeCompare(right));
     results.lifecycle.userSourceAndNeighborFilePreserved = true;
     results.outcome = "managed-output-lifecycle-observed";
   } catch (error) {
-    results.error = String(error.stack || error);
-    let current = { stubPath: stubPath(), files: [] };
+    results.error = String(error instanceof Error ? error.stack || error : error);
+    let current: Generation = { stubPath: stubPath(), files: [] };
     try { current = await readGeneration(); } catch (readError) {
-      current.readError = String(readError.stack || readError);
+      current.readError = String(readError instanceof Error ? readError.stack || readError : readError);
     }
     results.lifecycle.debug = { sourceChanges, stubPath: current.stubPath,
       ...(current.readError ? { readError: current.readError } : {}),
@@ -634,6 +663,6 @@ exports.run = async () => {
     pendingWorkerArtifact = null;
     releaseDelayedArtifact?.();
     changedSubscription.dispose();
-    await fs.writeFile(process.env.GRAPHQL_DESK_RESULT_PATH, JSON.stringify(results, null, 2));
+    await fs.writeFile(requiredEnv("GRAPHQL_DESK_RESULT_PATH"), JSON.stringify(results, null, 2));
   }
-};
+}

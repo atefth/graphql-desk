@@ -1,15 +1,26 @@
-"use strict";
-const assert = require("node:assert/strict");
-const { randomUUID } = require("node:crypto");
-const fsSync = require("node:fs");
-const fs = require("node:fs/promises");
-const path = require("node:path");
-const { spawn, spawnSync } = require("node:child_process");
-const { once } = require("node:events");
-const { downloadAndUnzipVSCode, runTests, runVSCodeCommand } = require("@vscode/test-electron");
-let mappingFixtureCleanup;
+import assert = require("node:assert/strict");
+import { randomUUID } from "node:crypto";
+import fsSync = require("node:fs");
+import fs = require("node:fs/promises");
+import path = require("node:path");
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { downloadAndUnzipVSCode, runTests, runVSCodeCommand } from "@vscode/test-electron";
+type StubFile = [path: string, text: string];
+type WorkerArtifacts = { ok: boolean; projects: { files: { relative_path: string; text: string }[] }[] };
+type HostObservation = Record<string, unknown> & { host?: string; outcome: string; error?: unknown; progress?: unknown;
+  pylance?: { failureEvidence?: unknown };
+  lifecycle: Record<string, unknown> & {
+    stubPath?: string; activeStubRoot?: string; activeStubFiles?: StubFile[]; configuredStubPath?: string;
+    activeDefaultStub?: string; coldTrace?: unknown[]; skipTraces?: unknown[];
+    debug?: { sourceChanges?: unknown; stubPath?: unknown; readError?: unknown; types?: unknown;
+      requests?: unknown[]; publications?: unknown[]; refreshCallbacks?: unknown[]; artifactCalls?: unknown[]; skipReasons?: unknown[] };
+  };
+};
+let mappingFixtureCleanup: (() => Promise<void>) | undefined;
 
-function generatedFactoryFiles(python, workspace, sourcePath, typingMatrix, externalMappings, mixedLists = false, fragmentSourcePath = null) {
+function generatedFactoryFiles(python: string, workspace: string, sourcePath: string,
+    typingMatrix: boolean, externalMappings: boolean, mixedLists = false, fragmentSourcePath: string | null = null) {
   const base = { workspace, candidates: [sourcePath, ...(fragmentSourcePath ? [fragmentSourcePath] : [])], buffers: [], documents: [], editor_fallback: null };
   const script = [
     "import json, sys",
@@ -30,7 +41,7 @@ function generatedFactoryFiles(python, workspace, sourcePath, typingMatrix, exte
       encoding: "utf8",
     });
     assert.equal(child.status, 0, child.stderr);
-    const result = JSON.parse(child.stdout);
+    const result = JSON.parse(child.stdout) as WorkerArtifacts;
     assert.equal(result.ok, true, JSON.stringify(result));
     const files = result.projects[0].files.filter(file => file.relative_path.endsWith(".pyi"));
     assert.ok(files.length > 1, JSON.stringify(result.projects[0]));
@@ -46,9 +57,9 @@ function generatedFactoryFiles(python, workspace, sourcePath, typingMatrix, exte
   return { initial, nullable };
 }
 
-async function readStubFiles(root) {
-  const files = [];
-  async function visit(directory, relative = "") {
+async function readStubFiles(root: string) {
+  const files: StubFile[] = [];
+  async function visit(directory: string, relative = "") {
     for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
       const child = path.join(directory, entry.name);
       const childRelative = relative ? `${relative}/${entry.name}` : entry.name;
@@ -62,7 +73,7 @@ async function readStubFiles(root) {
   return files.sort(([left], [right]) => left.localeCompare(right));
 }
 
-async function installMappingStub(python) {
+async function installMappingStub(python: string) {
   const site = spawnSync(python, ["-I", "-X", "utf8", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], { encoding: "utf8" });
   assert.equal(site.status, 0, site.stderr);
   const purelib = path.resolve(site.stdout.trim());
@@ -108,14 +119,14 @@ async function installMappingStub(python) {
   return fixture;
 }
 
-async function preparePinnedPythonExtensions(cache, destination) {
+async function preparePinnedPythonExtensions(cache: string, destination: string) {
   const pinned = [
     ["ms-python.python", "2026.10.0", "ms-python.python-2026.10.0-win32-x64"],
     ["ms-python.vscode-pylance", "2026.4.1", "ms-python.vscode-pylance-2026.4.1"],
     ["ms-python.debugpy", "2026.6.0", "ms-python.debugpy-2026.6.0-win32-x64"],
     ["ms-python.vscode-python-envs", "1.40.0", "ms-python.vscode-python-envs-1.40.0-win32-x64"],
   ];
-  const installed = new Map();
+  const installed = new Map<string, { manifest: { publisher: string; name: string; version: string; extensionPack?: string[] }; source: string; directory: string }>();
   for (const [expectedId, expectedVersion, directory] of pinned) {
     const source = path.join(cache, directory);
     const manifestPath = path.join(source, "package.json");
@@ -125,7 +136,8 @@ async function preparePinnedPythonExtensions(cache, destination) {
     assert.equal(manifest.version, expectedVersion, `Pinned VS Code extension version at ${source}`);
     installed.set(expectedId, { manifest, source, directory });
   }
-  const python = installed.get("ms-python.python").manifest;
+  const python = installed.get("ms-python.python")?.manifest;
+  assert.ok(python);
   for (const dependency of python.extensionPack ?? []) {
     assert.ok(installed.has(dependency), `Pinned test extension cache must include declared Python extension pack dependency ${dependency}`);
   }
@@ -135,13 +147,13 @@ async function preparePinnedPythonExtensions(cache, destination) {
   return [...installed.keys()];
 }
 
-async function crashDuringPublication(workspace, stubRoot, temporary) {
+async function crashDuringPublication(workspace: string, stubRoot: string, temporary: string) {
   const marker = path.join(temporary, "interrupted-publication.json");
   const child = spawn(process.execPath, [path.join(__dirname, "crashDuringGeneration.cjs"), workspace, stubRoot, marker], {
     stdio: ["ignore", "ignore", "pipe"],
   });
   let stderr = "";
-  let spawnError;
+  let spawnError: Error | undefined;
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", value => { stderr += value; });
   child.on("error", error => { spawnError = error; });
@@ -161,7 +173,7 @@ async function crashDuringPublication(workspace, stubRoot, temporary) {
     await stopChild();
     assert.fail(`The real generation writer did not reach the crash point: ${spawnError ?? stderr}`);
   }
-  const interrupted = JSON.parse(await fs.readFile(marker, "utf8"));
+  const interrupted = JSON.parse(await fs.readFile(marker, "utf8")) as { directory: string; file: string };
   const generations = path.resolve(stubRoot, "generations");
   const relative = path.relative(generations, interrupted.directory);
   assert.ok(relative && !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`),
@@ -195,12 +207,12 @@ async function main() {
     await assert.rejects(fs.access(temporary), { code: "ENOENT" }, "Host-test temporary data must be removed");
     for (const directory of [temporaryRoot, path.dirname(temporaryRoot)]) {
       try { await fs.rmdir(directory); }
-      catch (error) { if (!["ENOENT", "ENOTEMPTY"].includes(error.code)) throw error; }
+      catch (error) { if (!["ENOENT", "ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
     }
   }
 }
 
-async function runHost(version, suite, factorySuite, temporary, osTemp, cachePath) {
+async function runHost(version: string, suite: string, factorySuite: boolean, temporary: string, osTemp: string, cachePath: string) {
   assert.deepEqual(await fs.readdir(temporary), ["os-temp"], "Every host run starts with only its owned operating-system temp directory");
   const workspace = path.join(temporary, "workspace");
   const profile = path.join(temporary, "profile");
@@ -216,6 +228,8 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
   const python = process.env.GRAPHQL_DESK_PYTHON || path.resolve(__dirname, "..", "..", ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
   assert.ok(path.isAbsolute(python), "Choose an absolute trusted Python interpreter");
   const mappingFixture = suite === "externalMappings" ? await installMappingStub(python) : null;
+  const mappingPackage = mappingFixture?.packageName;
+  if (suite === "externalMappings") assert.ok(mappingPackage);
   const profileSettings = path.join(profile, "User");
   await fs.mkdir(profileSettings, { recursive: true });
   await fs.writeFile(path.join(profileSettings, "settings.json"), JSON.stringify({
@@ -314,8 +328,8 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
       "from typing import TypeVar",
       ...(suite === "externalMappings" ? [
         "from graphql_desk_generated.beta import graphql as beta",
-        `from ${mappingFixture.packageName}.alpha import AlphaDateInput, AlphaDateOutput, AlphaColor`,
-        `from ${mappingFixture.packageName}.beta import BetaDateInput, BetaDateOutput, BetaColor`,
+        `from ${mappingPackage}.alpha import AlphaDateInput, AlphaDateOutput, AlphaColor`,
+        `from ${mappingPackage}.beta import BetaDateInput, BetaDateOutput, BetaColor`,
       ] : []),
       "R = TypeVar('R')",
       "V = TypeVar('V')",
@@ -412,7 +426,7 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
       ? ` nested: [[String!]!]! nullable: [String]${suite === "mixedLists" ? " nullableList: [String!] nullableItems: [String]!" : ""}` : "";
     await Promise.all([
       fs.writeFile(path.join(workspace, "pyproject.toml"), suite === "externalMappings"
-        ? `[tool.graphql-desk]\ngenerated_package = "graphql_desk_generated"\n[[tool.graphql-desk.schemas]]\nname = "default"\nschema = "schema.graphql"\nschema_output = "graphql_desk_generated/default.pyi"\nscalars = { ExternalDate = { input = "${mappingFixture.packageName}.alpha.AlphaDateInput", output = "${mappingFixture.packageName}.alpha.AlphaDateOutput" } }\nenums = { ExternalColor = "${mappingFixture.packageName}.alpha.AlphaColor" }\n[[tool.graphql-desk.schemas]]\nname = "beta"\nschema = "beta.graphql"\nschema_output = "graphql_desk_generated/beta.pyi"\nscalars = { ExternalDate = { input = "${mappingFixture.packageName}.beta.BetaDateInput", output = "${mappingFixture.packageName}.beta.BetaDateOutput" } }\nenums = { ExternalColor = "${mappingFixture.packageName}.beta.BetaColor" }\n`
+        ? `[tool.graphql-desk]\ngenerated_package = "graphql_desk_generated"\n[[tool.graphql-desk.schemas]]\nname = "default"\nschema = "schema.graphql"\nschema_output = "graphql_desk_generated/default.pyi"\nscalars = { ExternalDate = { input = "${mappingPackage}.alpha.AlphaDateInput", output = "${mappingPackage}.alpha.AlphaDateOutput" } }\nenums = { ExternalColor = "${mappingPackage}.alpha.AlphaColor" }\n[[tool.graphql-desk.schemas]]\nname = "beta"\nschema = "beta.graphql"\nschema_output = "graphql_desk_generated/beta.pyi"\nscalars = { ExternalDate = { input = "${mappingPackage}.beta.BetaDateInput", output = "${mappingPackage}.beta.BetaDateOutput" } }\nenums = { ExternalColor = "${mappingPackage}.beta.BetaColor" }\n`
         : `[tool.graphql-desk]\nschema="schema.graphql"\nschema_output="graphql_desk_generated/default.pyi"\n${["projectConfig", "projectConfigEnvironment"].includes(suite) ? '[tool.pyright]\nstubPath = "toml-ignored"\n' : ""}${suite === "projectConfigToml" ? '[tool.pyright]\nstubPath = "custom-stubs"\nextraPaths = ["vendor"]\n[[tool.pyright.executionEnvironments]]\nroot = "."\nextraPaths = ["environment-vendor"]\n' : ""}`),
       fs.writeFile(path.join(workspace, "schema.graphql"), `${suite === "externalMappings" ? "scalar ExternalDate\nenum ExternalColor { RED BLUE }\n" : ""}type User { id: ID! name: String! }\ntype Query { selected: String! count(limit: Int!): Int! user: User!${suite === "externalMappings" ? " externalDate(value: ExternalDate!): ExternalDate! externalColor(value: ExternalColor!): ExternalColor!" : ""}${shapeFields} }\n`),
       ...(suite === "externalMappings" ? [fs.writeFile(path.join(workspace, "beta.graphql"),
@@ -512,10 +526,20 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
       }
     }
   }
+  let developmentPath = path.resolve(__dirname, "..");
+  if (suite === "ownedAnalysis") {
+    // The component fixture owns the entire stub directory.
+    developmentPath = path.join(temporary, "owned-analysis-component");
+    await fs.mkdir(developmentPath);
+    await fs.writeFile(path.join(developmentPath, "package.json"), JSON.stringify({
+      name: "owned-analysis-component", publisher: "graphql-desk-test", version: "0.0.0",
+      engines: { vscode: version },
+    }));
+  }
   const options = {
     version,
     cachePath,
-    extensionDevelopmentPath: path.resolve(__dirname, ".."),
+    extensionDevelopmentPath: developmentPath,
     extensionTestsPath: path.join(__dirname, `${suite === "symbols" ? "activation" : suite === "restartRecoveryChangedInputs" ? "restartRecovery" : ["projectConfigToml", "projectConfigEnvironment"].includes(suite) ? "projectConfig" : ["parserOverlay", "externalMappings", "mixedLists", "fragmentTyping"].includes(suite) ? "typingMatrix" : suite}.host.cjs`),
     extensionTestsEnv: {
       GRAPHQL_DESK_TEST_WORKSPACE: workspace,
@@ -540,12 +564,12 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
   const projectConfigRestart = ["projectConfig", "projectConfigEnvironment", "projectConfigToml"].includes(suite);
   const sessions = suite === "restartRecovery" ? ["before-restart", "after-restart"]
     : suite === "restartRecoveryChangedInputs" ? ["before-restart", "after-input-change"] : [null];
-  let beforeRestart;
-  let interruptedGenerationFile;
-  let interruptedPublication;
-  let selectedGenerationBeforeRestart;
-  let selectedGenerationFilesBeforeRestart;
-  let userFilesBeforeInterruption;
+  let beforeRestart: HostObservation | undefined;
+  let interruptedGenerationFile: string | undefined;
+  let interruptedPublication: Awaited<ReturnType<typeof crashDuringPublication>> | undefined;
+  let selectedGenerationBeforeRestart: string | undefined;
+  let selectedGenerationFilesBeforeRestart: StubFile[] | undefined;
+  let userFilesBeforeInterruption: Map<string, Buffer> | undefined;
   for (const phase of sessions) {
     const sessionEnv = phase ? { ...options.extensionTestsEnv, GRAPHQL_DESK_RESTART_PHASE: phase } : options.extensionTestsEnv;
     try {
@@ -562,10 +586,10 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
       } else await runTests({ ...options, extensionTestsEnv: sessionEnv });
     } catch (error) {
       try {
-        const observed = JSON.parse(await fs.readFile(result, "utf8"));
+        const observed = JSON.parse(await fs.readFile(result, "utf8")) as HostObservation;
         const debug = observed.lifecycle?.debug;
-        const pylanceLogLines = [];
-        async function readPylanceLogs(directory) {
+        const pylanceLogLines: string[] = [];
+        async function readPylanceLogs(directory: string) {
           for (const entry of await fs.readdir(directory, { withFileTypes: true }).catch(() => [])) {
             const file = path.join(directory, entry.name);
             if (entry.isDirectory()) await readPylanceLogs(file);
@@ -609,9 +633,10 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
       }
     }
     if (phase === "before-restart") {
-      beforeRestart = JSON.parse(await fs.readFile(result, "utf8"));
+      beforeRestart = JSON.parse(await fs.readFile(result, "utf8")) as HostObservation;
       assert.equal(beforeRestart.outcome, "owned-output-restart-observed");
       const oldStubPath = beforeRestart.lifecycle.stubPath;
+      assert.ok(oldStubPath);
       assert.ok(oldStubPath.includes("generations"), "The first host must select a complete owned generation");
       selectedGenerationBeforeRestart = path.resolve(workspace, oldStubPath);
       await fs.access(path.join(selectedGenerationBeforeRestart, "complete.json"));
@@ -620,8 +645,10 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
         userFilesBeforeInterruption = new Map(await Promise.all([
           ".vscode/settings.json", "pyproject.toml", "schema.graphql", "consumer.py",
           "graphql_desk_generated/default.py", "graphql_desk_generated/sources/fragments.py", ".graphql-desk/keep.txt",
-        ].map(async name => [name, await fs.readFile(path.join(workspace, name))])));
-        const settings = JSON.parse(userFilesBeforeInterruption.get(".vscode/settings.json"));
+        ].map(async name => [name, await fs.readFile(path.join(workspace, name))] as const)));
+        const settingsBytes = userFilesBeforeInterruption.get(".vscode/settings.json");
+        assert.ok(settingsBytes);
+        const settings = JSON.parse(settingsBytes.toString("utf8"));
         delete settings["python.analysis.stubPath"];
         userFilesBeforeInterruption.set(".vscode/settings.json", Buffer.from(JSON.stringify(settings)));
       }
@@ -633,10 +660,12 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
       }
     }
   }
-  const observed = JSON.parse(await fs.readFile(result, "utf8"));
+  const observed = JSON.parse(await fs.readFile(result, "utf8")) as HostObservation;
   if (observed.lifecycle) observed.lifecycle.freshWorkspaceUserDataAndExtensions = true;
   else observed.isolatedHostDirectoriesFresh = true;
   if (suite === "restartRecovery") {
+    assert.ok(beforeRestart && interruptedPublication && interruptedGenerationFile && selectedGenerationBeforeRestart && userFilesBeforeInterruption);
+    assert.ok(observed.lifecycle?.stubPath);
     observed.lifecycle.beforeRestartHost = beforeRestart.host;
     observed.lifecycle.afterRestartHost = observed.host;
     observed.lifecycle.beforeRestartStubPath = beforeRestart.lifecycle.stubPath;
@@ -657,7 +686,7 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
     for (const [name, bytes] of userFilesBeforeInterruption) {
       let actual = await fs.readFile(path.join(workspace, name));
       if (name === ".vscode/settings.json") {
-        const settings = JSON.parse(actual);
+        const settings = JSON.parse(actual.toString("utf8"));
         assert.ok(settings["python.analysis.stubPath"].replaceAll("\\", "/").startsWith(`.graphql-desk/${managedBase}/generations/g-`),
           "Only GraphQL Desk's managed stubPath may rotate during restart recovery");
         delete settings["python.analysis.stubPath"];
@@ -668,6 +697,8 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
     observed.lifecycle.preExistingFilesPreserved = [...userFilesBeforeInterruption.keys()];
     await fs.writeFile(result, JSON.stringify(observed, null, 2));
   } else if (suite === "restartRecoveryChangedInputs") {
+    assert.ok(beforeRestart && interruptedPublication && interruptedGenerationFile && selectedGenerationBeforeRestart);
+    assert.ok(observed.lifecycle?.stubPath);
     assert.equal(observed.outcome, "owned-output-restart-observed");
     observed.lifecycle.beforeRestartHost = beforeRestart.host;
     observed.lifecycle.afterRestartHost = observed.host;
@@ -738,18 +769,22 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
       initialPylanceType: observed.initialPylanceType, refreshedPylanceType: observed.refreshedPylanceType };
     await fs.writeFile(result, JSON.stringify(observed, null, 2));
   } else if (factorySuite) {
+    assert.ok(observed.lifecycle);
     if (["factoryArtifacts", "typingMatrix", "mixedLists", "fragmentTyping", "factoryPrecision", "externalMappings", "malformedRecovery"].includes(suite)) {
       const selectedStubRoot = path.resolve(workspace, JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8"))["python.analysis.stubPath"]);
       await fs.access(path.join(selectedStubRoot, "complete.json"));
       await fs.access(path.join(selectedStubRoot, "graphql_desk_generated", "default.pyi"));
     } else if (suite === "parserOverlay") {
+      assert.ok(observed.lifecycle.activeStubRoot);
       await fs.access(path.join(observed.lifecycle.activeStubRoot, "complete.json"));
       await fs.access(path.join(observed.lifecycle.activeStubRoot, "graphql_desk-stubs", "__init__.pyi"));
       assert.equal(await fs.readFile(path.join(observed.lifecycle.activeStubRoot, "graphql_desk-stubs", "py.typed"), "utf8"), "partial\n");
     } else if (suite === "lifecycle") {
+      assert.ok(observed.lifecycle.configuredStubPath);
       assert.ok(observed.lifecycle.configuredStubPath.replaceAll("\\", "/").startsWith(`.graphql-desk/${managedBase}/generations/g-`),
         "live typing uses GraphQL Desk's managed immutable generation path");
     } else {
+      assert.ok(observed.lifecycle.activeStubRoot);
       await assert.rejects(fs.access(path.join(observed.lifecycle.activeStubRoot, "graphql_desk_generated")), { code: "ENOENT" }, "Test cleanup must remove only its owned generated package");
     }
     if (suite !== "lifecycle") {
@@ -767,9 +802,10 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
       const persistedRoot = path.resolve(workspace, persistedStubPath);
       await fs.access(path.join(persistedRoot, "complete.json"));
       const persistedFiles = await readStubFiles(persistedRoot);
-      const withoutFingerprint = files => files.map(([file, text]) => [
+      const withoutFingerprint = (files: StubFile[]) => files.map(([file, text]) => [
         file, text.replace(/^# Generated by GraphQL Desk; analysis artifact [a-f0-9]{64}\n/, ""),
       ]);
+      assert.ok(observed.lifecycle.activeStubFiles);
       assert.deepEqual(withoutFingerprint(persistedFiles), withoutFingerprint(observed.lifecycle.activeStubFiles),
         "A later selected lifecycle generation keeps the generated typing observed after deletion");
       const persistedText = persistedFiles.map(([, text]) => text).join("\n");
@@ -785,9 +821,12 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
         "A later typing refresh may select another managed generation before shutdown");
       const persistedRoot = path.resolve(workspace, persistedStubPath);
       await fs.access(path.join(persistedRoot, "complete.json"));
-      const expectedDefaultStub = suite === "factoryArtifacts"
-        ? observed.lifecycle.activeDefaultStub
-        : await fs.readFile(path.join(observed.lifecycle.activeStubRoot, "graphql_desk_generated", "default.pyi"), "utf8");
+      let expectedDefaultStub = observed.lifecycle.activeDefaultStub;
+      if (suite !== "factoryArtifacts") {
+        assert.ok(observed.lifecycle.activeStubRoot);
+        expectedDefaultStub = await fs.readFile(
+          path.join(observed.lifecycle.activeStubRoot, "graphql_desk_generated", "default.pyi"), "utf8");
+      }
       assert.equal(
         await fs.readFile(path.join(persistedRoot, "graphql_desk_generated", "default.pyi"), "utf8"),
         expectedDefaultStub,

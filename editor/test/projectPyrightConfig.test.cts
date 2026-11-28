@@ -1,61 +1,176 @@
-"use strict";
+import assert = require("node:assert/strict");
+import fs = require("node:fs");
+import path = require("node:path");
+import { createHash, randomUUID } from "node:crypto";
+import test = require("node:test");
+import { spawnSync } from "node:child_process";
+import analysisWorker = require("../src/analysisWorker");
+import projectConfig = require("../src/projectPyrightConfig");
+import stubPath = require("../src/managedStubPath");
+import extensionApi = require("../src/extension");
+import generations = require("../src/analysisGenerations");
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const { createHash, randomUUID } = require("node:crypto");
-const test = require("node:test");
-const { spawnSync } = require("node:child_process");
-const { createAnalysisWorker } = require("../src/analysisWorker");
-const { parseJsonConfig, modifyJsonConfig, updateProjectConfig: rawUpdateProjectConfig,
-  createManagedProjectConfig: rawCreateManagedProjectConfig, inspectProjectConfigRoute, acknowledgePendingConfigWrite, MANAGED_PATH, stateKey } = require("../src/projectPyrightConfig");
-const { createManagedStubPath, managedStateKeys } = require("../src/managedStubPath");
-const { reconfigureWorkspaceRoots } = require("../src/extension");
-const { createAnalysisGenerations } = require("../src/analysisGenerations");
-const fixtures = new WeakMap();
+const { parseJsonConfig, modifyJsonConfig, MANAGED_PATH, stateKey } = projectConfig;
+const { createAnalysisWorker } = analysisWorker;
+const { managedStateKeys } = stubPath;
 
-function createManagedProjectConfig(vscode, folder, state, worker, options = {}) {
+type ProjectArgs = Parameters<typeof projectConfig.createManagedProjectConfig>;
+type UpdateArgs = Parameters<typeof projectConfig.updateProjectConfig>;
+type ProjectOptions = NonNullable<ProjectArgs[4]>;
+type Worker = ProjectArgs[3];
+type Ownership = Parameters<Worker>[4];
+type OwnedWrite = NonNullable<UpdateArgs[6]>;
+type JournalEntry = NonNullable<Parameters<OwnedWrite>[2]>;
+type ConfigFile = NonNullable<UpdateArgs[7]>;
+type ConfigPayload = { file: string; temporary: string; expected_hash: string; text: string; receipt: string; token: string };
+type ConfigRequest = (action: string, payload: ConfigPayload) => unknown;
+type PermissionStage = {
+  token: string; file: string; temporary: string; original: string[]; staged: string[]; directory: string[];
+};
+type SettingValue = string | number | undefined;
+type TestUri = { scheme: string; fsPath: string; toString?: () => string };
+type TestFolder = { uri: TestUri };
+type TestDocument = { isDirty: boolean; uri: TestUri; getText?(): string };
+type ConfigurationEvent = { affectsConfiguration(name: string): boolean };
+type ConfigurationListener = (event: ConfigurationEvent) => void;
+type PythonLayers = { workspaceFolderValue?: SettingValue; workspaceValue?: SettingValue; globalValue?: SettingValue };
+type ConfigFixtureOptions = {
+  json?: string; toml?: string; dirty?: boolean; pythonStubPath?: SettingValue;
+  inheritedPythonStubPath?: string; globalPythonStubPath?: string; workspaceSerialized?: boolean; standaloneAliases?: boolean;
+};
+type StateRecord = {
+  [key: string]: unknown;
+  version?: number; file?: string; hash?: string; previousHash?: string; receipt?: string | null; token?: string | null;
+  temporaryPath?: string; discarding?: boolean; phase?: string; routing?: boolean; current?: string; currentPresent?: boolean;
+  pending?: boolean; previous?: string; previousPresent?: boolean; currentStubPath: string;
+  pythonStubPath: { current: string; pending: string; snapshot: Record<string, unknown> };
+  customStubPathEnvironmentRoots?: string[]; customStubPath?: string; originalStubPath?: string | null;
+  originalStubPathPresent?: boolean; legacyOwnership?: unknown;
+};
+type State = ReturnType<typeof stateStore>;
+type Memento = Pick<State, "get" | "update">;
+type Managed = NonNullable<Awaited<ReturnType<typeof projectConfig.createManagedProjectConfig>>>;
+type PublicationResult<T = boolean> = { value?: T; error?: Error };
+type Fixture = ReturnType<typeof fixture>;
+type FixtureHost = Fixture["vscode"];
+type TestWindow = {
+  showWarningMessage?: (message: string, options: { modal?: boolean; detail: string }, confirm: string) => Promise<string | undefined | void>;
+  visibleTextEditors?: unknown[];
+  createOutputChannel?: () => { appendLine(line: string): unknown; dispose(): void };
+  createStatusBarItem?: () => { show(): void; hide(): void; dispose(): void };
+  onDidChangeVisibleTextEditors?: () => { dispose(): void };
+};
+type TestConfig = {
+  get(name: string, fallback?: SettingValue): SettingValue;
+  inspect(name?: string): PythonLayers;
+  update(name: string, value: SettingValue, target?: number): Promise<void>;
+};
+type ReconfigureOptions = Parameters<typeof extensionApi.reconfigureWorkspaceRoots>[0];
+type ManagedRoot = (Managed | Awaited<ReturnType<typeof stubPath.createManagedStubPath>>) & {
+  configurationFile?: string; projectConfig?: boolean;
+};
+type GenerationVerification = NonNullable<Parameters<Managed["selectGeneration"]>[2]>;
+
+const fixtures = new WeakMap<FixtureHost, { configFile: ConfigFile; journal: JournalEntry[] }>();
+
+// The tests supply only the VS Code surface needed by each fixture.
+function host(vscode: FixtureHost): ProjectArgs[0] { return vscode as unknown as ProjectArgs[0]; }
+function workspaceFolder(folder: TestFolder): ProjectArgs[1] { return folder as ProjectArgs[1]; }
+function memento(state: Memento): ProjectArgs[2] { return state as unknown as ProjectArgs[2]; }
+
+function rawCreateManagedProjectConfig(vscode: FixtureHost, folder: TestFolder, state: Memento, worker: Worker, options: ProjectOptions = {}) {
+  return projectConfig.createManagedProjectConfig(host(vscode), workspaceFolder(folder), memento(state), worker, options);
+}
+
+function createOptionalManagedProjectConfig(vscode: FixtureHost, folder: TestFolder, state: Memento, worker: Worker, options: ProjectOptions = {}) {
   return rawCreateManagedProjectConfig(vscode, folder, state, worker,
     { configFile: fixtures.get(vscode)?.configFile,
       ownerCurrent: () => vscode.workspace.isTrusted === true && vscode.workspace.workspaceFolders.includes(folder) &&
         vscode.workspace.getWorkspaceFolder(folder.uri) === folder, ...options });
 }
 
-function updateProjectConfig(vscode, folder, action, worker, ownership = {}, managedPath = MANAGED_PATH, onOwnedWrite, isCurrent = () => true) {
+function createManagedProjectConfig(vscode: FixtureHost, folder: TestFolder, state: Memento, worker: Worker, options: ProjectOptions = {}) {
+  // Ordinary fixture callers require a manager. Absence tests use the optional entry point.
+  return createOptionalManagedProjectConfig(vscode, folder, state, worker, options) as Promise<Managed>;
+}
+
+function rawUpdateProjectConfig(
+  vscode: FixtureHost, folder: TestFolder, ...args: [
+    action: UpdateArgs[2], worker: UpdateArgs[3], ownership?: UpdateArgs[4], managedPath?: UpdateArgs[5],
+    onOwnedWrite?: UpdateArgs[6], configFile?: UpdateArgs[7], isCurrent?: UpdateArgs[8],
+  ]
+) {
+  return projectConfig.updateProjectConfig(host(vscode), workspaceFolder(folder), ...args);
+}
+
+function updateProjectConfig(
+  vscode: FixtureHost, folder: TestFolder, action: string, worker: Worker, ownership: Ownership = {},
+  managedPath = MANAGED_PATH, onOwnedWrite?: (file: string, hash: string | null, operation: JournalEntry) => unknown, isCurrent = () => true,
+) {
   const fixture = fixtures.get(vscode);
-  const journal = async (file, hash, operation) => {
-    fixture.journal.push(operation);
-    if (!["staged", "discarding"].includes(operation.phase) && onOwnedWrite && await onOwnedWrite(file, hash, operation) === false) return false;
+  const journal: OwnedWrite = async (file, hash, operation) => {
+    fixture!.journal.push(operation!);
+    if (!["staged", "discarding"].includes(operation!.phase) && onOwnedWrite && await onOwnedWrite(file, hash, operation!) === false) return false;
     return true;
   };
-  return rawUpdateProjectConfig(vscode, folder, action, worker, ownership, managedPath, journal, fixture?.configFile, isCurrent);
+  return projectConfig.updateProjectConfig(host(vscode), workspaceFolder(folder), action, worker, ownership, managedPath, journal, fixture?.configFile, isCurrent) as Promise<NonNullable<Awaited<ReturnType<typeof projectConfig.updateProjectConfig>>>>;
+}
+
+function inspectProjectConfigRoute(vscode: FixtureHost, folder: TestFolder, worker: Worker) {
+  return projectConfig.inspectProjectConfigRoute(host(vscode), workspaceFolder(folder), worker);
+}
+
+function acknowledgePendingConfigWrite(vscode: FixtureHost, folder: TestFolder, state: Memento, invalidate: () => void) {
+  return projectConfig.acknowledgePendingConfigWrite(host(vscode), workspaceFolder(folder), memento(state), invalidate);
+}
+
+function reconfigureWorkspaceRoots(
+  options: Omit<ReconfigureOptions, "roots" | "folders" | "create" | "retire" | "routeCurrent"> & {
+    roots: Map<string, Promise<ManagedRoot>>;
+    folders: TestFolder[];
+    create(folder: TestFolder): Promise<ManagedRoot>;
+    retire(root: string, current: ManagedRoot, reroute?: boolean): Promise<void>;
+    routeCurrent?(folder: TestFolder, current: ManagedRoot): Promise<boolean>;
+  },
+) {
+  return extensionApi.reconfigureWorkspaceRoots(options as unknown as ReconfigureOptions);
+}
+
+function createAnalysisGenerations(vscode: FixtureHost, root: string, managedRoot: string) {
+  return generations.createAnalysisGenerations(host(vscode), root, managedRoot);
+}
+
+function createManagedStubPath(vscode: FixtureHost, folder: TestFolder, state?: State, options?: Parameters<typeof stubPath.createManagedStubPath>[3]) {
+  return stubPath.createManagedStubPath(host(vscode), workspaceFolder(folder), state && memento(state), options);
 }
 
 // Contract fake only; it does not prove native ACL preservation.
-function configFileFixture(vscode, folder, root) {
-  let pending;
-  let hook = () => {};
-  const calls = [];
+function configFileFixture(vscode: FixtureHost, folder: TestFolder, root: string) {
+  let pending: PermissionStage | undefined;
+  let hook: ConfigRequest = () => {};
+  const calls: ({ action: string } & ConfigPayload)[] = [];
   const directoryProof = () => {
     const stat = fs.lstatSync(root, { bigint: true });
     if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Workspace changed; preserved");
     return [stat.dev, stat.ino, stat.mode, stat.uid, stat.gid].map(String);
   };
-  const proof = filename => {
+  const proof = (filename: string) => {
     const stat = fs.lstatSync(filename, { bigint: true });
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 * 1024) throw new Error("Config proof changed; preserved");
     return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.mode, stat.uid, stat.gid].map(String)
       .concat(createHash("sha256").update(fs.readFileSync(filename)).digest("hex"));
   };
-  const matches = (filename, expected) => {
+  const matches = (filename: string, expected: string[]) => {
     try { return JSON.stringify(proof(filename)) === JSON.stringify(expected); }
     catch { return false; }
   };
-  const exists = filename => {
+  const exists = (filename: string) => {
     try { fs.lstatSync(filename); return true; }
-    catch (error) { if (error.code === "ENOENT") return false; throw error; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
   };
-  const configFile = async (targetFolder, action, payload) => {
+  const configFile = async (targetFolder: TestFolder | ProjectArgs[1], action: string, input: Record<string, unknown>) => {
+    const payload = input as ConfigPayload;
     if (!vscode.workspace.isTrusted || targetFolder !== folder ||
         vscode.workspace.getWorkspaceFolder(vscode.Uri.file(root)) !== folder) throw new Error("Trusted config workspace changed; preserved");
     calls.push({ action, ...payload });
@@ -84,7 +199,7 @@ function configFileFixture(vscode, folder, root) {
     }
     if (action === "resume") {
       if (pending) throw new Error("Pending stage needs recovery");
-      const recovered = JSON.parse(Buffer.from(payload.receipt, "base64").toString("utf8"));
+      const recovered: PermissionStage = JSON.parse(Buffer.from(payload.receipt, "base64").toString("utf8"));
       assert.equal(path.dirname(recovered.file), root);
       assert.equal(path.dirname(recovered.temporary), root);
       assert.deepEqual(recovered.directory, directoryProof());
@@ -113,19 +228,19 @@ function configFileFixture(vscode, folder, root) {
   };
   configFile.calls = calls;
   configFile.restart = () => { pending = undefined; };
-  configFile.onRequest = callback => { hook = callback; };
+  configFile.onRequest = (callback: ConfigRequest) => { hook = callback; };
   return configFile;
 }
 
 function stateStore() {
-  const values = new Map();
-  return { get: key => values.get(key), snapshot: () => structuredClone([...values]),
-    update: async (key, value) => value === undefined ? values.delete(key) : values.set(key, value) };
+  const values = new Map<string, unknown>();
+  return { get: (key: string) => values.get(key) as StateRecord, snapshot: () => structuredClone([...values]),
+    update: async (key: string, value: unknown): Promise<unknown> => value === undefined ? values.delete(key) : values.set(key, value) };
 }
 
 test("discard preserves a staging file opened dirty during the native cleanup request", async t => {
   const f = fixture(t, { json: '{"extraPaths":["vendor"]}\n' });
-  let temporary;
+  let temporary!: string;
   f.configFile.onRequest((action, payload) => {
     if (action === "stage") temporary = payload.temporary;
     if (action === "verify") throw new Error("force staged cleanup");
@@ -143,7 +258,7 @@ test("discard persists its full receipt before unlink and recovers a lost absenc
   const f = fixture(t, { json: '{"extraPaths":["vendor"]}\n' });
   const state = stateStore();
   const key = `${stateKey(f.root)}:pending-config-write`;
-  let temporary;
+  let temporary!: string;
   f.configFile.onRequest((action, payload) => {
     if (action === "stage") temporary = payload.temporary;
     if (action === "verify") throw new Error("force staged cleanup");
@@ -157,11 +272,11 @@ test("discard persists its full receipt before unlink and recovers a lost absenc
   });
   const unlink = fs.unlinkSync;
   let removed = 0;
-  t.mock.method(fs, "unlinkSync", file => {
+  t.mock.method(fs, "unlinkSync", (file: string) => {
     if (file === temporary) {
       removed += 1;
       assert.equal(state.get(key).discarding, true);
-      assert.equal(f.configFile.calls.at(-1).action, "verify_discard");
+      assert.equal(f.configFile.calls.at(-1)!.action, "verify_discard");
     }
     return unlink(file);
   });
@@ -183,7 +298,7 @@ test("a journal replacement during discard verification preserves the stage and 
   const f = fixture(t, { json: '{}' });
   const state = stateStore();
   const key = `${stateKey(f.root)}:pending-config-write`;
-  let temporary;
+  let temporary!: string;
   let replacement;
   f.configFile.onRequest(async (action, payload) => {
     if (action === "stage") temporary = payload.temporary;
@@ -211,7 +326,7 @@ test("recovery never deletes a file appearing at an initially absent discard pat
   await state.update(key, { version: 2, file: "pyproject.toml", temporaryPath: temporary, hash: proof.staged_hash,
     previousHash, receipt: proof.receipt, token: proof.token, discarding: true });
   fs.unlinkSync(temporary);
-  const configFile = async (...args) => {
+  const configFile: ConfigFile = async (...args) => {
     const reply = await f.configFile(...args);
     if (args[1] === "verify_discard") fs.writeFileSync(temporary, "new foreign file");
     return reply;
@@ -230,7 +345,7 @@ for (const scenario of ["legacy", "incomplete", "discarding", "cancel", "changed
     fs.writeFileSync(temporary, "uncertain preserved data");
     const state = stateStore();
     const key = `${stateKey(f.root)}:pending-config-write`;
-    const pending = { version: scenario === "legacy" ? 1 : 2, file: "pyrightconfig.json", temporaryPath: temporary,
+    const pending: Record<string, unknown> = { version: scenario === "legacy" ? 1 : 2, file: "pyrightconfig.json", temporaryPath: temporary,
       hash: "a".repeat(64), ...(scenario === "legacy" ? {} : { previousHash: "b".repeat(64), receipt: null, token: null }) };
     if (scenario === "discarding") pending.discarding = true;
     if (scenario === "foreign path") pending.temporaryPath = path.join(path.dirname(f.root), path.basename(temporary));
@@ -277,10 +392,10 @@ test("config recovery acknowledgement serializes with recovery and preserves an 
     hash: "a".repeat(64), previousHash: "b".repeat(64), receipt: null, token: null };
   const state = stateStore();
   await state.update(key, pending);
-  let release;
-  const held = new Promise(resolve => { release = resolve; });
-  let started;
-  const shown = new Promise(resolve => { started = resolve; });
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let started!: () => void;
+  const shown = new Promise<void>(resolve => { started = resolve; });
   let dialogs = 0;
   f.vscode.window = { async showWarningMessage(_message, _options, choice) { dialogs += 1; started(); await held; return choice; } };
   const action = acknowledgePendingConfigWrite(f.vscode, f.folder, state, () => {});
@@ -311,14 +426,14 @@ for (const changedRecord of [false, true]) {
     const state = stateStore();
     const key = `${stateKey(f.root)}:pending-config-write`;
     await state.update(key, pending);
-    let release;
-    const held = new Promise(resolve => { release = resolve; });
-    let started;
-    const firstStarted = new Promise(resolve => { started = resolve; });
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let started!: () => void;
+    const firstStarted = new Promise<void>(resolve => { started = resolve; });
     f.configFile.onRequest(async action => { if (action === "verify_discard") { started(); await held; } });
     let dialogs = 0;
     f.vscode.window = { async showWarningMessage() { dialogs += 1; } };
-    const recovery = createManagedProjectConfig(f.vscode, f.folder, state, f.worker).then(value => ({ value }), error => ({ error }));
+    const recovery = createOptionalManagedProjectConfig(f.vscode, f.folder, state, f.worker).then<PublicationResult<Managed | null>, PublicationResult<Managed | null>>(value => ({ value }), (error: Error) => ({ error }));
     t.after(() => release());
     await firstStarted;
     await assert.rejects(acknowledgePendingConfigWrite(f.vscode, f.folder, state, () => {}), /Another/);
@@ -328,7 +443,7 @@ for (const changedRecord of [false, true]) {
     release();
     const result = await recovery;
     if (changedRecord) {
-      assert.match(result.error?.message, /record changed/);
+      assert.match(result.error?.message!, /record changed/);
       assert.equal(state.get(key), replacement);
     } else {
       assert.equal(result.error, undefined);
@@ -365,9 +480,9 @@ test("custom stubs survive explicit execution environment paths and owned releas
 test("ownership metadata writes use a distinct temporary file purpose", async t => {
   const f = fixture(t, { json: "{}\n" });
   const ownerFile = path.join(f.root, MANAGED_PATH, "project-config-owner.json");
-  const names = [];
+  const names: string[] = [];
   const rename = fs.renameSync;
-  t.mock.method(fs, "renameSync", (source, destination) => {
+  t.mock.method(fs, "renameSync", (source: string, destination: string) => {
     if (destination === ownerFile) names.push(path.basename(source));
     return rename(source, destination);
   });
@@ -490,23 +605,23 @@ test("real Pyright retains custom stub typing through an explicit environment", 
   check();
 });
 
-function fixture(t, { json, toml, dirty = false, pythonStubPath: initialPythonStubPath, inheritedPythonStubPath, globalPythonStubPath,
-  workspaceSerialized = false, standaloneAliases = false } = {}) {
+function fixture(t: test.TestContext, { json, toml, dirty = false, pythonStubPath: initialPythonStubPath,
+  inheritedPythonStubPath, globalPythonStubPath, workspaceSerialized = false, standaloneAliases = false }: ConfigFixtureOptions = {}) {
   const root = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "pyright-config-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const folder = { uri: { scheme: "file", fsPath: root, toString: () => `file://${root.replaceAll("\\", "/")}` } };
+  const folder: TestFolder = { uri: { scheme: "file", fsPath: root, toString: () => `file://${root.replaceAll("\\", "/")}` } };
   if (json !== undefined) fs.writeFileSync(path.join(root, "pyrightconfig.json"), json);
   if (toml !== undefined) fs.writeFileSync(path.join(root, "pyproject.toml"), toml);
   let pythonStubPath = initialPythonStubPath;
-  const configurationListeners = new Set();
-  let onPythonSettingChange;
-  const pythonConfiguration = {
+  const configurationListeners = new Set<ConfigurationListener>();
+  let onPythonSettingChange: ((value: string | undefined) => unknown) | undefined;
+  const pythonConfiguration: TestConfig = {
     get: (_name, fallback) => pythonStubPath ?? inheritedPythonStubPath ?? globalPythonStubPath ?? fallback,
     inspect: () => workspaceSerialized ? { workspaceValue: pythonStubPath ?? inheritedPythonStubPath, globalValue: globalPythonStubPath } :
       { workspaceFolderValue: pythonStubPath, workspaceValue: standaloneAliases ? pythonStubPath : inheritedPythonStubPath, globalValue: globalPythonStubPath },
     update: async (_name, value) => {
       pythonStubPath = value;
-      if (onPythonSettingChange) await onPythonSettingChange(value);
+      if (onPythonSettingChange) await onPythonSettingChange(value as string | undefined);
       for (const listener of configurationListeners) listener({ affectsConfiguration: name => name === "python.analysis.stubPath" });
     },
   };
@@ -514,15 +629,22 @@ function fixture(t, { json, toml, dirty = false, pythonStubPath: initialPythonSt
     workspace: {
       isTrusted: true,
       workspaceFolders: [folder],
-      getConfiguration: () => pythonConfiguration,
-      onDidChangeConfiguration(listener) { configurationListeners.add(listener); return { dispose: () => configurationListeners.delete(listener) }; },
-      textDocuments: dirty ? [{ isDirty: true, uri: { scheme: "file", fsPath: path.join(root, "pyrightconfig.json") } }] : [],
-      getWorkspaceFolder(uri) { return path.resolve(uri.fsPath).startsWith(path.resolve(root)) ? folder : undefined; },
+      getConfiguration: (_section?: string, _uri?: TestUri) => pythonConfiguration,
+      workspaceFile: undefined as TestUri | undefined,
+      onDidChangeWorkspaceFolders: undefined as (() => { dispose(): void }) | undefined,
+      onDidChangeConfiguration(listener: ConfigurationListener) { configurationListeners.add(listener); return { dispose: () => configurationListeners.delete(listener) }; },
+      textDocuments: (dirty ? [{ isDirty: true, uri: { scheme: "file", fsPath: path.join(root, "pyrightconfig.json") } }] : []) as TestDocument[],
+      getWorkspaceFolder(uri: TestUri) { return path.resolve(uri.fsPath).startsWith(path.resolve(root)) ? folder : undefined; },
     },
-    Uri: { file: fsPath => ({ scheme: "file", fsPath }) },
+    Uri: { file: (fsPath: string): TestUri => ({ scheme: "file", fsPath }), parse: undefined as ((value: string) => TestUri) | undefined },
+    window: undefined as TestWindow | undefined,
+    languages: undefined as { createDiagnosticCollection(): unknown } | undefined,
+    commands: undefined as { registerCommand(): unknown; executeCommand(): Promise<void> } | undefined,
+    StatusBarAlignment: undefined as { Right: number } | undefined,
+    CancellationTokenSource: undefined as (new () => { token: { isCancellationRequested?: boolean }; cancel(): void; dispose(): void }) | undefined,
     ConfigurationTarget: { WorkspaceFolder: 2 },
   };
-  const worker = async (_folder, text, action, managedPath, ownership = {}) => {
+  const worker: Worker = async (_folder, text, action, managedPath, ownership = {}) => {
     const start = text.indexOf("[tool.pyright]");
     if (start < 0) return { ok: true, found: false, text, stub_path: null, has_stub_path: false, extra_paths: [], has_execution_environments: false,
       execution_environments: [], ownership: { top_level: true, execution_environment_roots: [] } };
@@ -534,12 +656,12 @@ function fixture(t, { json, toml, dirty = false, pythonStubPath: initialPythonSt
     const extra = [...(pathLine?.[1].matchAll(/"([^"]*)"/g) ?? [])].map(match => match[1]);
     const hasEnvs = /^executionEnvironments\s*=\s*\[/m.test(section.join("\n"));
     let output = text;
-    const writeExtra = values => {
+    const writeExtra = (values: string[]) => {
       const rendered = `extraPaths = [${values.map(item => JSON.stringify(item)).join(", ")}]`;
-      if (pathLine) output = output.replace(pathLine[0], rendered);
+      if (pathLine) output = output.replace(pathLine![0], rendered);
       else output = `${output.trimEnd()}\n${rendered}\n`;
     };
-    const writeStub = value => {
+    const writeStub = (value: string | null | undefined) => {
       const rendered = value === undefined ? null : `stubPath = ${JSON.stringify(value)}`;
       if (rendered === null) output = output.replace(/^stubPath\s*=.*\r?\n?/m, "");
       else if (hasStub) output = output.replace(/^stubPath\s*=.*$/m, rendered);
@@ -559,14 +681,14 @@ function fixture(t, { json, toml, dirty = false, pythonStubPath: initialPythonSt
     if (action === "restore_stub_path") writeStub(ownership.restoreStubPathPresent ? ownership.restoreStubPath : undefined);
     if (action === "prepare_stub_path") {
       let next = ownership.removeManagedPaths ? extra.filter(item => item !== managedPath) : [...extra];
-      if (ownership.customStubPathAdded) next.push(ownership.customStubPath);
+      if (ownership.customStubPathAdded) next.push(ownership.customStubPath!);
       if (next.join("\0") !== extra.join("\0")) writeExtra(next);
       writeStub(managedPath);
     }
     if (action === "release_stub_path") {
       let next = [...extra];
       if (ownership.customStubPathAdded) {
-        const index = next.indexOf(ownership.customStubPath);
+        const index = next.indexOf(ownership.customStubPath!);
         if (index < 0) throw new Error("custom stub path ownership changed");
         next.splice(index, 1);
         if (ownership.removeExtraPathsKey && next.length === 0 && pathLine) output = output.replace(/^extraPaths\s*=.*\r?\n?/m, "");
@@ -576,32 +698,32 @@ function fixture(t, { json, toml, dirty = false, pythonStubPath: initialPythonSt
     }
     const nextExtra = action === "add" ? [...extra, ...(extra.includes(managedPath) ? [] : [managedPath])] :
       action === "remove" ? extra.filter(item => item !== managedPath) :
-      action === "prepare_stub_path" ? [...(ownership.removeManagedPaths ? extra.filter(item => item !== managedPath) : extra), ...(ownership.customStubPathAdded ? [ownership.customStubPath] : [])] :
+      action === "prepare_stub_path" ? [...(ownership.removeManagedPaths ? extra.filter(item => item !== managedPath) : extra), ...(ownership.customStubPathAdded ? [ownership.customStubPath!] : [])] :
       action === "release_stub_path" && ownership.customStubPathAdded ? extra.filter(item => item !== ownership.customStubPath) : extra;
     if (action === "remove" && extra.includes(managedPath)) {
       if (ownership.topLevel === true && nextExtra.length === 0) {
         output = text.replace(/^[ \t]*extraPaths\s*=\s*\[[^\]]*\][ \t]*(?:\r?\n|$)/m, "");
       } else {
-        const line = pathLine[0].replace(new RegExp(`,?\\s*\\"${managedPath.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")}\\"`), "");
-        output = text.replace(pathLine[0], line);
+        const line = pathLine![0].replace(new RegExp(`,?\\s*\\"${managedPath.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")}\\"`), "");
+        output = text.replace(pathLine![0], line);
       }
     }
     const nextStub = ["set_stub_path", "prepare_stub_path"].includes(action) ? managedPath :
-      action === "restore_stub_path" ? ownership.restoreStubPathPresent ? ownership.restoreStubPath : null :
-      action === "release_stub_path" ? ownership.originalStubPathPresent ? ownership.originalStubPath : null : stub;
+      action === "restore_stub_path" ? ownership.restoreStubPathPresent ? ownership.restoreStubPath! : null :
+      action === "release_stub_path" ? ownership.originalStubPathPresent ? ownership.originalStubPath! : null : stub;
     const nextHasStub = ["set_stub_path", "prepare_stub_path"].includes(action) ? true :
-      action === "restore_stub_path" ? ownership.restoreStubPathPresent :
-      action === "release_stub_path" ? ownership.originalStubPathPresent : hasStub;
+      action === "restore_stub_path" ? ownership.restoreStubPathPresent! :
+      action === "release_stub_path" ? ownership.originalStubPathPresent! : hasStub;
     return { ok: true, found: true, text: output, stub_path: nextStub, has_stub_path: nextHasStub, extra_paths: nextExtra, has_execution_environments: hasEnvs,
       execution_environments: [], ownership: { top_level: !pathLine, execution_environment_roots: [] } };
   };
   const configFile = configFileFixture(vscode, folder, root);
-  const journal = [];
+  const journal: JournalEntry[] = [];
   fixtures.set(vscode, { configFile, journal });
-  return { root, folder, vscode, worker, configFile, journal, get pythonStubPath() { return pythonStubPath; },
-    setInheritedPythonStubPath(value) { inheritedPythonStubPath = value; },
-    setGlobalPythonStubPath(value) { globalPythonStubPath = value; },
-    onPythonSettingChange(callback) { onPythonSettingChange = callback; } };
+  return { root, folder, vscode, worker, configFile, journal, get pythonStubPath() { return pythonStubPath as string | undefined; },
+    setInheritedPythonStubPath(value: string | undefined) { inheritedPythonStubPath = value; },
+    setGlobalPythonStubPath(value: string | undefined) { globalPythonStubPath = value; },
+    onPythonSettingChange(callback?: (value: string | undefined) => unknown) { onPythonSettingChange = callback; } };
 }
 
 test("project owner advances both standalone aliases through setup, rotation and restoration", async t => {
@@ -727,7 +849,7 @@ test("an in-place TOML edit during the async worker call is preserved", async t 
   const f = fixture(t, { toml: original });
   const file = path.join(f.root, "pyproject.toml");
   const before = fs.statSync(file);
-  const worker = async (...args) => {
+  const worker: Worker = async (...args) => {
     const result = await f.worker(...args);
     if (args[2] === "add") fs.writeFileSync(file, `${original}# concurrent user edit\n`);
     return result;
@@ -741,9 +863,9 @@ test("an in-place TOML edit during the async worker call is preserved", async t 
 test("owner record replacement retries the same verified stage after transient locks", async t => {
   const f = fixture(t, { json: '{"stubPath":"custom-stubs"}' });
   const rename = fs.renameSync;
-  let first;
+  let first!: string;
   let attempts = 0;
-  t.mock.method(fs, "renameSync", (source, destination) => {
+  t.mock.method(fs, "renameSync", (source: string, destination: string) => {
     if (path.basename(destination) === "project-config-owner.json") {
       first ??= source;
       if (source === first && ++attempts <= 2) throw Object.assign(new Error("locked"), { code: "EPERM" });
@@ -763,7 +885,7 @@ for (const code of ["EPERM", "EACCES", "EBUSY", "ENOSPC"]) {
     const rename = fs.renameSync;
     const stages = new Set();
     let attempts = 0;
-    t.mock.method(fs, "renameSync", (source, destination) => {
+    t.mock.method(fs, "renameSync", (source: string, destination: string) => {
       if (path.basename(destination) !== "project-config-owner.json") return rename(source, destination);
       stages.add(source);
       attempts += 1;
@@ -785,8 +907,8 @@ for (const change of ["lifecycle", "trust", "folder", "config", "python", "hidde
     const rename = fs.renameSync;
     let current = true;
     let attempts = 0;
-    let stage;
-    t.mock.method(fs, "renameSync", (source, destination) => {
+    let stage!: string;
+    t.mock.method(fs, "renameSync", (source: string, destination: string) => {
       if (path.basename(destination) !== "project-config-owner.json") return rename(source, destination);
       attempts += 1;
       stage = source;
@@ -817,9 +939,9 @@ test("owner replacement preserves a same-byte foreign stage and refuses another 
   const f = fixture(t, { json: '{"stubPath":"custom-stubs"}' });
   const rename = fs.renameSync;
   let attempts = 0;
-  let stage;
-  let foreignIdentity;
-  t.mock.method(fs, "renameSync", (source, destination) => {
+  let stage!: string;
+  let foreignIdentity!: fs.BigIntStats;
+  t.mock.method(fs, "renameSync", (source: string, destination: string) => {
     if (path.basename(destination) !== "project-config-owner.json") return rename(source, destination);
     stage = source;
     attempts += 1;
@@ -846,11 +968,11 @@ test("cold owner preflight bounds directory enumeration before allocating a stag
   const opendir = fs.opendirSync;
   const open = fs.openSync;
   let reads = 0, closes = 0, allocations = 0;
-  t.mock.method(fs, "opendirSync", (directory, ...args) => directory === root ? {
+  t.mock.method(fs, "opendirSync", (...[directory, ...args]: Parameters<typeof opendir>) => directory === root ? {
     readSync() { return ++reads <= 5000 ? { name: `foreign-${reads}.txt` } : null; },
     closeSync() { closes += 1; },
   } : opendir(directory, ...args));
-  t.mock.method(fs, "openSync", (file, flags, ...args) => {
+  t.mock.method(fs, "openSync", (...[file, flags, ...args]: [string, fs.OpenMode, fs.Mode?]) => {
     if (flags === "wx" && path.basename(file).startsWith(".graphql-desk-owner-")) allocations += 1;
     return open(file, flags, ...args);
   });
@@ -866,9 +988,9 @@ test("owner replacement rechecks the original native identity during a wait", as
   const f = fixture(t, { json: '{"stubPath":"custom-stubs"}' });
   const rename = fs.renameSync;
   let attempts = 0;
-  let foreign;
-  let stage;
-  t.mock.method(fs, "renameSync", (source, destination) => {
+  let foreign!: fs.BigIntStats;
+  let stage!: string;
+  t.mock.method(fs, "renameSync", (source: string, destination: string) => {
     if (path.basename(destination) !== "project-config-owner.json" || !fs.existsSync(destination)) return rename(source, destination);
     stage = source;
     attempts += 1;
@@ -890,7 +1012,7 @@ test("owner replacement preserves a changed durable ownership record during back
   const foreign = { owner: "another operation" };
   const rename = fs.renameSync;
   let attempts = 0;
-  t.mock.method(fs, "renameSync", (source, destination) => {
+  t.mock.method(fs, "renameSync", (source: string, destination: string) => {
     if (path.basename(destination) !== "project-config-owner.json") return rename(source, destination);
     if (++attempts === 1) {
       setTimeout(() => { void state.update(stateKey(f.root), foreign); }, 0);
@@ -910,8 +1032,8 @@ test("owner replacement refuses a changed directory while preserving both namesp
   const root = path.join(f.root, MANAGED_PATH);
   const rename = fs.renameSync;
   let attempts = 0;
-  let stage;
-  t.mock.method(fs, "renameSync", (source, destination) => {
+  let stage!: string;
+  t.mock.method(fs, "renameSync", (source: string, destination: string) => {
     if (path.basename(destination) !== "project-config-owner.json") return rename(source, destination);
     stage = path.basename(source);
     attempts += 1;
@@ -930,25 +1052,25 @@ test("owner staging distinguishes adjacent native IDs above JavaScript number pr
   const f = fixture(t, { json: "{}" });
   const huge = 2n ** 100n;
   const open = fs.openSync, close = fs.closeSync, fstat = fs.fstatSync, lstat = fs.lstatSync, rename = fs.renameSync;
-  let stage, descriptor;
+  let stage!: string, descriptor: number | undefined;
   let replaced = false;
-  t.mock.method(fs, "openSync", (file, ...args) => {
+  t.mock.method(fs, "openSync", (...[file, ...args]: [string, fs.OpenMode, fs.Mode?]) => {
     const result = open(file, ...args);
     if (path.basename(file).startsWith(".graphql-desk-owner-")) { stage = file; descriptor = result; }
     return result;
   });
-  t.mock.method(fs, "fstatSync", (fd, options) => {
+  t.mock.method(fs, "fstatSync", (fd: number, options?: fs.StatOptions) => {
     const stat = fstat(fd, options);
-    if (fd === descriptor && options?.bigint) stat.ino = huge;
+    if (fd === descriptor && options?.bigint) stat!.ino = huge;
     return stat;
   });
-  t.mock.method(fs, "closeSync", fd => { if (fd === descriptor) descriptor = undefined; return close(fd); });
-  t.mock.method(fs, "lstatSync", (file, options) => {
+  t.mock.method(fs, "closeSync", (fd: number) => { if (fd === descriptor) descriptor = undefined; return close(fd); });
+  t.mock.method(fs, "lstatSync", (file: string, options?: fs.StatOptions) => {
     const stat = lstat(file, options);
-    if (file === stage && options?.bigint) stat.ino = huge + (replaced ? 1n : 0n);
+    if (file === stage && options?.bigint) stat!.ino = huge + (replaced ? 1n : 0n);
     return stat;
   });
-  t.mock.method(fs, "renameSync", (source, destination) => {
+  t.mock.method(fs, "renameSync", (source: string, destination: string) => {
     if (path.basename(destination) !== "project-config-owner.json") return rename(source, destination);
     replaced = true;
     throw Object.assign(new Error("locked"), { code: "EPERM" });
@@ -971,7 +1093,7 @@ test("superseded generation cannot replace an owner record after a backoff", asy
   const rename = fs.renameSync;
   let current = true;
   let attempts = 0;
-  t.mock.method(fs, "renameSync", (source, destination) => {
+  t.mock.method(fs, "renameSync", (source: string, destination: string) => {
     if (path.basename(destination) !== "project-config-owner.json") return rename(source, destination);
     attempts += 1;
     setTimeout(() => { current = false; }, 0);
@@ -991,13 +1113,13 @@ test("uncertain owner cleanup blocks new stages until its exact file is clean ag
   const managed = await createManagedProjectConfig(f.vscode, f.folder, stateStore(), f.worker);
   const rename = fs.renameSync;
   const open = fs.openSync;
-  let stage;
+  let stage!: string;
   let allocations = 0;
-  t.mock.method(fs, "openSync", (file, flags, ...args) => {
+  t.mock.method(fs, "openSync", (...[file, flags, ...args]: [string, fs.OpenMode, fs.Mode?]) => {
     if (flags === "wx" && path.basename(file).startsWith(".graphql-desk-owner-")) allocations += 1;
     return open(file, flags, ...args);
   });
-  t.mock.method(fs, "renameSync", (source, destination) => {
+  t.mock.method(fs, "renameSync", (source: string, destination: string) => {
     if (!stage && path.basename(destination) === "project-config-owner.json") {
       stage = source;
       f.vscode.workspace.textDocuments.push({ isDirty: true, uri: { scheme: "file", fsPath: source } });
@@ -1025,24 +1147,26 @@ test("owner replacement requires an explicit lifecycle guard before setup", asyn
   assert.deepEqual(fs.readdirSync(f.root), ["pyrightconfig.json"]);
 });
 
-function activateConfigExtension(t, f, state, { realPublisher = false } = {}) {
-  const Module = require("node:module");
+function activateConfigExtension(t: test.TestContext, f: Fixture, state: State, { realPublisher = false } = {}) {
+  const Module = require("node:module") as {
+    _load(this: unknown, request: string, parent?: { filename?: string }, isMain?: boolean): unknown;
+  };
   const filename = require.resolve("../src/extension");
   const cached = require.cache[filename];
   delete require.cache[filename];
-  const lines = [];
+  const lines: string[] = [];
   let controllerDisposed = false;
-  let reachedArtifacts;
-  const ready = new Promise(resolve => { reachedArtifacts = resolve; });
+  let reachedArtifacts!: () => void;
+  const ready = new Promise<void>(resolve => { reachedArtifacts = resolve; });
   const disposable = () => ({ dispose() {} });
-  const uri = fsPath => ({ scheme: "file", fsPath, toString: () => require("node:url").pathToFileURL(fsPath).href });
-  f.vscode.Uri = { file: uri, parse: value => uri(require("node:url").fileURLToPath(value)) };
+  const uri = (fsPath: string) => ({ scheme: "file", fsPath, toString: () => pathToFileURL(fsPath).href });
+  f.vscode.Uri = { file: uri, parse: value => uri(fileURLToPath(value)) };
   f.folder.uri = uri(f.root);
   f.vscode.workspace.onDidChangeWorkspaceFolders = disposable;
   f.vscode.languages = { createDiagnosticCollection: () => ({ ...disposable(), delete() {}, clear() {}, set() {} }) };
   f.vscode.commands = { registerCommand: disposable, executeCommand: async () => {} };
   f.vscode.StatusBarAlignment = { Right: 1 };
-  f.vscode.CancellationTokenSource = class { token = {}; cancel() { this.token.isCancellationRequested = true; } dispose() {} };
+  f.vscode.CancellationTokenSource = class { token: { isCancellationRequested?: boolean } = {}; cancel() { this.token.isCancellationRequested = true; } dispose() {} };
   const document = { uri: uri(path.join(f.root, "example.py")), languageId: "python", getText: () => "" };
   f.vscode.window = { visibleTextEditors: [{ document }],
     createOutputChannel: () => ({ appendLine: line => lines.push(line), dispose() {} }),
@@ -1056,7 +1180,7 @@ function activateConfigExtension(t, f, state, { realPublisher = false } = {}) {
   };
   const provider = () => ({ ...disposable(), close() {}, refresh: async () => {} });
   const load = Module._load;
-  const mocked = t.mock.method(Module, "_load", function(request, ...args) {
+  const mocked = t.mock.method(Module, "_load", function(this: unknown, request: string, ...args: [parent?: { filename?: string }, isMain?: boolean]) {
     if (request === "vscode") return f.vscode;
     if (args[0]?.filename === filename) {
       if (request === "./analysisController") return { createAnalysisController: () => controller };
@@ -1067,8 +1191,8 @@ function activateConfigExtension(t, f, state, { realPublisher = false } = {}) {
     }
     return load.call(this, request, ...args);
   });
-  const extension = require(filename);
-  extension.activate({ subscriptions: [], workspaceState: state });
+  const extension = require(filename) as typeof extensionApi;
+  extension.activate({ subscriptions: [], workspaceState: state } as unknown as Parameters<typeof extension.activate>[0]);
   mocked.mock.restore();
   t.after(async () => {
     await extension.deactivate();
@@ -1085,9 +1209,9 @@ test("actual extension deactivation restores project settings through an owner r
   await extension.ready;
   const rename = fs.renameSync;
   let attempts = 0;
-  let stage;
-  t.mock.method(fs, "renameSync", (source, destination) => {
-    if (path.basename(destination) === "project-config-owner.json" && JSON.parse(fs.readFileSync(source)).phase === "release") {
+  let stage!: string;
+  t.mock.method(fs, "renameSync", (source: string, destination: string) => {
+    if (path.basename(destination) === "project-config-owner.json" && JSON.parse(fs.readFileSync(source).toString()).phase === "release") {
       assert.equal(extension.controllerDisposed, false, "the native config backend stays alive through restoration");
       stage ??= source;
       assert.equal(source, stage);
@@ -1109,11 +1233,11 @@ test("actual extension disposal during an owner wait rejects unfinished setup", 
   const original = '{"stubPath":"custom-stubs"}';
   const f = fixture(t, { json: original });
   const rename = fs.renameSync;
-  let entered;
-  const waiting = new Promise(resolve => { entered = resolve; });
+  let entered!: () => void;
+  const waiting = new Promise<void>(resolve => { entered = resolve; });
   let attempts = 0;
-  let stage;
-  t.mock.method(fs, "renameSync", (source, destination) => {
+  let stage!: string;
+  t.mock.method(fs, "renameSync", (source: string, destination: string) => {
     if (path.basename(destination) !== "project-config-owner.json") return rename(source, destination);
     stage = source;
     attempts += 1;
@@ -1136,9 +1260,9 @@ test("deactivation drains a project generation whose Python setting just changed
   const original = '{"stubPath":"project-user-stubs"}';
   const f = fixture(t, { json: original });
   const state = stateStore();
-  let entered, resume;
-  const changing = new Promise(resolve => { entered = resolve; });
-  const blocked = new Promise(resolve => { resume = resolve; });
+  let entered!: () => void, resume!: () => void;
+  const changing = new Promise<void>(resolve => { entered = resolve; });
+  const blocked = new Promise<void>(resolve => { resume = resolve; });
   f.onPythonSettingChange(async value => {
     if (!value?.includes("/generations/")) return;
     entered();
@@ -1150,7 +1274,7 @@ test("deactivation drains a project generation whose Python setting just changed
   resume();
   await stopping;
   assert.equal(extension.lines.some(line => line.includes("failed:")), false, extension.lines.join("\n"));
-  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, "pyrightconfig.json"))).stubPath, "project-user-stubs");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, "pyrightconfig.json")).toString()).stubPath, "project-user-stubs");
   assert.equal(f.pythonStubPath, undefined);
   assert.equal(state.get(stateKey(f.root)), undefined);
 });
@@ -1161,11 +1285,11 @@ test("config replacement retries a transient Windows lock without changing write
   const file = path.join(f.root, "pyrightconfig.json");
   const rename = fs.renameSync;
   let attempts = 0;
-  t.mock.method(fs, "renameSync", (source, destination) => {
+  t.mock.method(fs, "renameSync", (source: string, destination: string) => {
     if (destination === file && attempts++ === 0) throw Object.assign(new Error("locked"), { code: "EPERM" });
     return rename(source, destination);
   });
-  const phases = [];
+  const phases: string[] = [];
   const result = await updateProjectConfig(f.vscode, f.folder, "add", f.worker, {}, MANAGED_PATH,
     (_file, _hash, detail) => { phases.push(detail.phase); });
   assert.deepEqual(result.extraPaths, ["vendor", MANAGED_PATH]);
@@ -1180,7 +1304,7 @@ test("config replacement stops after the bounded Windows-lock retries", async t 
   const file = path.join(f.root, "pyrightconfig.json");
   const rename = fs.renameSync;
   let attempts = 0;
-  t.mock.method(fs, "renameSync", (source, destination) => {
+  t.mock.method(fs, "renameSync", (source: string, destination: string) => {
     if (destination !== file) return rename(source, destination);
     attempts += 1;
     throw Object.assign(new Error("locked"), { code: "EPERM" });
@@ -1200,6 +1324,7 @@ test("mutating paths require a permission backend and durable journal", async t 
   await assert.rejects(rawUpdateProjectConfig(f.vscode, f.folder, "add", f.worker, {}, MANAGED_PATH,
     undefined, f.configFile), /durable journal/);
   const inspected = await rawUpdateProjectConfig(f.vscode, f.folder, "inspect", f.worker);
+  assert.ok(inspected?.identity);
   assert.equal(typeof inspected.identity.ino, "bigint");
   assert.equal(typeof inspected.identity.dev, "bigint");
   assert.equal(f.configFile.calls.length, 0);
@@ -1230,11 +1355,11 @@ test("intent precedes stage and its permission receipt is durable before every r
   });
   const rename = fs.renameSync;
   let commits = 0;
-  t.mock.method(fs, "renameSync", (source, destination) => {
+  t.mock.method(fs, "renameSync", (source: string, destination: string) => {
     if (destination === file) {
       commits += 1;
       assert.equal(typeof state.get(pendingKey).receipt, "string");
-      assert.equal(f.configFile.calls.at(-1).action, "verify");
+      assert.equal(f.configFile.calls.at(-1)!.action, "verify");
     }
     return rename(source, destination);
   });
@@ -1252,14 +1377,14 @@ for (const race of ["dirty", "trust", "source", "stage", "generation"]) {
     const f = fixture(t, { json: original });
     const file = path.join(f.root, "pyrightconfig.json");
     let current = true;
-    const configFile = async (...args) => {
+    const configFile: ConfigFile = async (...args) => {
       const reply = await f.configFile(...args);
       if (args[1] === "verify") {
         if (race === "dirty") f.vscode.workspace.textDocuments.push({ isDirty: true, uri: f.vscode.Uri.file(file) });
         else if (race === "trust") f.vscode.workspace.isTrusted = false;
         else if (race === "generation") current = false;
         else {
-          const target = race === "source" ? file : f.configFile.calls.find(call => call.action === "stage").temporary;
+          const target = race === "source" ? file : f.configFile.calls.find(call => call.action === "stage")!.temporary;
           const replacement = path.join(f.root, "foreign-replacement");
           fs.writeFileSync(replacement, fs.readFileSync(target));
           fs.renameSync(replacement, target);
@@ -1269,7 +1394,7 @@ for (const race of ["dirty", "trust", "source", "stage", "generation"]) {
     };
     let commits = 0;
     const rename = fs.renameSync;
-    t.mock.method(fs, "renameSync", (source, destination) => {
+    t.mock.method(fs, "renameSync", (source: string, destination: string) => {
       if (destination === file && path.basename(source).startsWith(".graphql-desk-")) commits += 1;
       return rename(source, destination);
     });
@@ -1288,21 +1413,21 @@ test("a failed receipt save preserves the stage and intent before any cleanup", 
   const update = state.update;
   const pendingKey = `${stateKey(f.root)}:pending-config-write`;
   state.update = async (key, value) => {
-    if (key === pendingKey && value?.receipt) throw new Error("receipt storage unavailable");
+    if (key === pendingKey && (value as StateRecord | undefined)?.receipt) throw new Error("receipt storage unavailable");
     return update(key, value);
   };
   await assert.rejects(createManagedProjectConfig(f.vscode, f.folder, state, f.worker), /storage unavailable/);
   assert.equal(fs.readFileSync(path.join(f.root, "pyrightconfig.json"), "utf8"), original);
   assert.deepEqual(f.configFile.calls.map(call => call.action), ["stage"]);
   assert.equal(state.get(pendingKey).receipt, null);
-  assert.equal(fs.existsSync(state.get(pendingKey).temporaryPath), true);
+  assert.equal(fs.existsSync(state.get(pendingKey).temporaryPath!), true);
 });
 
 test("lost staging replies retain incomplete intent and prevent new stage creation", async t => {
   const original = '{"extraPaths":["vendor"]}';
   const f = fixture(t, { json: original });
   const state = stateStore();
-  const configFile = async (...args) => {
+  const configFile: ConfigFile = async (...args) => {
     await f.configFile(...args);
     throw new Error("stage reply lost");
   };
@@ -1310,7 +1435,7 @@ test("lost staging replies retain incomplete intent and prevent new stage creati
   const pending = state.get(`${stateKey(f.root)}:pending-config-write`);
   assert.equal(pending.version, 2);
   assert.equal(pending.receipt, null);
-  assert.equal(fs.existsSync(pending.temporaryPath), true);
+  assert.equal(fs.existsSync(pending.temporaryPath!), true);
   f.configFile.restart();
   await assert.rejects(createManagedProjectConfig(f.vscode, f.folder, state, f.worker), /manual recovery/);
   assert.equal(f.configFile.calls.filter(call => call.action === "stage").length, 1);
@@ -1326,7 +1451,7 @@ test("freshness failure before native staging clears only the unused intent", as
   const pendingKey = `${stateKey(f.root)}:pending-config-write`;
   state.update = async (key, value) => {
     await update(key, value);
-    if (key === pendingKey && value?.receipt === null) fs.writeFileSync(file, userText);
+    if (key === pendingKey && (value as StateRecord | undefined)?.receipt === null) fs.writeFileSync(file, userText);
   };
   await assert.rejects(createManagedProjectConfig(f.vscode, f.folder, state, f.worker), /changed concurrently/);
   assert.equal(f.configFile.calls.length, 0);
@@ -1343,8 +1468,8 @@ for (const race of ["config edit", "dirty buffer", "trust revoked", "workspace r
     const file = path.join(f.root, "pyrightconfig.json");
     const rename = fs.renameSync;
     let attempts = 0;
-    let staged;
-    t.mock.method(fs, "renameSync", (source, destination) => {
+    let staged!: string;
+    t.mock.method(fs, "renameSync", (source: string, destination: string) => {
       if (destination !== file) return rename(source, destination);
       attempts += 1;
       staged = source;
@@ -1461,10 +1586,10 @@ test("recovery preserves a foreign replacement even when its bytes match the rec
 
 test("parallel callers cannot overwrite the one active config-write intent", async t => {
   const f = fixture(t, { json: '{}' });
-  let entered;
-  let release;
-  const started = new Promise(resolve => { entered = resolve; });
-  const gate = new Promise(resolve => { release = resolve; });
+  let entered!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
   f.configFile.onRequest(async action => { if (action === "stage") { entered(); await gate; } });
   const first = updateProjectConfig(f.vscode, f.folder, "add", f.worker);
   await started;
@@ -1492,7 +1617,7 @@ test("a generation becoming stale during native verification cannot change proje
   await assert.rejects(managed.selectGeneration(directory, () => current, {
     directory, manifest, manifestFingerprint: fingerprint,
     verify: () => ({ directory, manifest, manifestFingerprint: fingerprint }),
-  }), /stale/);
+  } as unknown as GenerationVerification), /stale/);
   assert.equal(parseJsonConfig(fs.readFileSync(path.join(f.root, "pyrightconfig.json"), "utf8")).stubPath, MANAGED_PATH);
   assert.equal(f.pythonStubPath, MANAGED_PATH);
   assert.equal(state.get(`${stateKey(f.root)}:pending-config-write`), undefined);
@@ -1511,13 +1636,13 @@ test("native file witnesses retain distinctions above JavaScript's safe integer 
   const fstat = fs.fstatSync;
   const inode = lstat(file, { bigint: true }).ino;
   let offset = 0n;
-  const adjust = stat => {
-    if (typeof stat.ino === "bigint" && stat.ino === inode) stat.ino = 2n ** 100n + offset;
+  const adjust = (stat: fs.Stats | fs.BigIntStats | undefined) => {
+    if (stat && typeof stat.ino === "bigint" && stat.ino === inode) stat.ino = 2n ** 100n + offset;
     return stat;
   };
-  t.mock.method(fs, "lstatSync", (...args) => adjust(lstat(...args)));
-  t.mock.method(fs, "fstatSync", (...args) => adjust(fstat(...args)));
-  const configFile = async (...args) => {
+  t.mock.method(fs, "lstatSync", (...args: unknown[]) => adjust(Reflect.apply(lstat, fs, args) as fs.Stats | fs.BigIntStats | undefined));
+  t.mock.method(fs, "fstatSync", (...args: unknown[]) => adjust(Reflect.apply(fstat, fs, args) as fs.Stats | fs.BigIntStats));
+  const configFile: ConfigFile = async (...args) => {
     const reply = await f.configFile(...args);
     if (args[1] === "verify") offset = 1n;
     return reply;
@@ -1533,8 +1658,8 @@ test("pending TOML recovery carries its saved ownership through the worker bridg
   const ownership = { topLevel: false, executionEnvironmentRoots: [] };
   await state.update(stateKey(f.root), { version: 2, file: "pyproject.toml", format: "toml", path: MANAGED_PATH,
     ownership, pending: true });
-  const observed = [];
-  const worker = async (...args) => { observed.push({ action: args[2], ownership: args[4] }); return f.worker(...args); };
+  const observed: { action: string; ownership: Ownership }[] = [];
+  const worker: Worker = async (...args) => { observed.push({ action: args[2], ownership: args[4] }); return f.worker(...args); };
   const managed = await createManagedProjectConfig(f.vscode, f.folder, state, worker);
   assert.deepEqual(observed.find(item => item.action === "prepare_stub_path")?.ownership, { expectedStubPathPresent: false, expectedStubPath: null, customStubPath: "typings",
     customStubPathAdded: true, removeExtraPathsKey: false, removeManagedPaths: true, legacyTopLevel: false, legacyExecutionEnvironmentRoots: [] });
@@ -1558,7 +1683,7 @@ test("restart recovers durable config ownership and removes only verified genera
   await firstState.update(keys.generationStateKey, { [id]: fingerprint });
   const generation = await first.selectGeneration(directory, () => true, {
     directory, manifest, manifestFingerprint: fingerprint, verify: () => ({ directory, manifest, manifestFingerprint: fingerprint }),
-  });
+  } as unknown as GenerationVerification);
   assert.equal(generation, true);
   const selected = path.relative(f.root, directory).split(path.sep).join("/");
   const configFile = path.join(f.root, "pyrightconfig.json");
@@ -1583,7 +1708,7 @@ for (const boundary of ["verify", "finish"]) test(`restoring the prior Python se
   const acquire = () => createManagedProjectConfig(f.vscode, f.folder, state, f.worker);
   const first = await acquire();
   const publisher = createAnalysisGenerations(f.vscode, f.root, first.root);
-  const groups = text => new Map([["generated", [{ relative_path: "generated/default.pyi", text }]]]);
+  const groups = (text: string) => new Map([["generated", [{ relative_path: "generated/default.pyi", text }]]]);
   assert.equal(await publisher.publish(groups("selected: str\n"), "first", () => true, first,
     "a".repeat(64), "b".repeat(64), []), true);
   const previous = f.pythonStubPath;
@@ -1614,11 +1739,11 @@ for (const boundary of ["verify", "finish"]) test(`restoring the prior Python se
   assert.equal(nativeSelection(), boundary === "finish" ? selected : previous);
   fs.writeFileSync(artifact, original);
 
-  const roots = new Map([[f.root, Promise.resolve(first)]]);
+  const roots = new Map<string, Promise<ManagedRoot>>([[f.root, Promise.resolve(first)]]);
   await reconfigureWorkspaceRoots({ roots, folders: [f.folder], create: acquire,
     routeCurrent: async (folder, current) => (await inspectProjectConfigRoute(f.vscode, folder, f.worker)).file === current.configurationFile,
     retire: () => assert.fail("A verified rotation on the same route recovers in place") });
-  const recovered = await roots.get(f.root);
+  const recovered = await roots.get(f.root)!;
   assert.notEqual(recovered, first);
   assert.equal(await recovered.checkSettingOwnership(), true);
   assert.equal(f.pythonStubPath, selected);
@@ -1631,7 +1756,7 @@ for (const boundary of ["verify", "finish"]) test(`restoring the prior Python se
 
 test("a higher-priority config appearing during TOML rotation preserves both files and the previous selection", async t => {
   const f = fixture(t, { toml: '[tool.pyright]\nstubPath = "custom-stubs"\n' });
-  const notifications = [];
+  const notifications: (string | null | boolean | undefined)[][] = [];
   const managed = await createManagedProjectConfig(f.vscode, f.folder, stateStore(), f.worker, {
     onOwnership: (file, value) => notifications.push([file, value]),
   });
@@ -1660,7 +1785,11 @@ test("real worker checks the verified TOML rotation before the Python setting an
     process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
   const worker = createAnalysisWorker({ python, workspace: f.root, isTrusted: () => true });
   t.after(() => worker.dispose());
-  let selection;
+  type OwnershipSelection = {
+    managed_pyright_config_path: string; managed_pyright_stub_path: string | null;
+    managed_pyright_previous_stub_path: string | null | undefined; managed_pyright_previous_stub_path_present: boolean | undefined;
+  };
+  let selection: OwnershipSelection | null | "" | undefined;
   const managed = await createManagedProjectConfig(f.vscode, f.folder, stateStore(), f.worker, {
     onOwnership: (file, value, previous, present) => {
       selection = file && { managed_pyright_config_path: "pyproject.toml", managed_pyright_stub_path: value,
@@ -1668,29 +1797,29 @@ test("real worker checks the verified TOML rotation before the Python setting an
     },
   });
   const request = { workspace: f.root, candidates: [source], documents: [], buffers: [], editor_fallback: null, remote_revisions: [] };
-  const prepared = await worker.request({ op: "prepare", ...request, ...selection });
+  const prepared = await worker.request({ op: "prepare", ...request, ...(selection as OwnershipSelection | null | undefined) }) as { local_schemas: unknown[]; id: string };
   assert.equal(prepared.local_schemas.length, 1);
   const snapshot = { ...request, id: prepared.id, schema_buffers: [] };
-  await worker.request({ op: "analyze", ...snapshot, ...selection });
-  const checks = [];
+  await worker.request({ op: "analyze", ...snapshot, ...(selection as OwnershipSelection | null | undefined) });
+  const checks: boolean[] = [];
   f.configFile.onRequest(async action => {
     if (action !== "finish") return;
     assert.equal(f.pythonStubPath, MANAGED_PATH, "The mirrored setting still selects the previous generation");
-    checks.push((await worker.request({ op: "current", ...snapshot, ...selection })).current);
+    checks.push((await worker.request({ op: "current", ...snapshot, ...(selection as OwnershipSelection | null | undefined) }) as { current: boolean }).current);
   });
   const publisher = createAnalysisGenerations(f.vscode, f.root, managed.root);
   const groups = new Map([["generated", [{ relative_path: "generated/default.pyi", text: "selected: str\n" }]]]);
   assert.equal(await publisher.publish(groups, "pick", () => true, managed, "a".repeat(64), "b".repeat(64), []), true);
   assert.deepEqual(checks, [true], "Publishing the owned stub path preserves the unchanged analysis");
   fs.writeFileSync(path.join(f.root, "schema.graphql"), "type Query { selected: String }");
-  assert.equal((await worker.request({ op: "current", ...snapshot, ...selection })).current, false);
+  assert.equal((await worker.request({ op: "current", ...snapshot, ...(selection as OwnershipSelection | null | undefined) }) as { current: boolean }).current, false);
   f.configFile.onRequest(action => {
     if (action === "finish") {
-      assert.match(selection.managed_pyright_stub_path, /\/g-2-/);
+      assert.match((selection as OwnershipSelection).managed_pyright_stub_path!, /\/g-2-/);
       throw new Error("interrupted config finalization");
     }
   });
-  groups.get("generated")[0].text = "selected: str | None\n";
+  groups.get("generated")![0].text = "selected: str | None\n";
   await assert.rejects(publisher.publish(groups, "pick-nullable", () => true, managed, "c".repeat(64), "d".repeat(64), []),
     /interrupted config finalization/);
   assert.equal(selection, null, "An unfinished transaction withdraws its read-only normalization");
@@ -1703,8 +1832,8 @@ test("real worker accepts rollback from the first generation to the managed base
     process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
   const realWorker = createAnalysisWorker({ python, workspace: f.root, isTrusted: () => true });
   t.after(() => realWorker.dispose());
-  const actions = [];
-  const worker = (folder, text, action, managedPath, ownership = {}) => {
+  const actions: { action: string; managedPath: string }[] = [];
+  const worker: Worker = (folder, text, action, managedPath, ownership = {}) => {
     actions.push({ action, managedPath });
     return realWorker.request({ op: "pyright_config",
       workspace: folder.uri.fsPath, text, action, managed_path: managedPath, ownership: {
@@ -1721,7 +1850,7 @@ test("real worker accepts rollback from the first generation to the managed base
         ...(ownership.removeManagedPaths === undefined ? {} : { remove_managed_paths: ownership.removeManagedPaths }),
         ...(ownership.legacyTopLevel === undefined ? {} : { legacy_top_level: ownership.legacyTopLevel }),
         ...(ownership.legacyExecutionEnvironmentRoots === undefined ? {} : { legacy_execution_environment_roots: ownership.legacyExecutionEnvironmentRoots }),
-      } });
+      } }) as ReturnType<Worker>;
   };
   const state = stateStore();
   const managed = await createManagedProjectConfig(f.vscode, f.folder, state, worker);
@@ -1740,7 +1869,7 @@ test("real worker accepts rollback from the first generation to the managed base
   assert.equal(await managed.selectGeneration(directory, () => { currentChecks += 1; return !becameStale; }, {
     directory, manifest, manifestFingerprint: fingerprint,
     verify: () => ({ directory, manifest, manifestFingerprint: fingerprint }),
-  }), false);
+  } as unknown as GenerationVerification), false);
   assert.ok(currentChecks >= 2);
   assert.ok(actions.some(item => item.action === "set_stub_path" && item.managedPath.endsWith(id)),
     "the generation must be selected before the stale result triggers rollback");
@@ -1748,7 +1877,7 @@ test("real worker accepts rollback from the first generation to the managed base
     "the base path must use the worker's explicit restore action");
   assert.equal((await realWorker.request({ op: "pyright_config", workspace: f.root,
     text: fs.readFileSync(path.join(f.root, "pyproject.toml"), "utf8"), action: "inspect", managed_path: MANAGED_PATH,
-    ownership: { topLevel: false, executionEnvironmentRoots: [] } })).stub_path, MANAGED_PATH);
+    ownership: { topLevel: false, executionEnvironmentRoots: [] } }) as { stub_path: string | null }).stub_path, MANAGED_PATH);
   assert.equal(state.get(stateKey(f.root)).phase, "active");
   await managed.release();
   managed.cleanup();
@@ -1859,7 +1988,7 @@ test("routing preserves a permanent external Python stub choice without transien
   assert.equal(await managed.recordGeneration(generation, verification.manifestFingerprint), true);
   assert.equal(await managed.selectGeneration(generation, () => true, verification), true);
   await f.vscode.workspace.getConfiguration().update("analysis.stubPath", "new-user-stubs", 2);
-  const updates = [];
+  const updates: (string | undefined)[] = [];
   f.onPythonSettingChange(value => updates.push(value));
   await managed.releaseForRouting();
   assert.equal(f.pythonStubPath, "new-user-stubs");
@@ -1897,7 +2026,7 @@ test("an already managed empty folder reroutes when JSON or a Pyright TOML table
       id: path.basename(generation), artifactFingerprint: "a" }, manifestFingerprint: "b".repeat(64), verify() { return this; } };
     assert.equal(await current.recordGeneration(generation, verification.manifestFingerprint), true);
     assert.equal(await current.selectGeneration(generation, () => true, verification), true);
-    const roots = new Map([[f.root, Promise.resolve(current)]]);
+    const roots = new Map<string, Promise<ManagedRoot>>([[f.root, Promise.resolve(current)]]);
     const filename = path.join(f.root, kind === "json" ? "pyrightconfig.json" : "pyproject.toml");
     const original = kind === "json" ? '{"stubPath":"user-stubs"}' : '[tool.pyright]\nstubPath = "user-stubs"\n';
     fs.writeFileSync(filename, original);
@@ -1909,7 +2038,7 @@ test("an already managed empty folder reroutes when JSON or a Pyright TOML table
       },
       retire: async (_root, managed, reroute) => { assert.equal(reroute, true); await managed.releaseForRouting(); },
       create: async () => createManagedProjectConfig(f.vscode, f.folder, state, f.worker) });
-    const next = await roots.get(f.root);
+    const next = await roots.get(f.root)!;
     assert.equal(next.projectConfig, true);
     assert.equal(state.get(stateKey(f.root)).pythonStubPath.snapshot.folderPresent, false);
     await next.release();
@@ -1939,7 +2068,7 @@ test("routing keeps a new lower-priority Python choice while removing only the o
   const managed = await createManagedProjectConfig(f.vscode, f.folder, state, f.worker);
   f.setInheritedPythonStubPath("new-inherited-stubs");
   assert.equal(managed.routingSettingsCurrent(), false, "effective equality cannot hide a changed lower-priority layer");
-  const updates = [];
+  const updates: (string | undefined)[] = [];
   f.onPythonSettingChange(value => updates.push(value));
   await managed.releaseForRouting();
   assert.equal(f.vscode.workspace.getConfiguration().get("analysis.stubPath"), "new-inherited-stubs");
@@ -1956,14 +2085,15 @@ for (const layer of ["workspace", "global"]) for (const startup of [true, false]
     const f = fixture(t, { json: original, workspaceSerialized });
     const state = stateStore();
     let managed = startup ? null : await createManagedProjectConfig(f.vscode, f.folder, state, f.worker);
-    let release, entered;
-    const gate = new Promise(resolve => { release = resolve; });
-    const started = new Promise(resolve => { entered = resolve; });
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { entered = resolve; });
     let holding = true;
     f.onPythonSettingChange(async () => { if (holding) { holding = false; entered(); await gate; } });
     let pending;
     if (startup) pending = createManagedProjectConfig(f.vscode, f.folder, state, f.worker);
     else {
+      assert.ok(managed);
       const generation = path.join(managed.root, "generations", `g-1-${randomUUID()}`);
       fs.mkdirSync(generation, { recursive: true });
       const verification = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2,
@@ -1978,8 +2108,9 @@ for (const layer of ["workspace", "global"]) for (const startup of [true, false]
     else f.setGlobalPythonStubPath(choice);
     assert.equal(f.vscode.workspace.getConfiguration().get("analysis.stubPath"), selected, "the new user choice is hidden");
     release();
-    if (startup) managed = await pending;
+    if (startup) managed = await pending as Managed;
     else assert.equal(await pending, true);
+    assert.ok(managed);
     assert.equal(managed.routingSettingsCurrent(), false, "the owned update must not absorb a hidden user choice");
     assert.equal(state.get(stateKey(f.root)).pythonStubPath.snapshot[`${layer}Present`], false, "the saved prior stays unchanged until routing");
     await managed.releaseForRouting();
@@ -2000,9 +2131,9 @@ test("routing waits for the current native generation transaction before capturi
   const verification = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2,
     id: path.basename(generation), artifactFingerprint: "a" }, manifestFingerprint: "b".repeat(64), verify() { return this; } };
   assert.equal(await managed.recordGeneration(generation, verification.manifestFingerprint), true);
-  let release, entered;
-  const gate = new Promise(resolve => { release = resolve; });
-  const started = new Promise(resolve => { entered = resolve; });
+  let release!: () => void, entered!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
   let holding = true;
   f.configFile.onRequest(async action => { if (action === "verify" && holding) { holding = false; entered(); await gate; } });
   const selecting = managed.selectGeneration(generation, () => true, verification);
@@ -2010,7 +2141,7 @@ test("routing waits for the current native generation transaction before capturi
   let finished = false;
   const releasing = managed.releaseForRouting().then(() => { finished = true; });
   try {
-    await new Promise(resolve => setImmediate(resolve));
+    await new Promise<void>(resolve => setImmediate(resolve));
     assert.equal(finished, false);
   } finally { release(); }
   assert.equal(await selecting, true);
@@ -2019,7 +2150,7 @@ test("routing waits for the current native generation transaction before capturi
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, "pyrightconfig.json"), "utf8")).stubPath, "project-user-stubs");
 });
 
-async function interruptedPythonRouting(t, boundary, choice = "restored") {
+async function interruptedPythonRouting(t: test.TestContext, boundary: string, choice = "restored") {
   const original = '{"stubPath":"project-user-stubs","extraPaths":["vendor"]}';
   const f = fixture(t, { json: original, standaloneAliases: true, globalPythonStubPath: "global-user-stubs" });
   const state = stateStore();
@@ -2065,9 +2196,9 @@ for (const boundary of ["verify", "finish"]) for (const choice of ["restored", "
   test(`routing recovery preserves the ${choice} Python choice after interruption at ${boundary}`, async t => {
     const { f, state, managed, latest, original, complete, protectedFiles } = await interruptedPythonRouting(t, boundary, choice);
     const before = structuredClone(f.vscode.workspace.getConfiguration().inspect("analysis.stubPath"));
-    const updates = [];
+    const updates: (string | undefined)[] = [];
     f.onPythonSettingChange(value => updates.push(value));
-    let releaseBoundary;
+    let releaseBoundary!: { settings: PythonLayers; updates: (string | undefined)[]; config: { stubPath?: string } };
     const update = state.update;
     state.update = async (key, value) => {
       await update(key, value);
@@ -2107,7 +2238,7 @@ for (const boundary of ["settings-dirty", "config-dirty", "malformed", "invalid-
     const before = fs.readFileSync(file, "utf8");
     let current = true;
     let changed = false;
-    let replacementIdentity;
+    let replacementIdentity!: fs.BigIntStats;
     if (boundary === "settings-dirty" || boundary === "config-dirty") f.vscode.workspace.textDocuments.push({ isDirty: true,
       uri: { scheme: "file", fsPath: boundary === "config-dirty" ? file : path.join(f.root, ".vscode", "settings.json") } });
     if (boundary === "malformed") fs.writeFileSync(file, "{");
@@ -2116,7 +2247,7 @@ for (const boundary of ["settings-dirty", "config-dirty", "malformed", "invalid-
       const update = state.update;
       state.update = async (key, value) => {
         await update(key, value);
-        if (!changed && key === stateKey(f.root) && value?.pythonStubPath?.current === latest) {
+        if (!changed && key === stateKey(f.root) && (value as StateRecord | undefined)?.pythonStubPath?.current === latest) {
           changed = true;
           await f.vscode.workspace.getConfiguration().update("analysis.stubPath", "third-user-choice", 2);
         }
@@ -2205,7 +2336,7 @@ test("interrupted routing release after physical deletion or table removal never
     f.onPythonSettingChange(() => { throw new Error("interrupted settings restore"); });
     await assert.rejects(managed.releaseForRouting(), /interrupted settings restore/);
     f.onPythonSettingChange(undefined);
-    assert.equal(await createManagedProjectConfig(f.vscode, f.folder, state, f.worker), null);
+    assert.equal(await createOptionalManagedProjectConfig(f.vscode, f.folder, state, f.worker), null);
     assert.equal(state.get(stateKey(f.root)), undefined);
     if (kind === "deleted") assert.equal(fs.existsSync(file), false);
     else assert.equal(fs.readFileSync(file, "utf8"), '[project]\nname = "kept"\n');
@@ -2255,9 +2386,9 @@ test("routing inspection rejects a dangling or redirected config candidate rathe
   const f = fixture(t, { json: '{}', toml: '[tool.pyright]\n' });
   const file = path.join(f.root, "pyrightconfig.json");
   const lstat = fs.lstatSync;
-  t.mock.method(fs, "lstatSync", (target, ...options) => {
-    const stat = lstat(target, ...options);
-    if (target === file) stat.isSymbolicLink = () => true;
+  t.mock.method(fs, "lstatSync", (target: string, ...options: unknown[]) => {
+    const stat = Reflect.apply(lstat, fs, [target, ...options]) as fs.Stats | fs.BigIntStats | undefined;
+    if (target === file) stat!.isSymbolicLink = () => true;
     return stat;
   });
   await assert.rejects(inspectProjectConfigRoute(f.vscode, f.folder, f.worker), /safe file/);
@@ -2274,14 +2405,14 @@ test("Doctor workspace-setting proof rejects a possible parent config without re
   const lstat = fs.lstatSync;
   const read = fs.readFileSync;
   let parentAppeared = false;
-  t.mock.method(fs, "lstatSync", (filename, ...args) => {
-    if (!candidates.has(filename)) return lstat(filename, ...args);
-    if (filename === possible && parentAppeared) return { isSymbolicLink: () => true };
+  t.mock.method(fs, "lstatSync", (filename: string, ...args: unknown[]) => {
+    if (!candidates.has(filename)) return Reflect.apply(lstat, fs, [filename, ...args]) as fs.Stats | fs.BigIntStats | undefined;
+    if (filename === possible && parentAppeared) return { isSymbolicLink: (): boolean => true };
     throw Object.assign(new Error("Missing fixture candidate"), { code: "ENOENT" });
   });
-  t.mock.method(fs, "readFileSync", (filename, ...args) => {
+  t.mock.method(fs, "readFileSync", (filename: string | number, ...args: unknown[]) => {
     assert.equal(candidates.has(filename), false, "outside-workspace candidate contents are private");
-    return read(filename, ...args);
+    return Reflect.apply(read, fs, [filename, ...args]) as Buffer | string;
   });
   const route = await inspectProjectConfigRoute(f.vscode, f.folder, f.worker);
   assert.equal(route.workspaceSettingsCurrent(), true);
@@ -2314,10 +2445,10 @@ for (const jsonWins of [false, true]) {
     const dirty = { uri: f.vscode.Uri.file(file), isDirty: true, getText: () => `${toml}# unsaved GraphQL change\n` };
     f.vscode.workspace.textDocuments.push(dirty);
     const state = stateStore();
-    const project = await createManagedProjectConfig(f.vscode, f.folder, state, f.worker);
+    const project = await createOptionalManagedProjectConfig(f.vscode, f.folder, state, f.worker);
     if (!jsonWins) assert.equal(project, null, "Read-only absence detection permits initial fallback acquisition too");
     const managed = project ?? await createManagedStubPath(f.vscode, f.folder, state);
-    const roots = new Map([[f.root, Promise.resolve(managed)]]);
+    const roots = new Map<string, Promise<ManagedRoot>>([[f.root, Promise.resolve(managed)]]);
     await reconfigureWorkspaceRoots({ roots, folders: [f.folder],
       create: () => assert.fail("An unchanged route cannot allocate another manager"),
       retire: () => assert.fail("A dirty unrelated GraphQL buffer cannot retire this manager"),
@@ -2326,7 +2457,7 @@ for (const jsonWins of [false, true]) {
         assert.equal(route.isCurrent(), true);
         return route.file === (owner.configurationFile ?? null);
       } });
-    assert.equal(await roots.get(f.root), managed);
+    assert.equal(await roots.get(f.root)!, managed);
     assert.equal(managed.stillOwnsSetting(), true);
     assert.equal(fs.readFileSync(file, "utf8"), toml);
     assert.equal(dirty.isDirty, true);
@@ -2354,12 +2485,12 @@ for (const boundary of ["bytes", "file-identity", "workspace-identity", "precede
     const file = path.join(f.root, "pyproject.toml");
     const lstat = fs.lstatSync;
     let changed = false;
-    if (boundary === "workspace-identity") t.mock.method(fs, "lstatSync", (target, ...args) => {
-      const stat = lstat(target, ...args);
-      if (target === f.root && changed && typeof stat.ino === "bigint") stat.ino += 1n;
+    if (boundary === "workspace-identity") t.mock.method(fs, "lstatSync", (target: string, ...args: unknown[]) => {
+      const stat = Reflect.apply(lstat, fs, [target, ...args]) as fs.Stats | fs.BigIntStats | undefined;
+      if (target === f.root && changed && typeof stat?.ino === "bigint") stat.ino += 1n;
       return stat;
     });
-    const worker = async (...args) => {
+    const worker: Worker = async (...args) => {
       const result = await f.worker(...args);
       changed = true;
       if (boundary === "bytes") fs.appendFileSync(file, "# concurrent edit\n");
@@ -2378,7 +2509,7 @@ for (const boundary of ["bytes", "file-identity", "workspace-identity", "precede
 
 test("initial fallback acquisition rejects a higher-priority config appearing during inspection", async t => {
   const f = fixture(t, { toml: '[tool.graphql-desk]\nschema="schema.graphql"\n' });
-  const worker = async (...args) => {
+  const worker: Worker = async (...args) => {
     const result = await f.worker(...args);
     fs.writeFileSync(path.join(f.root, "pyrightconfig.json"), "{}", { flag: "wx" });
     return result;
@@ -2396,9 +2527,9 @@ test("real TOML inspection permits dirty GraphQL-only absence and refuses malfor
     process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
   const realWorker = createAnalysisWorker({ python, workspace: f.root, isTrusted: () => true });
   t.after(() => realWorker.dispose());
-  const worker = (folder, text, action, managedPath) => realWorker.request({ op: "pyright_config", workspace: folder.uri.fsPath,
-    text, action, managed_path: managedPath, ownership: { topLevel: false, executionEnvironmentRoots: [] } });
-  assert.equal(await createManagedProjectConfig(f.vscode, f.folder, stateStore(), worker), null);
+  const worker: Worker = (folder, text, action, managedPath) => realWorker.request({ op: "pyright_config", workspace: folder.uri.fsPath,
+    text, action, managed_path: managedPath, ownership: { topLevel: false, executionEnvironmentRoots: [] } }) as ReturnType<Worker>;
+  assert.equal(await createOptionalManagedProjectConfig(f.vscode, f.folder, stateStore(), worker), null);
   assert.equal((await inspectProjectConfigRoute(f.vscode, f.folder, worker)).isCurrent(), true);
   const malformed = '[tool.graphql-desk]\nschema=\n';
   fs.writeFileSync(file, malformed);
@@ -2560,7 +2691,7 @@ test("a managed generation update is owned before the workspace setting change e
   await state.update(keys.generationStateKey, { [generationId]: fingerprint });
   const manifest = { owner: "graphql-desk-analysis-generation", format: 2, id: generationId,
     artifactFingerprint: fingerprint };
-  const observed = [];
+  const observed: { owned: boolean; value: string; projectStubPath: string }[] = [];
   f.onPythonSettingChange(async value => {
     if (!value?.includes("/generations/")) return;
     const config = JSON.parse(fs.readFileSync(path.join(f.root, "pyrightconfig.json"), "utf8"));
@@ -2569,7 +2700,7 @@ test("a managed generation update is owned before the workspace setting change e
   const selected = await managed.selectGeneration(generationDirectory, () => true, {
     directory: generationDirectory, manifest, manifestFingerprint: fingerprint,
     verify: () => ({ directory: generationDirectory, manifest, manifestFingerprint: fingerprint }),
-  });
+  } as unknown as GenerationVerification);
   assert.equal(selected, true);
   assert.equal(managed.selectedSetting, path.relative(f.root, generationDirectory).split(path.sep).join("/"));
   assert.equal(await managed.checkSettingOwnership(), true);
@@ -2592,9 +2723,9 @@ for (const rollback of [false, true]) test(`package validation waits for native 
   const keys = managedStateKeys(f.root, `:project-${createHash("sha256").update("pyrightconfig.json").digest("hex").slice(0, 16)}`);
   await state.update(keys.generationStateKey, { [id]: fingerprint });
   const manifest = { owner: "graphql-desk-analysis-generation", format: 2, id, artifactFingerprint: fingerprint };
-  let releaseFinish, startedFinish;
-  const finishing = new Promise(resolve => { releaseFinish = resolve; });
-  const started = new Promise(resolve => { startedFinish = resolve; });
+  let releaseFinish!: () => void, startedFinish!: () => void;
+  const finishing = new Promise<void>(resolve => { releaseFinish = resolve; });
+  const started = new Promise<void>(resolve => { startedFinish = resolve; });
   let held = false;
   f.configFile.onRequest(async action => {
     if (action === "finish" && !held) { held = true; startedFinish(); await finishing; }
@@ -2603,7 +2734,7 @@ for (const rollback of [false, true]) test(`package validation waits for native 
   const selecting = managed.selectGeneration(directory, () => current, {
     directory, manifest, manifestFingerprint: fingerprint,
     verify: () => ({ directory, manifest, manifestFingerprint: fingerprint }),
-  });
+  } as unknown as GenerationVerification);
   await started;
   assert.equal(parseJsonConfig(fs.readFileSync(path.join(f.root, "pyrightconfig.json"), "utf8")).stubPath,
     path.relative(f.root, directory).split(path.sep).join("/"), "the native rename has already happened");
@@ -2612,7 +2743,7 @@ for (const rollback of [false, true]) test(`package validation waits for native 
     .then(value => { settled = true; return { value }; }, error => { settled = true; return { error }; });
   let settledDuringFinish;
   try {
-    await new Promise(resolve => setImmediate(resolve));
+    await new Promise<void>(resolve => setImmediate(resolve));
     settledDuringFinish = settled;
     current = !rollback;
   } finally { releaseFinish(); }
@@ -2627,10 +2758,10 @@ for (const rollback of [false, true]) test(`package validation waits for native 
 
 test("async TOML package validation holds the selection queue through inspection", async t => {
   const f = fixture(t, { toml: '[tool.pyright]\nstubPath = "custom-stubs"\n' });
-  let hold = false, held = false, releaseInspect, startedInspect;
-  const inspecting = new Promise(resolve => { releaseInspect = resolve; });
-  const started = new Promise(resolve => { startedInspect = resolve; });
-  const worker = async (...args) => {
+  let hold = false, held = false, releaseInspect!: () => void, startedInspect!: () => void;
+  const inspecting = new Promise<void>(resolve => { releaseInspect = resolve; });
+  const started = new Promise<void>(resolve => { startedInspect = resolve; });
+  const worker: Worker = async (...args) => {
     if (hold && !held && args[2] === "inspect") { held = true; startedInspect(); await inspecting; }
     return f.worker(...args);
   };
@@ -2642,7 +2773,7 @@ test("async TOML package validation holds the selection queue through inspection
   const ownership = managed.checkSettingOwnership().then(value => { settled = true; return value; });
   let settledDuringInspect;
   try {
-    await new Promise(resolve => setImmediate(resolve));
+    await new Promise<void>(resolve => setImmediate(resolve));
     settledDuringInspect = settled;
   } finally { releaseInspect(); }
   assert.equal(await validating, true);
@@ -2677,19 +2808,29 @@ test("a user-owned execution-environment path is not adopted", async t => {
   assert.equal(fs.readFileSync(path.join(f.root, "pyrightconfig.json"), "utf8"), config);
 });
 
-async function normalReleaseGeneration(t, partialRollback = false, { firstSelection = false, retainGeneration = false, beforeNative = null } = {}) {
+type ReleaseFixture = {
+  f: Fixture; state: State; managed: Managed; keys: ReturnType<typeof managedStateKeys>;
+  original: string; proofRecords(): (string | undefined)[];
+};
+type InterruptedReleaseFixture = ReleaseFixture & {
+  publishing: Promise<PublicationResult>; interrupt(): void; resume(): void;
+};
+type ReleaseOptions = { firstSelection?: boolean; retainGeneration?: boolean; beforeNative?: string | null };
+function normalReleaseGeneration(t: test.TestContext, partialRollback: true, options?: ReleaseOptions): Promise<InterruptedReleaseFixture>;
+function normalReleaseGeneration(t: test.TestContext, partialRollback?: false, options?: ReleaseOptions): Promise<ReleaseFixture>;
+async function normalReleaseGeneration(t: test.TestContext, partialRollback = false, { firstSelection = false, retainGeneration = false, beforeNative = null }: ReleaseOptions = {}): Promise<ReleaseFixture | InterruptedReleaseFixture> {
   const original = '[tool.pyright]\nstubPath = "custom-stubs"\nextraPaths = ["vendor"]\n';
   const f = fixture(t, { toml: original, pythonStubPath: "python-custom-stubs", standaloneAliases: true });
   const state = stateStore();
   let disposing = false;
-  let pauseNativeRollback;
-  const worker = beforeNative === "paired" ? (...args) =>
+  let pauseNativeRollback: (() => Promise<never>) | undefined;
+  const worker = beforeNative === "paired" ? (...args: Parameters<Worker>) =>
     ["set_stub_path", "restore_stub_path"].includes(args[2]) &&
       args[4]?.expectedStubPath?.includes(firstSelection ? "/g-1-" : "/g-2-") && pauseNativeRollback
       ? pauseNativeRollback() : f.worker(...args) : f.worker;
   const managed = await createManagedProjectConfig(f.vscode, f.folder, state, worker, { ownerCurrent: () => !disposing });
   const publisher = createAnalysisGenerations(f.vscode, f.root, managed.root);
-  const groups = type => new Map([["example_generated", [
+  const groups = (type: string) => new Map([["example_generated", [
     { relative_path: "example_generated/default.py", text: 'value = "runtime"\n' },
     { relative_path: "example_generated/default.pyi", text: `value: ${type}\n` },
   ]]]);
@@ -2703,7 +2844,7 @@ async function normalReleaseGeneration(t, partialRollback = false, { firstSelect
     let keep = true;
     state.update = async (key, value) => {
       await updateState(key, value);
-      if (key === keys.stateKey && value?.current?.includes("/g-1-") && value.pending !== true) keep = false;
+      if (key === keys.stateKey && (value as StateRecord | undefined)?.current?.includes("/g-1-") && (value as StateRecord).pending !== true) keep = false;
     };
     assert.equal(await publisher.publish(groups("str"), "retained", () => keep, managed,
       "a".repeat(64), "b".repeat(64), []), false);
@@ -2714,9 +2855,9 @@ async function normalReleaseGeneration(t, partialRollback = false, { firstSelect
   const previous = f.pythonStubPath;
   const config = f.vscode.workspace.getConfiguration();
   const update = config.update;
-  let entered, rejectUpdate;
-  const started = new Promise(resolve => { entered = resolve; });
-  const held = new Promise((resolve, reject) => { rejectUpdate = reject; });
+  let entered!: () => void, rejectUpdate!: (reason: unknown) => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const held = new Promise<never>((resolve, reject) => { rejectUpdate = reject; });
   if (!beforeNative) config.update = async (...args) => {
     if (args[1] === previous) { entered(); await held; }
     return update(...args);
@@ -2725,19 +2866,19 @@ async function normalReleaseGeneration(t, partialRollback = false, { firstSelect
   t.after(() => { rejectUpdate(new Error("test cleanup")); config.update = update; });
   let current = true;
   state.update = async (key, value) => {
-    if (key === stateKey(f.root) && value?.phase === "rotate" &&
-        (beforeNative === "durable-only" && value.pythonStubPath.pending === previous ||
-          beforeNative === "forward-durable-only" && value.pythonStubPath.pending !== previous)) {
+    if (key === stateKey(f.root) && (value as StateRecord | undefined)?.phase === "rotate" &&
+        (beforeNative === "durable-only" && (value as StateRecord).pythonStubPath.pending === previous ||
+          beforeNative === "forward-durable-only" && (value as StateRecord).pythonStubPath.pending !== previous)) {
       entered();
       await held;
     }
     await updateState(key, value);
-    if (key === keys.stateKey && value?.current?.includes(firstSelection && !retainGeneration ? "/g-1-" : "/g-2-") && value.pending !== true) current = false;
+    if (key === keys.stateKey && (value as StateRecord | undefined)?.current?.includes(firstSelection && !retainGeneration ? "/g-1-" : "/g-2-") && (value as StateRecord).pending !== true) current = false;
   };
   const publishing = publisher.publish(groups("str | None"), "normal-release-second", () => current, managed,
-    "c".repeat(64), "d".repeat(64), []).then(value => ({ value }), error => ({ error }));
+    "c".repeat(64), "d".repeat(64), []).then<PublicationResult, PublicationResult>(value => ({ value }), (error: Error) => ({ error }));
   await started;
-  const nativeSelection = /^stubPath\s*=\s*"([^"]*)"/m.exec(fs.readFileSync(path.join(f.root, "pyproject.toml"), "utf8"))[1];
+  const nativeSelection = /^stubPath\s*=\s*"([^"]*)"/m.exec(fs.readFileSync(path.join(f.root, "pyproject.toml"), "utf8"))![1];
   if (beforeNative) assert.equal(nativeSelection, f.pythonStubPath);
   else assert.notEqual(state.get(stateKey(f.root)).currentStubPath, nativeSelection);
   disposing = true;
@@ -2758,7 +2899,7 @@ for (const scenario of ["paired", "durable-only", "base-paired", "base-durable-o
   const diskOwner = JSON.parse(fs.readFileSync(ownerPath, "utf8"));
   const source = diskOwner.currentStubPath;
   const target = diskOwner.pythonStubPath.pending;
-  const proof = filename => {
+  const proof = (filename: string) => {
     const { dev, ino, mtimeNs, ctimeNs } = fs.lstatSync(filename, { bigint: true });
     return { bytes: fs.readFileSync(filename), dev, ino, mtimeNs, ctimeNs };
   };
@@ -2781,10 +2922,10 @@ for (const scenario of ["paired", "durable-only", "base-paired", "base-durable-o
   assert.deepEqual(h.state.snapshot(), oldState);
   const cold = stateStore();
   for (const [key, value] of oldState) await cold.update(key, value);
-  const reports = [];
-  const mirrored = [];
+  const reports: (string | null)[] = [];
+  const mirrored: (string | undefined)[] = [];
   h.f.onPythonSettingChange(value => { mirrored.push(value); });
-  const artifact = selected => path.join(h.f.root, selected, "example_generated", "default.pyi");
+  const artifact = (selected: string) => path.join(h.f.root, selected, "example_generated", "default.pyi");
   const callsBefore = h.f.configFile.calls.length;
   if (scenario === "foreign-target") fs.writeFileSync(artifact(target), "user replacement\n");
   if (scenario === "foreign-source") fs.writeFileSync(artifact(source), "user source replacement\n");
@@ -2797,12 +2938,12 @@ for (const scenario of ["paired", "durable-only", "base-paired", "base-durable-o
   const stateBefore = cold.snapshot();
   const sourceBefore = proof(artifact(source));
   const targetBefore = firstSelection ? null : proof(artifact(target));
-  const nativeUserBytes = nativeBefore.bytes.toString("utf8").replace(`stubPath = "${source}"`, 'stubPath = "later-user-stubs"');
+  const nativeUserBytes = nativeBefore!.bytes.toString("utf8").replace(`stubPath = "${source}"`, 'stubPath = "later-user-stubs"');
   let changedDuringProof = false;
   if (scenario === "late-native" || scenario === "late-target") {
     const read = fs.readFileSync;
-    t.mock.method(fs, "readFileSync", (filename, ...args) => {
-      const bytes = read(filename, ...args);
+    t.mock.method(fs, "readFileSync", (filename: string | number, ...args: unknown[]) => {
+      const bytes = Reflect.apply(read, fs, [filename, ...args]) as Buffer | string;
       if (filename === artifact(target) && !changedDuringProof) {
         changedDuringProof = true;
         fs.writeFileSync(scenario === "late-native" ? file : artifact(target),
@@ -2811,8 +2952,8 @@ for (const scenario of ["paired", "durable-only", "base-paired", "base-durable-o
       return bytes;
     });
   }
-  let replacedIdentity;
-  const onOwnedWrite = (_filename, _hash, operation) => {
+  let replacedIdentity!: { ino: bigint };
+  const onOwnedWrite: OwnedWrite = (_filename, _hash, operation) => {
     if (scenario === "replaced-native" && operation?.phase === "commit") {
       const bytes = fs.readFileSync(file);
       fs.renameSync(file, path.join(h.f.root, "previous-native.toml"));
@@ -2838,7 +2979,7 @@ for (const scenario of ["paired", "durable-only", "base-paired", "base-durable-o
     assert.deepEqual(reports, [target], "Durable rollback intent must never reattest the revoked generation");
     assert.equal(reopened.selectedSetting, target);
     assert.equal(h.f.pythonStubPath, target);
-    assert.equal(fs.readFileSync(file, "utf8"), nativeBefore.bytes.toString("utf8")
+    assert.equal(fs.readFileSync(file, "utf8"), nativeBefore!.bytes.toString("utf8")
       .replace(`stubPath = "${source}"`, `stubPath = "${target}"`));
     assert.deepEqual(h.f.configFile.calls.slice(permissionCalls).map(call => call.action), ["stage", "verify", "finish"]);
     assert.deepEqual(mirrored, [target]);
@@ -2863,7 +3004,7 @@ for (const mismatched of [false, true]) test(`durable forward intent ${mismatche
   const owner = h.state.get(ownerKey);
   const ownerPath = path.join(h.managed.root, "project-config-owner.json");
   const diskOwner = fs.readFileSync(ownerPath);
-  const target = JSON.parse(diskOwner).pythonStubPath.pending;
+  const target = JSON.parse(diskOwner.toString()).pythonStubPath.pending;
   assert.equal(owner.phase, "active");
   assert.match(owner.currentStubPath, /\/g-1-/);
   assert.match(target, /\/g-2-/);
@@ -2878,7 +3019,7 @@ for (const mismatched of [false, true]) test(`durable forward intent ${mismatche
   const file = path.join(h.f.root, "pyproject.toml");
   const native = fs.readFileSync(file);
   const permissionCalls = h.f.configFile.calls.length;
-  const reports = [];
+  const reports: (string | null)[] = [];
   if (mismatched) {
     const stateBefore = cold.snapshot();
     await assert.rejects(createManagedProjectConfig(h.f.vscode, h.f.folder, cold, h.f.worker,
@@ -2915,9 +3056,9 @@ for (const mismatched of [false, true]) test(`cold rollback after forward settle
   const config = h.f.vscode.workspace.getConfiguration();
   const update = config.update;
   const updateState = h.state.update;
-  let entered, rejectUpdate;
-  const started = new Promise(resolve => { entered = resolve; });
-  const held = new Promise((resolve, reject) => { rejectUpdate = reject; });
+  let entered!: () => void, rejectUpdate!: (reason: unknown) => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const held = new Promise<never>((resolve, reject) => { rejectUpdate = reject; });
   config.update = async (...args) => {
     if (args[1] === previous) { entered(); await held; }
     return update(...args);
@@ -2925,7 +3066,7 @@ for (const mismatched of [false, true]) test(`cold rollback after forward settle
   t.after(() => { rejectUpdate(new Error("test cleanup")); config.update = update; });
   let interruptedSettlement = false;
   h.state.update = async (key, value) => {
-    if (!interruptedSettlement && key === h.keys.stateKey && value?.current?.includes("/g-2-") && value.pending !== true) {
+    if (!interruptedSettlement && key === h.keys.stateKey && (value as StateRecord | undefined)?.current?.includes("/g-2-") && (value as StateRecord).pending !== true) {
       interruptedSettlement = true;
       throw new Error("interrupted generic settlement");
     }
@@ -2937,20 +3078,20 @@ for (const mismatched of [false, true]) test(`cold rollback after forward settle
     { relative_path: "example_generated/default.pyi", text: "value: str | None\n" },
   ]]]);
   const publishing = publisher.publish(groups, "interrupted-forward-settlement", () => true, h.managed,
-    "c".repeat(64), "d".repeat(64), []).then(value => ({ value }), error => ({ error }));
+    "c".repeat(64), "d".repeat(64), []).then<PublicationResult, PublicationResult>(value => ({ value }), (error: Error) => ({ error }));
   await Promise.race([started, publishing.then(() => assert.fail("the rollback Python update must be held"))]);
   const file = path.join(h.f.root, "pyproject.toml");
   const native = fs.readFileSync(file);
   const ownerPath = path.join(h.managed.root, "project-config-owner.json");
   const durable = fs.readFileSync(ownerPath);
-  const owner = JSON.parse(durable);
+  const owner = JSON.parse(durable.toString());
   assert.equal(interruptedSettlement, true);
   assert.equal(owner.phase, "rotate");
   assert.equal(owner.pythonStubPath.pending, previous);
   assert.equal(h.f.pythonStubPath, owner.currentStubPath);
   assert.deepEqual(h.state.get(h.keys.stateKey), { base: MANAGED_PATH, current: owner.currentStubPath,
     previous, previousPresent: true, pending: true });
-  assert.equal(/^stubPath\s*=\s*"([^"]*)"/m.exec(native.toString("utf8"))[1], previous);
+  assert.equal(/^stubPath\s*=\s*"([^"]*)"/m.exec(native.toString("utf8"))![1], previous);
   const crash = h.state.snapshot();
   rejectUpdate(new Error("interrupted rollback Python mirror"));
   assert.ok((await publishing).error);
@@ -2958,7 +3099,7 @@ for (const mismatched of [false, true]) test(`cold rollback after forward settle
   h.f.configFile.restart();
   const cold = stateStore();
   for (const [key, value] of crash) await cold.update(key, value);
-  const reports = [];
+  const reports: (string | null)[] = [];
   if (mismatched) {
     await cold.update(h.keys.stateKey, { ...cold.get(h.keys.stateKey), previous: "later-user-stubs" });
     const stateBefore = cold.snapshot();
@@ -2996,10 +3137,10 @@ test("pre-native rollback checks native identity after its final settled-owner r
   const ownerPath = path.join(h.managed.root, "project-config-owner.json");
   const read = fs.readFileSync;
   let ownerReads = 0;
-  let late;
+  let late!: string;
   let reports = 0;
-  t.mock.method(fs, "readFileSync", (filename, ...args) => {
-    const bytes = read(filename, ...args);
+  t.mock.method(fs, "readFileSync", (filename: string | number, ...args: unknown[]) => {
+    const bytes = Reflect.apply(read, fs, [filename, ...args]) as Buffer | string;
     if (filename === ownerPath && args[0] === "utf8" && cold.get(stateKey(h.f.root)).phase === "active" && ++ownerReads === 3) {
       late = read(file, "utf8").replace(`stubPath = "${owner.pythonStubPath.pending}"`, 'stubPath = "later-user-stubs"');
       fs.writeFileSync(file, late);
@@ -3040,9 +3181,9 @@ test("pre-native rollback refuses an unmanaged source before reading its files",
   const read = fs.readFileSync;
   let foreignReads = 0;
   let reports = 0;
-  t.mock.method(fs, "readFileSync", (filename, ...args) => {
+  t.mock.method(fs, "readFileSync", (filename: string | number, ...args: unknown[]) => {
     if (typeof filename === "string" && filename.startsWith(foreign + path.sep)) foreignReads += 1;
-    return read(filename, ...args);
+    return Reflect.apply(read, fs, [filename, ...args]) as Buffer | string;
   });
   await assert.rejects(createManagedProjectConfig(h.f.vscode, h.f.folder, cold, h.f.worker,
     { onOwnership: () => { reports += 1; } }), /Interrupted Pylance rollback proof changed/);
@@ -3057,12 +3198,12 @@ test("normal release drains a real rollback before journaling and survives inter
   const records = h.proofRecords();
   let settled = false;
   const releasing = h.managed.release().then(() => { settled = true; }, error => { settled = true; return error; });
-  await new Promise(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
   try {
     assert.equal(settled, false);
     assert.equal(h.state.get(stateKey(h.f.root)).phase, "rotate", "release cannot replace the in-flight rotation's durable intent");
   } finally { h.interrupt(); }
-  assert.match((await h.publishing).error.message, /interrupted pending Python rollback/);
+  assert.match((await h.publishing).error!.message, /interrupted pending Python rollback/);
   assert.equal(await releasing, undefined);
   assert.equal(fs.readFileSync(path.join(h.f.root, "pyproject.toml"), "utf8"), h.original);
   assert.equal(h.f.pythonStubPath, "python-custom-stubs");
@@ -3092,7 +3233,7 @@ for (const scenario of ["needs-mirror", "settled", "durable-active", "foreign-se
   assert.ok(fs.readFileSync(file, "utf8").includes(`stubPath = "${target}"`));
 
   h.interrupt();
-  assert.match((await h.publishing).error.message, /interrupted pending Python rollback/);
+  assert.match((await h.publishing).error!.message, /interrupted pending Python rollback/);
   h.resume();
   h.f.configFile.restart();
   const recoveredState = stateStore();
@@ -3107,10 +3248,10 @@ for (const scenario of ["needs-mirror", "settled", "durable-active", "foreign-se
     return { bytes: fs.readFileSync(file), dev, ino, mtimeNs, ctimeNs, calls: h.f.configFile.calls.length };
   };
   const nativeBefore = firstSelection ? nativeProof() : null;
-  const mirrored = [];
+  const mirrored: (string | undefined)[] = [];
   if (firstSelection) h.f.onPythonSettingChange(value => { mirrored.push(value); });
-  let durableIdentity;
-  let artifactIdentity;
+  let durableIdentity!: fs.BigIntStats;
+  let artifactIdentity!: fs.BigIntStats;
   if (["settled", "durable-active"].includes(scenario)) {
     await h.f.vscode.workspace.getConfiguration().update("analysis.stubPath", target);
     await recoveredState.update(h.keys.stateKey, { base: MANAGED_PATH, current: target, currentPresent: true });
@@ -3171,13 +3312,13 @@ for (const scenario of ["needs-mirror", "settled", "durable-active", "foreign-se
     const higherPriority = scenario === "base-proof-native-precedence";
     const userFile = higherPriority ? path.join(h.f.root, "pyrightconfig.json") : file;
     const userBytes = higherPriority ? '{"stubPath":"later-user-stubs"}\n' :
-      nativeBefore.bytes.toString("utf8").replace(`stubPath = "${MANAGED_PATH}"`, 'stubPath = "later-user-stubs"');
-    assert.notEqual(userBytes, nativeBefore.bytes.toString("utf8"));
+      nativeBefore!.bytes.toString("utf8").replace(`stubPath = "${MANAGED_PATH}"`, 'stubPath = "later-user-stubs"');
+    assert.notEqual(userBytes, nativeBefore!.bytes.toString("utf8"));
     const read = fs.readFileSync;
     let reads = 0;
     let reports = 0;
-    t.mock.method(fs, "readFileSync", (filename, ...args) => {
-      const bytes = read(filename, ...args);
+    t.mock.method(fs, "readFileSync", (filename: string | number, ...args: unknown[]) => {
+      const bytes = Reflect.apply(read, fs, [filename, ...args]) as Buffer | string;
       if (filename === proofFile && ++reads === 2) fs.writeFileSync(userFile, userBytes);
       return bytes;
     });
@@ -3190,19 +3331,19 @@ for (const scenario of ["needs-mirror", "settled", "durable-active", "foreign-se
     assert.equal(h.f.pythonStubPath, owner.currentStubPath);
     assert.equal(reports, 0);
     assert.deepEqual(recoveredState.snapshot(), stateBefore);
-    assert.equal(h.f.configFile.calls.length, nativeBefore.calls);
+    assert.equal(h.f.configFile.calls.length, nativeBefore!.calls);
     assert.equal(read(userFile, "utf8"), userBytes);
     if (higherPriority) assert.deepEqual(nativeProof(), nativeBefore);
     return;
   }
   if (scenario === "base-native-edit-during-final-owner-read") {
-    const late = nativeBefore.bytes.toString("utf8").replace(`stubPath = "${MANAGED_PATH}"`, 'stubPath = "later-user-stubs"');
-    assert.notEqual(late, nativeBefore.bytes.toString("utf8"));
+    const late = nativeBefore!.bytes.toString("utf8").replace(`stubPath = "${MANAGED_PATH}"`, 'stubPath = "later-user-stubs"');
+    assert.notEqual(late, nativeBefore!.bytes.toString("utf8"));
     const read = fs.readFileSync;
     let ownerReads = 0;
     let reports = 0;
-    t.mock.method(fs, "readFileSync", (filename, ...args) => {
-      const bytes = read(filename, ...args);
+    t.mock.method(fs, "readFileSync", (filename: string | number, ...args: unknown[]) => {
+      const bytes = Reflect.apply(read, fs, [filename, ...args]) as Buffer | string;
       if (filename === ownerPath && args[0] === "utf8" && recoveredState.get(stateKey(h.f.root)).phase === "active" &&
           ++ownerReads === 3) {
         // The last settled-owner read follows the managed handle's initialization.
@@ -3216,7 +3357,7 @@ for (const scenario of ["needs-mirror", "settled", "durable-active", "foreign-se
     assert.equal(ownerReads, 3);
     assert.equal(reports, 0);
     assert.equal(read(file, "utf8"), late);
-    assert.equal(h.f.configFile.calls.length, nativeBefore.calls);
+    assert.equal(h.f.configFile.calls.length, nativeBefore!.calls);
     assert.deepEqual(mirrored, [MANAGED_PATH], "The earlier, valid Python mirror remains settled");
     return;
   }
@@ -3224,11 +3365,11 @@ for (const scenario of ["needs-mirror", "settled", "durable-active", "foreign-se
     let armed = false;
     let changed = false;
     let reports = 0;
-    const late = nativeBefore.bytes.toString("utf8").replace(`stubPath = "${MANAGED_PATH}"`, 'stubPath = "later-user-stubs"');
-    assert.notEqual(late, nativeBefore.bytes.toString("utf8"));
+    const late = nativeBefore!.bytes.toString("utf8").replace(`stubPath = "${MANAGED_PATH}"`, 'stubPath = "later-user-stubs"');
+    assert.notEqual(late, nativeBefore!.bytes.toString("utf8"));
     const read = fs.readSync;
-    t.mock.method(fs, "readSync", (fd, buffer, ...args) => {
-      const count = read(fd, buffer, ...args);
+    t.mock.method(fs, "readSync", (fd: number, buffer: Buffer, ...args: unknown[]) => {
+      const count = Reflect.apply(read, fs, [fd, buffer, ...args]) as number;
       if (armed && Buffer.isBuffer(buffer) && buffer.toString("utf8").startsWith("[tool.pyright]")) {
         armed = false;
         queueMicrotask(() => {
@@ -3238,7 +3379,7 @@ for (const scenario of ["needs-mirror", "settled", "durable-active", "foreign-se
       }
       return count;
     });
-    const worker = async (...args) => {
+    const worker: Worker = async (...args) => {
       const result = await h.f.worker(...args);
       if (!changed && args[2] === "inspect" && recoveredState.get(stateKey(h.f.root)).phase === "active") armed = true;
       return result;
@@ -3299,7 +3440,7 @@ for (const scenario of ["needs-mirror", "settled", "durable-active", "foreign-se
 for (const boundary of ["verify", "finish"]) test(`normal release recovers a settled partial rollback interrupted at ${boundary}`, async t => {
   const h = await normalReleaseGeneration(t, true);
   h.interrupt();
-  assert.match((await h.publishing).error.message, /interrupted pending Python rollback/);
+  assert.match((await h.publishing).error!.message, /interrupted pending Python rollback/);
   const records = h.proofRecords();
   let interrupted = false;
   h.f.configFile.onRequest(action => {
@@ -3346,7 +3487,7 @@ for (const boundary of ["python-choice", "hidden-python", "dirty-config", "dirty
     const original = fs.readFileSync(file);
     const records = h.proofRecords();
     let changed = false;
-    let replacement;
+    let replacement!: fs.BigIntStats;
     h.f.configFile.onRequest(async action => {
       if (action !== "verify" || changed) return;
       changed = true;
@@ -3371,7 +3512,7 @@ for (const boundary of ["python-choice", "hidden-python", "dirty-config", "dirty
     assert.notEqual(h.state.get(stateKey(h.f.root)), undefined, "failed cleanup retains its durable evidence");
     assert.deepEqual(h.proofRecords(), records);
     assert.equal(h.managed.ownsSetting, false);
-    if (replacement) assert.equal(fs.lstatSync(file, { bigint: true }).ino, replacement.ino);
+    if (replacement as fs.BigIntStats | undefined) assert.equal(fs.lstatSync(file, { bigint: true }).ino, replacement.ino);
     if (boundary === "python-choice") assert.equal(h.f.pythonStubPath, "later-user-stubs");
     if (boundary === "hidden-python") assert.equal(h.f.vscode.workspace.getConfiguration().inspect().globalValue, "hidden-user-stubs");
     if (boundary === "selection-record") assert.equal(h.state.get(h.keys.stateKey).current, "later-user-stubs");
@@ -3410,14 +3551,17 @@ test("normal release recovery cannot clear a later owner record during native ve
   assert.notEqual(h.state.get(h.keys.stateKey), undefined);
 });
 
-async function supersedeOwnerWrite(t, boundary, mutate = () => {}) {
+async function supersedeOwnerWrite(
+  t: test.TestContext, boundary: string,
+  mutate: (fixture: { f: Fixture; state: State; managed: Managed; revoke(): void }) => unknown = () => {},
+) {
   const f = fixture(t, { json: '{"stubPath":"custom-stubs","extraPaths":["vendor"]}',
     pythonStubPath: "python-custom-stubs", standaloneAliases: true });
   const state = stateStore();
   let lease = true;
   const managed = await createManagedProjectConfig(f.vscode, f.folder, state, f.worker, { ownerCurrent: () => lease });
   const publisher = createAnalysisGenerations(f.vscode, f.root, managed.root);
-  const groups = type => new Map([["example_generated", [
+  const groups = (type: string) => new Map([["example_generated", [
     { relative_path: "example_generated/default.pyi", text: `value: ${type}\n` },
   ]]]);
   await publisher.publish(groups("str"), "before-owner-cancellation", () => true, managed, "a".repeat(64), "b".repeat(64), []);
@@ -3428,12 +3572,12 @@ async function supersedeOwnerWrite(t, boundary, mutate = () => {}) {
   const generation = publisher.current(managed)[0];
   const protectedFiles = [...generation.files.keys(), "complete.json"].map(name => [path.join(generation.directory, name),
     fs.readFileSync(path.join(generation.directory, name))]);
-  let current = true, armed = true, entered, release;
-  const started = new Promise(resolve => { entered = resolve; });
-  const gate = new Promise(resolve => { release = resolve; });
+  let current = true, armed = true, entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
   const update = state.update;
   state.update = async (key, value) => {
-    const hold = armed && boundary.includes("memento") && key === stateKey(f.root) && value?.phase === "rotate";
+    const hold = armed && boundary.includes("memento") && key === stateKey(f.root) && (value as StateRecord | undefined)?.phase === "rotate";
     if (hold) armed = false;
     if (hold && boundary !== "post-memento") { entered(); await gate; }
     await update(key, value);
@@ -3441,19 +3585,19 @@ async function supersedeOwnerWrite(t, boundary, mutate = () => {}) {
   };
   t.after(release);
   const rename = fs.renameSync;
-  t.mock.method(fs, "renameSync", (source, target, ...args) => {
+  t.mock.method(fs, "renameSync", (source: string, target: string) => {
     if (armed && ["before-retry", "after-rename"].includes(boundary) && path.basename(target) === "project-config-owner.json" &&
-        JSON.parse(fs.readFileSync(source)).phase === "rotate") {
+        JSON.parse(fs.readFileSync(source).toString()).phase === "rotate") {
       armed = false;
       if (boundary === "before-retry") { current = false; throw Object.assign(new Error("owner rename temporarily locked"), { code: "EBUSY" }); }
-      const result = rename(source, target, ...args);
+      const result = rename(source, target);
       queueMicrotask(() => { current = false; });
       return result;
     }
-    return rename(source, target, ...args);
+    return rename(source, target);
   });
   const publishing = publisher.publish(groups("str | None"), "superseded-owner-write", () => current, managed,
-    "c".repeat(64), "d".repeat(64), []).then(value => ({ value }), error => ({ error }));
+    "c".repeat(64), "d".repeat(64), []).then<PublicationResult, PublicationResult>(value => ({ value }), (error: Error) => ({ error }));
   if (boundary.includes("memento")) {
     await Promise.race([started, publishing.then(() => assert.fail("the actual owner write must reach its held Memento update"))]);
     try {
@@ -3479,7 +3623,7 @@ for (const boundary of ["before-retry", "after-rename", "pre-memento", "post-mem
     assert.deepEqual(fs.readFileSync(path.join(h.f.root, "pyrightconfig.json")), h.config);
     assert.deepEqual(h.f.vscode.workspace.getConfiguration().inspect(), h.python);
     assert.deepEqual(h.state.get(stateKey(h.f.root)), h.prior, "unselected intent is reconciled to the known active owner");
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(h.managed.root, "project-config-owner.json"))), JSON.parse(JSON.stringify(h.prior)));
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(h.managed.root, "project-config-owner.json")).toString()), JSON.parse(JSON.stringify(h.prior)));
     assert.equal(fs.readdirSync(h.managed.root).some(name => name.startsWith(".graphql-desk-owner-") && name.endsWith(".tmp")), false);
     assert.equal(h.managed.ownsGeneration(h.generation.directory, h.generation.manifestFingerprint), true);
     for (const [file, bytes] of h.protectedFiles) assert.deepEqual(fs.readFileSync(file), bytes);
@@ -3496,7 +3640,8 @@ for (const boundary of ["before-retry", "after-rename", "pre-memento", "post-mem
 
 for (const boundary of ["owner-native", "owner-dirty", "config-dirty", "python-choice", "hidden-python", "owner-state", "phase-object", "lease", "trust", "folder", "target-proof", "handoff-native", "handoff-state"]) {
   test(`superseded owner completion preserves changed ${boundary}`, async t => {
-    let preservedOwner, preservedPython, preservedConfig, replacement, targetFile, targetBytes;
+    let preservedOwner!: Buffer, preservedPython!: PythonLayers, preservedConfig!: Buffer;
+    let replacement!: fs.BigIntStats, targetFile!: string, targetBytes!: Buffer;
     const h = await supersedeOwnerWrite(t, "post-memento", async ({ f, state, managed, revoke }) => {
       const file = path.join(managed.root, "project-config-owner.json");
       if (boundary === "owner-native") {
@@ -3515,7 +3660,7 @@ for (const boundary of ["owner-native", "owner-dirty", "config-dirty", "python-c
       if (boundary === "folder") f.vscode.workspace.getWorkspaceFolder = () => undefined;
       if (boundary === "target-proof") {
         const target = fs.readdirSync(path.join(managed.root, "generations")).find(name => name.startsWith("g-2-") && !name.endsWith(".json"));
-        targetFile = path.join(managed.root, "generations", target, "example_generated", "default.pyi");
+        targetFile = path.join(managed.root, "generations", target!, "example_generated", "default.pyi");
         fs.appendFileSync(targetFile, "# foreign artifact\n");
         targetBytes = fs.readFileSync(targetFile);
       }
@@ -3525,8 +3670,8 @@ for (const boundary of ["owner-native", "owner-dirty", "config-dirty", "python-c
       if (boundary.startsWith("handoff-")) {
         const read = fs.readFileSync;
         let armed = true;
-        t.mock.method(fs, "readFileSync", (target, ...args) => {
-          const result = read(target, ...args);
+        t.mock.method(fs, "readFileSync", (target: string | number, ...args: unknown[]) => {
+          const result = Reflect.apply(read, fs, [target, ...args]) as Buffer | string;
           if (armed && target === file) {
             armed = false;
             queueMicrotask(() => {
@@ -3542,15 +3687,15 @@ for (const boundary of ["owner-native", "owner-dirty", "config-dirty", "python-c
       }
     });
     assert.ok(h.result.error, "a semantic cancellation cannot finish through a foreign ownership change");
-    assert.notEqual(h.result.error.message, "Superseded analysis", "ownership failures are not classified as harmless semantic cancellation");
+    assert.notEqual(h.result.error!.message, "Superseded analysis", "ownership failures are not classified as harmless semantic cancellation");
     const later = await h.publisher.publish(h.groups("int"), "later-current", () => true, h.managed,
-      "e".repeat(64), "f".repeat(64), []).then(value => ({ value }), error => ({ error }));
+      "e".repeat(64), "f".repeat(64), []).then<PublicationResult, PublicationResult>(value => ({ value }), (error: Error) => ({ error }));
     assert.notEqual(later.value, true);
     const owner = path.join(h.managed.root, "project-config-owner.json");
     assert.deepEqual(fs.readFileSync(owner), preservedOwner);
     assert.deepEqual(fs.readFileSync(path.join(h.f.root, "pyrightconfig.json")), preservedConfig);
     assert.deepEqual(h.f.vscode.workspace.getConfiguration().inspect(), preservedPython);
-    if (replacement) assert.equal(fs.lstatSync(owner, { bigint: true }).ino, replacement.ino);
+    if (replacement as fs.BigIntStats | undefined) assert.equal(fs.lstatSync(owner, { bigint: true }).ino, replacement.ino);
     if (targetFile) assert.deepEqual(fs.readFileSync(targetFile), targetBytes);
     if (["owner-state", "phase-object", "handoff-state"].includes(boundary)) assert.equal(h.state.get(stateKey(h.f.root)).phase, "unknown");
   });

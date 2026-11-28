@@ -1,25 +1,42 @@
-"use strict";
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const os = require("node:os");
-const path = require("node:path");
-const { createHash } = require("node:crypto");
-const { createAnalysisGenerations, generationFiles, validOperationManifest } = require("../src/analysisGenerations");
-const { createOwnedAnalysisArtifacts, renderOwnedAnalysisArtifact } = require("../src/ownedAnalysisArtifacts");
-const { isManagedGeneration } = require("../src/managedStubPath");
+import test = require("node:test");
+import assert = require("node:assert/strict");
+import fs = require("node:fs");
+import os = require("node:os");
+import path = require("node:path");
+import { createHash } from "node:crypto";
+import generations = require("../src/analysisGenerations");
+import artifacts = require("../src/ownedAnalysisArtifacts");
+import managedPaths = require("../src/managedStubPath");
 
-function fixture(t, onRemoved) {
+const { createAnalysisGenerations, generationFiles, validOperationManifest } = generations;
+const { createOwnedAnalysisArtifacts, renderOwnedAnalysisArtifact } = artifacts;
+const { isManagedGeneration } = managedPaths;
+type Publisher = ReturnType<typeof createAnalysisGenerations>;
+type GenerationHost = Parameters<typeof createAnalysisGenerations>[0];
+type Publication = Parameters<Publisher["publish"]>;
+type Manager = { -readonly [K in keyof Publication[3]]: Publication[3][K] } & {
+  stagingEntries: NonNullable<Publication[3]["stagingEntries"]>;
+};
+type Artifact = { relative_path: string; text: string };
+type PackageEntries = Iterable<[string, readonly Artifact[]]>;
+type Manifest = ReturnType<Publisher["current"]>[number]["manifest"]["operationManifest"];
+type ManifestFile = { path: string; sha256: string };
+type MarkerFile = { path: string; sha256: unknown };
+type MockDocument = { uri: Pick<import("vscode").Uri, "scheme" | "fsPath" | "toString">; isDirty: boolean; isClosed?: boolean };
+
+function fixture(t: test.TestContext, onRemoved?: (file: string) => void) {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "graphql-desk-generations-"));
   const root = path.join(workspace, ".graphql-desk", "typings");
   fs.mkdirSync(root, { recursive: true });
   fs.writeFileSync(path.join(root, "user.txt"), "keep");
-  const owned = new Map();
-  const stagingOwned = new Map();
-  const vscode = { Uri: { file: value => ({ scheme: "file", fsPath: value, toString: () => value }) }, workspace: {
-    isTrusted: true, textDocuments: [], getWorkspaceFolder: () => ({ uri: { fsPath: workspace } }),
-  } };
-  const managed = { ownsSetting: true, selectedSetting: ".graphql-desk/typings",
+  const owned = new Map<string, string>();
+  const stagingOwned = new Map<string, { fingerprint: string; markerTemporary: string }>();
+  const documents: MockDocument[] = [];
+  const workspaceState = { isTrusted: true, textDocuments: documents, getWorkspaceFolder: () => ({ uri: { fsPath: workspace } }) };
+  const vscode = {
+    Uri: { file: (value: string) => ({ scheme: "file", fsPath: value, toString: () => value }) }, workspace: workspaceState,
+  } as unknown as GenerationHost;
+  const managed: Manager = { ownsSetting: true, selectedSetting: ".graphql-desk/typings",
     ownsGeneration(directory, fingerprint) { return owned.get(path.basename(directory)) === fingerprint; },
     async recordGeneration(directory, fingerprint) { owned.set(path.basename(directory), fingerprint); return true; },
     async forgetGeneration(directory, fingerprint) { if (owned.get(path.basename(directory)) === fingerprint) owned.delete(path.basename(directory)); return true; },
@@ -34,13 +51,15 @@ function fixture(t, onRemoved) {
     return true;
   } };
   t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
-  return { workspace, root, vscode, managed, publisher: createAnalysisGenerations(vscode, workspace, root, onRemoved) };
+  return { workspace, root, vscode, workspaceState, managed, publisher: createAnalysisGenerations(vscode, workspace, root, onRemoved) };
 }
 
-async function rewriteGenerationAsLegacyStubPackage(f, directory, preserveUnknown = false) {
+type Fixture = ReturnType<typeof fixture>;
+
+async function rewriteGenerationAsLegacyStubPackage(f: Fixture, directory: string, preserveUnknown = false) {
   const legacyPackage = path.join(directory, "graphql_desk-stubs");
   const manifestPath = path.join(directory, "complete.json");
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  const manifest: { files: ManifestFile[]; artifactFingerprint: string } = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   manifest.files = manifest.files.filter(item =>
     !["graphql_desk-stubs/typed_document.pyi", "graphql_desk-stubs/fragment_refs.pyi"].includes(item.path)
   ).sort((left, right) => left.path.localeCompare(right.path));
@@ -55,7 +74,7 @@ async function rewriteGenerationAsLegacyStubPackage(f, directory, preserveUnknow
   return legacyPackage;
 }
 
-const files = text => new Map([["graphql_desk_generated", [
+const files = (text: string) => new Map<string, Artifact[]>([["graphql_desk_generated", [
   { relative_path: "graphql_desk_generated/default.py", text: "from graphql import parse\n" },
   { relative_path: "graphql_desk_generated/default.pyi", text: `selected: ${text}\n` },
   { relative_path: "graphql_desk_generated/_documents/default/d0.pyi", text: `class Result: value: ${text}\n` },
@@ -66,11 +85,11 @@ const files = text => new Map([["graphql_desk_generated", [
   { relative_path: "graphql_desk-stubs/testing.pyi", text: "def read_result(...): ...\n" },
   { relative_path: "graphql_desk-stubs/py.typed", text: "partial\n" },
 ]]]);
-const fingerprint = packages => createHash("sha256").update(JSON.stringify(
+const fingerprint = (packages: PackageEntries) => createHash("sha256").update(JSON.stringify(
   [...packages].flatMap(([, values]) => values.map(({ relative_path, text }) => [relative_path, text])).sort(([a], [b]) => a.localeCompare(b)),
 )).digest("hex");
 const savedSourceFingerprint = createHash("sha256").update("saved sources").digest("hex");
-const operationManifest = (binding = "selected") => [{ project: "p", generated_package: "graphql_desk_generated", operations: [{
+const operationManifest = (binding = "selected"): Manifest => [{ project: "p", generated_package: "graphql_desk_generated", operations: [{
   owner: { module: { project: "p", module: "consumer", uri: "file:///workspace/consumer.py", version: 1 },
     codepoint: { start: 0, end: 12 }, utf16: { start: 0, end: 12 } },
   selector: null, operation_name: "Selected", operation_kind: "query", schema_identity: ["p", "main"],
@@ -81,15 +100,15 @@ const operationManifest = (binding = "selected") => [{ project: "p", generated_p
   schema_dependencies: [{ coordinate: "field:Query.id", fingerprint: "a".repeat(64) }],
   config_dependencies: [{ kind: "scalar-output", name: "String", value: null }],
 }] }];
-const publish = (f, packages, id, isCurrent = () => true, inputFingerprint = fingerprint(packages), manifest = operationManifest()) =>
+const publish = (f: Fixture, packages: PackageEntries, id: string, isCurrent = () => true, inputFingerprint = fingerprint(packages), manifest: Publication[6] = operationManifest()) =>
   f.publisher.publish(packages, id, isCurrent, f.managed, inputFingerprint, savedSourceFingerprint, manifest);
-const recover = (publisher, managed, packages, isCurrent = () => true, manifest = operationManifest()) =>
+const recover = (publisher: Publisher, managed: Manager, packages: PackageEntries, isCurrent = () => true, manifest: Manifest = operationManifest()) =>
   publisher.recover(managed, isCurrent, fingerprint(packages), savedSourceFingerprint, manifest);
-const markerBytes = (id, files, token = "11111111-1111-4111-8111-111111111111") => Buffer.from(`${JSON.stringify({
+const markerBytes = (id: string, files: MarkerFile[], token: unknown = "11111111-1111-4111-8111-111111111111") => Buffer.from(`${JSON.stringify({
   owner: "graphql-desk-analysis-staging", format: 1, id,
   sequence: Number(/^g-(\d+)-/.exec(id)?.[1]), token, files,
 }, null, 2)}\n`);
-const markerPath = (root, id) => path.join(root, "generations", `${id}.staging.json`);
+const markerPath = (root: string, id: string) => path.join(root, "generations", `${id}.staging.json`);
 const markerTemporaryName = ".graphql-desk-11111111-1111-4111-8111-111111111111-marker-22222222-2222-4222-8222-222222222222.tmp";
 
 test("doctor proves only an exact generation selected for this session's analysis", async t => {
@@ -104,7 +123,7 @@ test("doctor proves only an exact generation selected for this session's analysi
   const restarted = createAnalysisGenerations(f.vscode, f.workspace, f.root);
   assert.equal(restarted.verification(f.managed), null, "saved ownership alone does not prove a live analysis");
   assert.equal(await publish({ ...f, publisher: restarted }, packages, "analysis-2"), false);
-  assert.equal(restarted.verification(f.managed).analysisId, "analysis-2",
+  assert.equal(restarted.verification(f.managed)?.analysisId, "analysis-2",
     "reproving equivalent current artifacts binds a new analysis without writing a generation");
   assert.equal(path.resolve(f.workspace, f.managed.selectedSetting), directory);
   assert.equal(restarted.verification({ ...f.managed, selectedSetting: f.root }), null);
@@ -140,7 +159,7 @@ test("immutable generations admit one package above the classic package limit", 
   const f = fixture(t);
   const packageName = "graphql_desk_generated";
   const text = "#" + "x".repeat(1024 * 1024 - 2) + "\n";
-  const stubs = (name, count) => Array.from({ length: count }, (_, index) =>
+  const stubs = (name: string, count: number) => Array.from({ length: count }, (_, index) =>
     ({ relative_path: `${name}/part${index}.pyi`, text }));
   const nineMiB = stubs(packageName, 9);
   assert.throws(() => createOwnedAnalysisArtifacts(f.vscode, f.workspace, f.root, packageName, nineMiB),
@@ -157,7 +176,7 @@ test("immutable generations admit one package above the classic package limit", 
   assert.equal(generation.files.size, 9);
   for (const file of nineMiB) {
     const bytes = renderOwnedAnalysisArtifact(packageName, path.posix.basename(file.relative_path), text);
-    assert.ok(generation.files.get(file.relative_path).bytes.equals(bytes));
+    assert.ok(generation.files.get(file.relative_path)?.bytes.equals(bytes));
   }
   assert.equal(fs.readFileSync(path.join(f.root, "user.txt"), "utf8"), "keep");
 
@@ -174,7 +193,7 @@ test("immutable generations admit one package above the classic package limit", 
 
 test("retention cleans owned legacy stub-package generations and preserves foreign entries", async t => {
   for (const preserveUnknown of [false, true]) {
-    const removed = [];
+    const removed: string[] = [];
     const f = fixture(t, directory => {
       assert.equal(fs.existsSync(directory), false);
       removed.push(directory);
@@ -217,7 +236,9 @@ test("publication skips unowned generation directories without adopting or chang
 test("rejects a runtime artifact without its stub before selecting a generation", async t => {
   const f = fixture(t);
   const unpaired = files("str");
-  unpaired.set("graphql_desk_generated", unpaired.get("graphql_desk_generated").filter(file => !file.relative_path.endsWith(".pyi")));
+  const declared = unpaired.get("graphql_desk_generated");
+  assert.ok(declared);
+  unpaired.set("graphql_desk_generated", declared.filter(file => !file.relative_path.endsWith(".pyi")));
   await assert.rejects(publish(f, unpaired, "analysis-unpaired"), /paired stub/);
   assert.equal(f.managed.selectedSetting, ".graphql-desk/typings");
   assert.equal(f.publisher.current(f.managed).length, 0);
@@ -225,7 +246,7 @@ test("rejects a runtime artifact without its stub before selecting a generation"
 
 test("rejects an aggregate artifact count over 4096 before creating staging output", async t => {
   const f = fixture(t);
-  const pairs = packageName => Array.from({ length: 1024 }, (_, index) =>
+  const pairs = (packageName: string) => Array.from({ length: 1024 }, (_, index) =>
     [".py", ".pyi"].map(extension => ({ relative_path: `${packageName}/d${index}${extension}`, text: "" }))).flat();
   const packages = new Map([["alpha", pairs("alpha")], ["beta", pairs("beta")]]);
   const generations = path.join(f.root, "generations");
@@ -238,7 +259,9 @@ test("rejects an aggregate artifact count over 4096 before creating staging outp
   await assert.rejects(publish(f, packages, "at-limit", () => true, fingerprint(packages), []),
     /Stopped before writing a boundary-sized generation/);
   assert.equal(stagingAttempts, 1);
-  packages.get("beta").push({ relative_path: "beta/extra.pyi", text: "" });
+  const beta = packages.get("beta");
+  assert.ok(beta);
+  beta.push({ relative_path: "beta/extra.pyi", text: "" });
   await assert.rejects(publish(f, packages, "over-limit", () => true, fingerprint(packages), []),
     /Too many generation artifacts/);
   assert.equal(stagingAttempts, 1, "only the boundary-sized generation reaches staging");
@@ -258,6 +281,7 @@ test("deduplicates only when both captured inputs and generated stubs match", as
   assert.equal(await publish(f, files("int"), "analysis-4", () => true, input2), true);
   const latest = f.publisher.current(f.managed)[0];
   assert.equal(latest.manifest.inputFingerprint, input2);
+  assert.ok(latest.manifest.savedSourceFingerprint);
   assert.match(latest.manifest.savedSourceFingerprint, /^[a-f0-9]{64}$/);
   assert.ok(latest.manifest.files.some(item => item.path === "graphql_desk_generated/_documents/default/d0.pyi"));
 });
@@ -338,7 +362,7 @@ test("publishes and recovers compact provenance beyond the legacy operation budg
     coordinate: `field:Query.field${String(index).padStart(3, "0")}`,
     fingerprint: "a".repeat(64),
   }));
-  const operations = Array.from({ length: 2000 }, (_, index) => ({
+  const operations = Array.from({ length: 2000 }, (_, index): Manifest[number]["operations"][number] => ({
     ...base,
     owner: { ...base.owner, codepoint: { start: index * 2, end: index * 2 + 1 },
       utf16: { start: index * 2, end: index * 2 + 1 } },
@@ -374,7 +398,9 @@ test("accepts URI-backed project identities from the Python artifact manifest", 
   const project = "file:///C:/Users/test/AppData/Local/Temp/graphql-desk/workspace/pyproject.toml";
   manifest[0].project = project;
   manifest[0].operations[0].owner.module.project = project;
-  manifest[0].operations[0].schema_identity[0] = project;
+  const identity = manifest[0].operations[0].schema_identity;
+  assert.ok(identity);
+  identity[0] = project;
   assert.equal(validOperationManifest(manifest), true);
   manifest[0].project = "";
   assert.equal(validOperationManifest(manifest), false);
@@ -401,10 +427,10 @@ test("manifest tampering and legacy generations cannot be recovered", async t =>
 test("serializes overlapping publication so stale output cannot win recovery ordering", async t => {
   const f = fixture(t);
   const record = f.managed.recordGeneration.bind(f.managed);
-  let entered;
-  const registrationStarted = new Promise(resolve => { entered = resolve; });
-  let release;
-  const registrationGate = new Promise(resolve => { release = resolve; });
+  let entered!: () => void;
+  const registrationStarted = new Promise<void>(resolve => { entered = resolve; });
+  let release!: () => void;
+  const registrationGate = new Promise<void>(resolve => { release = resolve; });
   let first = true;
   f.managed.recordGeneration = async (...args) => {
     if (first) {
@@ -439,6 +465,7 @@ test("incomplete publication leaves the active complete generation selected", as
   const active = f.managed.selectedSetting;
   const rename = fs.renameSync;
   fs.renameSync = (source, destination) => {
+    assert.ok(typeof destination === "string");
     if (destination.endsWith("complete.json")) throw new Error("injected manifest commit failure");
     return rename(source, destination);
   };
@@ -459,10 +486,11 @@ test("a later package cannot change the artifact digest admitted for an earlier 
     ["zeta", [{ relative_path: "zeta/value.pyi", text: "other: int\n" }]],
   ]);
   const replacement = renderOwnedAnalysisArtifact("alpha", "value.pyi", "selected: bool\n");
-  let changed;
+  let changed: string | undefined;
   const link = fs.linkSync;
   fs.linkSync = (source, destination) => {
     const result = link(source, destination);
+    assert.ok(typeof destination === "string");
     if (destination.endsWith(path.join("zeta", "value.pyi"))) {
       changed = path.join(path.dirname(path.dirname(destination)), "alpha", "value.pyi");
       fs.writeFileSync(changed, replacement);
@@ -472,6 +500,7 @@ test("a later package cannot change the artifact digest admitted for an earlier 
   try { await assert.rejects(publish(f, packages, "changed-after-admission", () => true, fingerprint(packages), [])); }
   finally { fs.linkSync = link; }
   assert.equal(f.managed.selectedSetting, active);
+  assert.ok(changed);
   assert.deepEqual(fs.readFileSync(changed), replacement);
 });
 
@@ -479,18 +508,21 @@ test("publication rejects a self-consistent replacement of the admitted manifest
   const f = fixture(t);
   await publish(f, files("str"), "analysis-1");
   const active = f.managed.selectedSetting;
-  let changed;
+  let changed: string | undefined;
   const replacement = renderOwnedAnalysisArtifact("graphql_desk_generated", "default.pyi", "selected: bool\n");
-  const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+  const digest = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
   const rename = fs.renameSync;
   fs.renameSync = (source, destination) => {
     const result = rename(source, destination);
+    assert.ok(typeof destination === "string");
     if (path.basename(destination) !== "complete.json") return result;
-    const manifest = JSON.parse(fs.readFileSync(destination, "utf8"));
+    const manifest: { files: ManifestFile[]; artifactFingerprint: string } = JSON.parse(fs.readFileSync(destination, "utf8"));
     const artifactPath = "graphql_desk_generated/default.pyi";
     changed = path.join(path.dirname(destination), artifactPath);
     fs.writeFileSync(changed, replacement);
-    manifest.files.find(item => item.path === artifactPath).sha256 = digest(replacement);
+    const artifact = manifest.files.find(item => item.path === artifactPath);
+    assert.ok(artifact);
+    artifact.sha256 = digest(replacement);
     manifest.artifactFingerprint = digest(JSON.stringify(manifest.files));
     fs.writeFileSync(destination, JSON.stringify(manifest) + "\n");
     return result;
@@ -498,6 +530,7 @@ test("publication rejects a self-consistent replacement of the admitted manifest
   try { await assert.rejects(publish(f, files("int"), "replacement", () => true), /Generation manifest changed before registration/); }
   finally { fs.renameSync = rename; }
   assert.equal(f.managed.selectedSetting, active);
+  assert.ok(changed);
   assert.deepEqual(fs.readFileSync(changed), replacement);
 });
 
@@ -522,7 +555,7 @@ test("retention never deletes a generation with dirty artifacts", async t => {
   await publish(f, files("str"), "analysis-1");
   const first = path.resolve(f.workspace, f.managed.selectedSetting);
   const dirtyFile = path.join(first, "graphql_desk_generated", "default.pyi");
-  f.vscode.workspace.textDocuments.push({ uri: f.vscode.Uri.file(dirtyFile), isDirty: true });
+  f.workspaceState.textDocuments.push({ uri: f.vscode.Uri.file(dirtyFile), isDirty: true });
   await publish(f, files("int"), "analysis-2");
   await publish(f, files("float"), "analysis-3");
   assert.equal(fs.readFileSync(dirtyFile, "utf8").includes("selected: str"), true);
@@ -536,7 +569,7 @@ test("retention preserves a generation with an open clean document until a later
   const stub = path.join("graphql_desk_generated", "default.pyi");
   const openFile = path.join(first.directory, stub);
   const openBytes = fs.readFileSync(openFile);
-  f.vscode.workspace.textDocuments.push({ uri: f.vscode.Uri.file(openFile), isDirty: false, isClosed: false });
+  f.workspaceState.textDocuments.push({ uri: f.vscode.Uri.file(openFile), isDirty: false, isClosed: false });
 
   assert.equal(await publish(f, files("int"), "analysis-2"), true);
   assert.equal(await publish(f, files("float"), "analysis-3"), true);
@@ -547,13 +580,13 @@ test("retention preserves a generation with an open clean document until a later
   assert.match(fs.readFileSync(path.join(third, stub), "utf8"), /selected: float/);
   assert.equal(fs.readFileSync(path.join(f.root, "user.txt"), "utf8"), "keep");
 
-  f.vscode.workspace.textDocuments.pop();
+  f.workspaceState.textDocuments.pop();
   assert.equal(await publish(f, files("bytes"), "analysis-4"), true);
   const fourth = path.resolve(f.workspace, f.managed.selectedSetting);
   assert.equal(fs.existsSync(first.directory), false);
   assert.equal(f.managed.ownsGeneration(first.directory, first.manifestFingerprint), false);
   assert.deepEqual(f.publisher.current(f.managed).map(item => item.manifest.sequence), [4, 3]);
-  assert.equal(f.publisher.verification(f.managed).directory, fourth);
+  assert.equal(f.publisher.verification(f.managed)?.directory, fourth);
   assert.match(fs.readFileSync(path.join(fourth, stub), "utf8"), /selected: bytes/);
   assert.equal(fs.readFileSync(path.join(f.root, "user.txt"), "utf8"), "keep");
 });
@@ -598,10 +631,13 @@ test("generation verification rejects linked artifact directories before reading
   fs.symlinkSync(moved, linked, process.platform === "win32" ? "junction" : "dir");
   const read = fs.readFileSync;
   let linkedReads = 0;
-  t.mock.method(fs, "readFileSync", (file, ...options) => {
-    if (typeof file === "string" && file.startsWith(linked + path.sep)) linkedReads += 1;
-    return read(file, ...options);
-  });
+  t.mock.method(fs, "readFileSync", new Proxy(read, {
+    apply(target, receiver, args: unknown[]) {
+      const [file] = args;
+      if (typeof file === "string" && file.startsWith(linked + path.sep)) linkedReads += 1;
+      return Reflect.apply(target, receiver, args);
+    },
+  }));
   assert.throws(() => generationFiles(f.vscode, f.workspace, active), /symbolic link/);
   assert.equal(linkedReads, 0);
 });
@@ -613,10 +649,12 @@ test("generation verification rejects the first unknown entry without loading a 
   const foreign = path.join(active, "foreign.txt");
   fs.writeFileSync(foreign, "preserve");
   const readdir = fs.readdirSync;
-  t.mock.method(fs, "readdirSync", (directory, ...options) => {
-    assert.notEqual(directory, active, "a user-modified generation directory can have unbounded entries");
-    return readdir(directory, ...options);
-  });
+  t.mock.method(fs, "readdirSync", new Proxy(readdir, {
+    apply(target, receiver, args: unknown[]) {
+      assert.notEqual(args[0], active, "a user-modified generation directory can have unbounded entries");
+      return Reflect.apply(target, receiver, args);
+    },
+  }));
   assert.throws(() => generationFiles(f.vscode, f.workspace, active), /foreign files/);
   assert.equal(fs.readFileSync(foreign, "utf8"), "preserve");
 });
@@ -635,11 +673,13 @@ test("preflight rejects a foreign generation entry before deleting any owned byt
   let injected = false;
   fs.renameSync = (source, destination) => {
     const result = rename(source, destination);
+    assert.ok(typeof destination === "string");
     if (destination.endsWith("complete.json")) committed = true;
     return result;
   };
   fs.opendirSync = (...args) => {
     const result = opendir(...args);
+    assert.ok(typeof args[0] === "string");
     if (committed && !injected && path.resolve(args[0]) === first) {
       const read = result.readSync.bind(result);
       result.readSync = () => {
@@ -669,6 +709,7 @@ test("duplicate paths and abandoned incomplete generations are never adopted or 
   fs.writeFileSync(partialFile, "partial user-visible bytes");
   assert.equal(f.publisher.current(f.managed).length, 0);
   const duplicate = files("str").get("graphql_desk_generated");
+  assert.ok(duplicate);
   await assert.rejects(f.publisher.publish([
     ["graphql_desk_generated", duplicate], ["graphql_desk_generated", duplicate],
   ], "analysis-1", () => true, f.managed, fingerprint(files("str")), createHash("sha256").update("saved sources").digest("hex"), operationManifest()), /Invalid or oversized generation artifact/);
@@ -729,7 +770,7 @@ test("staging marker ordering is deterministic for case-distinct nested paths", 
   const directory = path.join(f.root, "generations", id);
   const paths = ["graphql_desk_generated/a_.pyi", "graphql_desk_generated/A.pyi"];
   const entries = paths.map(relative => {
-    const bytes = renderOwnedAnalysisArtifact("graphql_desk_generated", relative.split("/").at(-1), "value: str\n");
+    const bytes = renderOwnedAnalysisArtifact("graphql_desk_generated", path.posix.basename(relative), "value: str\n");
     return { relative, bytes, sha256: createHash("sha256").update(bytes).digest("hex") };
   });
   const markerFiles = entries.map(({ relative, sha256 }) => ({ path: relative, sha256 }))
@@ -818,7 +859,7 @@ test("startup preserves an owned marker temporary with an open dirty buffer", as
   const contents = Buffer.from("user-edited marker data");
   await f.managed.recordStaging(directory, fingerprint, markerTemporaryName);
   fs.writeFileSync(temporary, contents);
-  f.vscode.workspace.textDocuments.push({ uri: f.vscode.Uri.file(temporary), isDirty: true });
+  f.workspaceState.textDocuments.push({ uri: f.vscode.Uri.file(temporary), isDirty: true });
 
   assert.equal(await recover(f.publisher, f.managed, files("str")), false);
   assert.deepEqual(fs.readFileSync(temporary), contents);
@@ -834,7 +875,7 @@ test("staging marker cleanup preserves dirty buffers for missing, complete and i
     const marker = markerPath(f.root, id);
     fs.writeFileSync(marker, bytes);
     await f.managed.recordStaging(directory, createHash("sha256").update(bytes).digest("hex"), markerTemporaryName);
-    f.vscode.workspace.textDocuments.push({ uri: f.vscode.Uri.file(marker), isDirty: true });
+    f.workspaceState.textDocuments.push({ uri: f.vscode.Uri.file(marker), isDirty: true });
 
     await recover(f.publisher, f.managed, files("str"));
     assert.deepEqual(fs.readFileSync(marker), bytes);
@@ -852,7 +893,7 @@ test("staging marker cleanup preserves dirty buffers for missing, complete and i
     const marker = markerPath(f.root, id);
     fs.writeFileSync(marker, bytes);
     await f.managed.recordStaging(directory, createHash("sha256").update(bytes).digest("hex"), markerTemporaryName);
-    f.vscode.workspace.textDocuments.push({ uri: f.vscode.Uri.file(marker), isDirty: true });
+    f.workspaceState.textDocuments.push({ uri: f.vscode.Uri.file(marker), isDirty: true });
 
     await recover(f.publisher, f.managed, files("str"));
     assert.deepEqual(fs.readFileSync(marker), bytes);
@@ -872,7 +913,7 @@ test("staging marker cleanup preserves dirty buffers for missing, complete and i
     const file = path.join(directory, ...target.split("/"));
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, artifact);
-    f.vscode.workspace.textDocuments.push({ uri: f.vscode.Uri.file(marker), isDirty: true });
+    f.workspaceState.textDocuments.push({ uri: f.vscode.Uri.file(marker), isDirty: true });
 
     await recover(f.publisher, f.managed, files("str"));
     assert.deepEqual(fs.readFileSync(marker), bytes);
@@ -889,7 +930,7 @@ test("forged complete generations without an extension ownership record are neve
   fs.mkdirSync(path.dirname(artifact), { recursive: true });
   const bytes = Buffer.from(`# Generated by GraphQL Desk; analysis artifact ${"a".repeat(64)}\nselected: user\n`);
   fs.writeFileSync(artifact, bytes);
-  const digest = value => createHash("sha256").update(value).digest("hex");
+  const digest = (value: Buffer) => createHash("sha256").update(value).digest("hex");
   const manifestFiles = [{ path: artifactPath, sha256: digest(bytes) }];
   const manifest = { owner: "graphql-desk-analysis-generation", format: 2, id, sequence: 99,
     analysisId: null, inputFingerprint: digest(Buffer.from("forged")),

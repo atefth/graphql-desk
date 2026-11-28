@@ -1,14 +1,31 @@
-"use strict";
+import assert = require("node:assert/strict");
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs = require("node:fs");
+import path = require("node:path");
+import type { GraphQLSchema } from "../editor/node_modules/graphql";
 
-const assert = require("node:assert/strict");
-const { execFileSync } = require("node:child_process");
-const { createHash } = require("node:crypto");
-const fs = require("node:fs");
-const path = require("node:path");
+type GraphQL = typeof import("../editor/node_modules/graphql");
+type Compiler = typeof import("../editor/node_modules/typescript");
+type SourceMap = { sources: string[]; sourcesContent: string[] };
+type Document = { filePath: string; document: string; schemaName: null; line: number; col: number };
+type ScanInput = { schema: string; files: Record<string, { imports?: string[]; documents?: { source: string }[] }> };
+type ScanOptions = {
+  documents: Document[];
+  schemas: Map<null, GraphQLSchema>;
+  imports: Map<string, string[]>;
+  warnings: unknown[];
+};
+type ScanExports = {
+  analyze(options: ScanOptions): { context: unknown; rules: unknown };
+  renderJson(context: unknown, rules: unknown): string;
+  renderGraph(context: unknown, rules: unknown): string;
+};
+type UpstreamModule = { exports: Record<string, unknown> };
 
 const repository = path.resolve(__dirname, "..");
 const fixture = path.join(repository, "tests", "fixtures", "upstream_scan");
-const readJson = file => JSON.parse(fs.readFileSync(file, "utf8"));
+const readJson = (file: string): unknown => JSON.parse(fs.readFileSync(file, "utf8"));
 const cliPin = {
   version: "1.9.4",
   sha256: "b792297500a1ee66fd5b319d5120c791e424a5aa0b946a795763dcff485c2ce3",
@@ -19,7 +36,7 @@ const tsPin = {
 };
 const graphqlVersion = "16.12.0";
 
-function archivedMember(file, digest, member) {
+function archivedMember(file: string, digest: string, member: string) {
   const archive = fs.readFileSync(file);
   assert.equal(createHash("sha256").update(archive).digest("hex"), digest, file);
   return execFileSync("tar", ["-xzOf", "-", member], {
@@ -27,31 +44,32 @@ function archivedMember(file, digest, member) {
   });
 }
 
-function loadScan(cliArchive, tsArchive, graphql) {
-  const map = JSON.parse(archivedMember(cliArchive, cliPin.sha256, "package/dist/chunks/index-chunk.js.map"));
+function loadScan(cliArchive: string, tsArchive: string, graphql: GraphQL): ScanExports {
+  const map = JSON.parse(archivedMember(cliArchive, cliPin.sha256, "package/dist/chunks/index-chunk.js.map")) as SourceMap;
   const prefix = "../../src/commands/scan/";
-  const sources = new Map(map.sources.flatMap((name, index) => name.startsWith(prefix)
+  const sources = new Map<string, string>(map.sources.flatMap((name, index) => name.startsWith(prefix)
     ? [[name.slice(prefix.length), map.sourcesContent[index]]]
     : []));
   const compiler = archivedMember(tsArchive, tsPin.sha256, "package/lib/typescript.js");
-  const tsModule = { exports: {} };
+  const tsModule: { exports: unknown } = { exports: {} };
   new Function("require", "module", "exports", "__filename", "__dirname", compiler)(
     require, tsModule, tsModule.exports, "typescript.js", repository,
   );
-  const ts = tsModule.exports;
+  const ts = tsModule.exports as Compiler;
   assert.equal(ts.version, tsPin.version);
-  const loaded = new Map();
+  const loaded = new Map<string, UpstreamModule>();
 
-  function read(name) {
-    if (loaded.has(name)) return loaded.get(name).exports;
+  function read(name: string): UpstreamModule["exports"] {
+    const cached = loaded.get(name);
+    if (cached) return cached.exports;
     const file = [name + ".ts", name + "/index.ts"].find(candidate => sources.has(candidate));
     assert.ok(file, name);
     const module = { exports: {} };
     loaded.set(name, module);
-    const { outputText } = ts.transpileModule(sources.get(file), {
+    const { outputText } = ts.transpileModule(sources.get(file)!, {
       compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
     });
-    const scopedRequire = specifier => {
+    const scopedRequire = (specifier: string): unknown => {
       if (specifier === "graphql") return graphql;
       if (specifier.startsWith(".")) return read(path.posix.join(path.posix.dirname(file), specifier));
       assert.ok(specifier.startsWith("node:"), specifier);
@@ -61,7 +79,7 @@ function loadScan(cliArchive, tsArchive, graphql) {
     return module.exports;
   }
 
-  return { ...read("analyze"), ...read("output/json"), ...read("output/graph") };
+  return { ...read("analyze"), ...read("output/json"), ...read("output/graph") } as ScanExports;
 }
 
 const [cliArgument, tsArgument, option, ...extra] = process.argv.slice(2);
@@ -69,13 +87,13 @@ assert.ok(cliArgument && tsArgument && !extra.length && (option === undefined ||
   "Usage: node scripts/replay_upstream_scan.cjs <cli-utils-archive> <typescript-archive> [--print]");
 const cliArchive = path.resolve(cliArgument);
 const tsArchive = path.resolve(tsArgument);
-const graphql = require(path.join(repository, "editor", "node_modules", "graphql"));
+const graphql = require(path.join(repository, "editor", "node_modules", "graphql")) as GraphQL;
 assert.equal(graphql.version, graphqlVersion);
 process.chdir(repository);
 
-const input = readJson(path.join(fixture, "input.json"));
-const documents = [];
-const imports = new Map();
+const input = readJson(path.join(fixture, "input.json")) as ScanInput;
+const documents: Document[] = [];
+const imports = new Map<string, string[]>();
 for (const [file, { imports: dependencies = [], documents: items = [] }] of Object.entries(input.files)) {
   const filename = path.resolve(file);
   imports.set(filename, dependencies.map(dependency => path.resolve(dependency)));

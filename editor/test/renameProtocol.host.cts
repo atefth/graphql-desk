@@ -1,18 +1,36 @@
-"use strict";
+import assert = require("node:assert/strict");
+import fs = require("node:fs/promises");
+import path = require("node:path");
+import vscode = require("vscode");
+import { CancellationToken, PrepareRenameRequest, RenameRequest } from "vscode-languageclient/node";
+import languageFeatures = require("../src/languageFeatures");
+import { bundle, options } from "./featureFixtures.cjs";
+import { createRenameLanguageClient } from "../src/renameLanguageClient";
+import { EXTRACT_REQUEST, type RenameLanguage } from "../src/renameBridge";
 
-const assert = require("node:assert/strict");
-const fs = require("node:fs/promises");
-const path = require("node:path");
-const vscode = require("vscode");
 const { CancellationTokenSource, Position, Range, Uri } = vscode;
-const { PrepareRenameRequest, RenameRequest } = require("vscode-languageclient/node");
-const { createLanguageFeatures } = require("../src/languageFeatures");
-const { bundle, options } = require("./featureFixtures.cjs");
-const { createRenameLanguageClient } = require("../src/renameLanguageClient");
-const { EXTRACT_REQUEST } = require("../src/renameBridge");
+type HostClient = ReturnType<typeof createRenameLanguageClient>;
+type Client = HostClient["client"];
+type ServiceOptions = Parameters<typeof languageFeatures.createLanguageFeatures>[0];
+type ExtractionOptions = Parameters<typeof bundle>[1];
+type RenameEdits = NonNullable<Awaited<ReturnType<RenameLanguage["rename"]>>>;
 
-function featureService() {
-  function occurrences(text) {
+function required<T>(value: T | undefined): T {
+  assert.ok(value !== undefined);
+  return value;
+}
+
+function createLanguageFeatures(value: ReturnType<typeof bundle>) {
+  return languageFeatures.createLanguageFeatures(options(value) as unknown as ServiceOptions);
+}
+
+function analysisResponse(value: ReturnType<typeof bundle>) {
+  const response = value.response as { calls: { index?: unknown }[]; diagnostics: unknown[] };
+  return response;
+}
+
+function featureService(): RenameLanguage {
+  function occurrences(text: string) {
     const result = [];
     for (const match of text.matchAll(/fragment ([_A-Za-z][_0-9A-Za-z]*)|\.\.\.([_A-Za-z][_0-9A-Za-z]*)/g)) {
       const name = match[1] ?? match[2];
@@ -22,15 +40,16 @@ function featureService() {
     }
     return result;
   }
-  function at(document, position) {
+  function at(document: vscode.TextDocument, position: vscode.Position) {
     const offset = document.offsetAt(position);
     return occurrences(document.getText()).find(item => offset >= item.start && offset <= item.end);
   }
-  function positionAt(text, offset) {
+  function positionAt(text: string, offset: number) {
     const lines = text.slice(0, offset).split(/\r\n|\r|\n/);
-    return { line: lines.length - 1, character: lines.at(-1).length };
+    return { line: lines.length - 1, character: required(lines.at(-1)).length };
   }
   return {
+    extractFragment: () => assert.fail("The plaintext suite only requests fragment rename"),
     async prepareRename(document, position) {
       const item = at(document, position);
       return item ? { range: new Range(document.positionAt(item.start), document.positionAt(item.end)), placeholder: item.name } : null;
@@ -38,7 +57,7 @@ function featureService() {
     async rename(document, position, newName, token) {
       if (token?.isCancellationRequested || !/^[_A-Za-z][_0-9A-Za-z]*$/.test(newName)) return null;
       if (!at(document, position)) return null;
-      const result = [];
+      const result: RenameEdits[number][] = [];
       const folder = path.dirname(document.uri.fsPath);
       for (const file of [path.join(folder, "main.txt"), path.join(folder, "fragments.txt")]) {
         let sourceText;
@@ -56,47 +75,48 @@ function featureService() {
   };
 }
 
-let root;
-async function writePair(directory, definition = "fragment Card on User { id }\n", main = "query Read { user { ...Card } }\n",
+let root: string;
+async function writePair(directory: string, definition = "fragment Card on User { id }\n", main = "query Read { user { ...Card } }\n",
   { openFragment = true } = {}) {
   const folder = path.join(root, directory);
   await fs.mkdir(folder, { recursive: true });
   await fs.writeFile(path.join(folder, "fragments.txt"), definition, { flag: "wx" });
   await fs.writeFile(path.join(folder, "main.txt"), main, { flag: "wx" });
-  const files = {};
-  const uris = {};
-  for (const name of ["main.txt", "fragments.txt"]) uris[name] = Uri.file(path.join(folder, name));
-  for (const name of openFragment ? ["main.txt", "fragments.txt"] : ["main.txt"]) {
-    files[name] = await vscode.workspace.openTextDocument(uris[name]);
-  }
+  const uris = {
+    "main.txt": Uri.file(path.join(folder, "main.txt")),
+    "fragments.txt": Uri.file(path.join(folder, "fragments.txt")),
+  };
+  const files: { "main.txt": vscode.TextDocument; "fragments.txt"?: vscode.TextDocument } = {
+    "main.txt": await vscode.workspace.openTextDocument(uris["main.txt"]),
+  };
+  if (openFragment) files["fragments.txt"] = await vscode.workspace.openTextDocument(uris["fragments.txt"]);
   return { folder, files, uris };
 }
 
-async function pythonDocuments(directory) {
+async function pythonDocuments(directory: string) {
   const folder = path.join(root, directory);
   await fs.mkdir(folder, { recursive: true });
   const sources = {
     "fragments.py": "from graphql_desk import gql\ncard = gql('fragment Card on User { id }')\n",
     "main.py": "from graphql_desk import gql\nfrom fragments import card\nquery = gql('query Read { user { ...Card } }', [card])\n",
   };
-  const documents = {};
-  for (const [name, source] of Object.entries(sources)) {
+  async function open(name: keyof typeof sources) {
     const file = path.join(folder, name);
-    await fs.writeFile(file, source, { flag: "wx" });
-    let document = await vscode.workspace.openTextDocument(Uri.file(file));
-    if (document.languageId !== "python") document = await vscode.languages.setTextDocumentLanguage(document, "python");
-    documents[name] = document;
+    await fs.writeFile(file, sources[name], { flag: "wx" });
+    const document = await vscode.workspace.openTextDocument(Uri.file(file));
+    return document.languageId === "python" ? document : vscode.languages.setTextDocumentLanguage(document, "python");
   }
+  const documents = { "fragments.py": await open("fragments.py"), "main.py": await open("main.py") };
   const value = bundle(sources["main.py"], {
     uri: documents["main.py"].uri.toString(), version: documents["main.py"].version,
     modules: [{ project: "p", module: "fragments", uri: documents["fragments.py"].uri.toString(),
       version: documents["fragments.py"].version, source: sources["fragments.py"], is_package: false }],
   });
-  return { documents, service: createLanguageFeatures(options(value)) };
+  return { documents, service: createLanguageFeatures(value) };
 }
 
-async function pythonExtractionDocument(directory,
-  source = "from graphql_desk import gql\nquery = gql('query Read { user { id name } }')\n", extra = {}) {
+async function pythonExtractionDocument(directory: string,
+  source = "from graphql_desk import gql\nquery = gql('query Read { user { id name } }')\n", extra: ExtractionOptions = {}) {
   const folder = path.join(root, directory);
   await fs.mkdir(folder, { recursive: true });
   const file = path.join(folder, "main.py");
@@ -104,14 +124,17 @@ async function pythonExtractionDocument(directory,
   let document = await vscode.workspace.openTextDocument(Uri.file(file));
   if (document.languageId !== "python") document = await vscode.languages.setTextDocumentLanguage(document, "python");
   const value = bundle(source, { ...extra, uri: document.uri.toString(), version: document.version });
-  const service = createLanguageFeatures(options(value));
-  return { document, source, language: {
+  const service = createLanguageFeatures(value);
+  const language: RenameLanguage = {
+    prepareRename: () => assert.fail("The extraction fixture only requests fragment extraction"),
+    rename: () => assert.fail("The extraction fixture only requests fragment extraction"),
     extractFragment: (item, selection, token) => service.extractFragment(
       { uri: item.uri.toString(), version: item.version, text: item.getText() }, selection, token),
-  } };
+  };
+  return { document, source, language };
 }
 
-async function requestExtract(client, document, token, selectionText = "id name") {
+async function requestExtract(client: Client, document: vscode.TextDocument, token?: CancellationToken, selectionText = "id name") {
   const start = document.getText().indexOf(selectionText);
   assert.notEqual(start, -1);
   return client.sendRequest(EXTRACT_REQUEST, {
@@ -120,13 +143,13 @@ async function requestExtract(client, document, token, selectionText = "id name"
   }, token);
 }
 
-function positionOf(document, text) {
+function positionOf(document: vscode.TextDocument, text: string) {
   const offset = document.getText().indexOf(text);
   assert.notEqual(offset, -1);
   return document.positionAt(offset);
 }
 
-async function requestRename(client, document, name, token) {
+async function requestRename(client: Client, document: vscode.TextDocument, name: string, token?: CancellationToken) {
   return client.sendRequest(RenameRequest.type, {
     textDocument: { uri: document.uri.toString() },
     position: { line: positionOf(document, "Card").line, character: positionOf(document, "Card").character },
@@ -135,11 +158,20 @@ async function requestRename(client, document, name, token) {
 }
 
 async function run() {
-  root = process.env.GRAPHQL_DESK_TEST_WORKSPACE;
+  const workspace = process.env.GRAPHQL_DESK_TEST_WORKSPACE;
   const resultPath = process.env.GRAPHQL_DESK_RESULT_PATH;
-  assert.ok(root && path.isAbsolute(root));
+  assert.ok(workspace && path.isAbsolute(workspace));
+  root = workspace;
   assert.ok(resultPath && path.isAbsolute(resultPath));
-  const observed = { outcome: "fragment-rename-lsp-unverified", step: "setup", twoFileSuccess: false,
+  const optional: {
+    extractCapturedLocalFragmentRoundtripUndo?: boolean;
+    extractDeepCapturedLocalFragmentRoundtripUndo?: boolean;
+    extractCapturedLocalWithUnrelatedDeclarationRoundtripUndo?: boolean;
+    extractNestedFunctionRoundtripUndo?: boolean;
+    extractLocalClassMethodRoundtripUndo?: boolean;
+    error?: string;
+  } = {};
+  const observed = { ...optional, outcome: "fragment-rename-lsp-unverified", step: "setup", twoFileSuccess: false,
     closedTargetOpened: false, staleTargetRejectedWithoutPartialEdit: false, cancellation: false,
     extractRoundtripUndo: false, extractModuleConditionalRoundtripUndo: false,
     extractFunctionRoundtripUndo: false,
@@ -148,7 +180,7 @@ async function run() {
     extractMultipleInlineDependenciesRoundtripUndo: false,
     extractNestedFragmentRoundtripUndo: false,
     extractCancellation: false, shutdown: false };
-  const clients = [];
+  const clients: HostClient[] = [];
   try {
     const basic = await writePair("success");
     observed.step = "two-file-success";
@@ -163,14 +195,15 @@ async function run() {
 
     await requestRename(client.client, basic.files["main.txt"], "UserCard");
     assert.equal(basic.files["main.txt"].getText(), "query Read { user { ...UserCard } }\n");
-    assert.equal(basic.files["fragments.txt"].getText(), "fragment UserCard on User { id }\n");
+    assert.equal(required(basic.files["fragments.txt"]).getText(), "fragment UserCard on User { id }\n");
     observed.twoFileSuccess = true;
     await client.stop();
 
     observed.step = "real-python-analysis";
     const actual = await pythonDocuments("actual-python");
-    const snapshot = document => ({ uri: document.uri.toString(), version: document.version, text: document.getText() });
-    const traced = {
+    const snapshot = (document: vscode.TextDocument) => ({ uri: document.uri.toString(), version: document.version, text: document.getText() });
+    const traced: RenameLanguage = {
+      extractFragment: () => assert.fail("The traced Python fixture only requests fragment rename"),
       prepareRename: (document, position, token) => actual.service.prepareRename(snapshot(document), document.offsetAt(position), token),
       rename: (document, position, name, token) => actual.service.rename(snapshot(document), document.offsetAt(position), name, token),
     };
@@ -200,15 +233,16 @@ async function run() {
     });
     clients.push(definitionClient);
     await definitionClient.start();
-    const definitionPosition = positionOf(definitionPair.files["fragments.txt"], "Card");
+    const definitionPosition = positionOf(required(definitionPair.files["fragments.txt"]), "Card");
     const prepared = await definitionClient.client.sendRequest(PrepareRenameRequest.type, {
-      textDocument: { uri: definitionPair.files["fragments.txt"].uri.toString() },
+      textDocument: { uri: required(definitionPair.files["fragments.txt"]).uri.toString() },
       position: { line: definitionPosition.line, character: definitionPosition.character },
     });
+    assert.ok(prepared && "placeholder" in prepared);
     assert.equal(prepared.placeholder, "Card");
-    await requestRename(definitionClient.client, definitionPair.files["fragments.txt"], "AccountCard");
+    await requestRename(definitionClient.client, required(definitionPair.files["fragments.txt"]), "AccountCard");
     assert.equal(definitionPair.files["main.txt"].getText(), "query Read { user { ...AccountCard } }\n");
-    assert.equal(definitionPair.files["fragments.txt"].getText(), "fragment AccountCard on User { id }\n");
+    assert.equal(required(definitionPair.files["fragments.txt"]).getText(), "fragment AccountCard on User { id }\n");
     await definitionClient.stop();
 
     // Closing the target forces the extension-side bridge to open it and wait
@@ -238,13 +272,15 @@ async function run() {
       isRenameDocument: document => document.uri.scheme === "file" && document.languageId === "plaintext",
       isTrusted: () => true,
       middleware: { workspace: { async handleApplyEdit(params, next) {
-        const targetUri = stale.files["fragments.txt"].uri.toString();
-        if (!params.edit.documentChanges?.some(change => change.textDocument?.uri === targetUri)) return next(params);
+        const targetUri = required(stale.files["fragments.txt"]).uri.toString();
+        if (!params.edit.documentChanges?.some(change => "textDocument" in change && change.textDocument.uri === targetUri)) {
+          return next(params, CancellationToken.None);
+        }
         const external = new vscode.WorkspaceEdit();
-        external.replace(stale.files["fragments.txt"].uri, new Range(new Position(0, 9), new Position(0, 13)), "Other");
+        external.replace(required(stale.files["fragments.txt"]).uri, new Range(new Position(0, 9), new Position(0, 13)), "Other");
         assert.ok(await vscode.workspace.applyEdit(external));
-        const result = await next(params);
-        rejectedStaleEdit = result?.applied === false;
+        const result = await next(params, CancellationToken.None);
+        rejectedStaleEdit = !!result && "applied" in result && result.applied === false;
         return result;
       } } },
     });
@@ -253,14 +289,14 @@ async function run() {
     await requestRename(staleClient.client, stale.files["main.txt"], "UserCard");
     assert.equal(rejectedStaleEdit, true, "VS Code's language client must reject the versioned apply after a post-plan edit");
     assert.equal(stale.files["main.txt"].getText(), "query Read { user { ...Card } }\n");
-    assert.equal(stale.files["fragments.txt"].getText(), "fragment Other on User { id }\n");
+    assert.equal(required(stale.files["fragments.txt"]).getText(), "fragment Other on User { id }\n");
     observed.staleTargetRejectedWithoutPartialEdit = true;
     await staleClient.stop();
 
-    let cancelledCapturedResolve;
-    let cancelledGateResolve;
-    const cancelledCaptured = new Promise(resolve => { cancelledCapturedResolve = resolve; });
-    const cancelledGate = new Promise(resolve => { cancelledGateResolve = resolve; });
+    let cancelledCapturedResolve!: () => void;
+    let cancelledGateResolve!: () => void;
+    const cancelledCaptured = new Promise<void>(resolve => { cancelledCapturedResolve = resolve; });
+    const cancelledGate = new Promise<void>(resolve => { cancelledGateResolve = resolve; });
     const cancelClient = createRenameLanguageClient(vscode, service, {
       documentSelector: [{ language: "plaintext", scheme: "file" }],
       isRenameDocument: document => document.uri.scheme === "file" && document.languageId === "plaintext",
@@ -272,7 +308,7 @@ async function run() {
     const cancellation = await writePair("cancel");
     observed.step = "cancellation";
     const sourceBeforeCancel = cancellation.files["main.txt"].getText();
-    const targetBeforeCancel = cancellation.files["fragments.txt"].getText();
+    const targetBeforeCancel = required(cancellation.files["fragments.txt"]).getText();
     const cancellationSource = new CancellationTokenSource();
     const cancelledRequest = requestRename(cancelClient.client, cancellation.files["main.txt"], "UserCard", cancellationSource.token);
     await cancelledCaptured;
@@ -280,7 +316,7 @@ async function run() {
     cancelledGateResolve();
     await cancelledRequest;
     assert.equal(cancellation.files["main.txt"].getText(), sourceBeforeCancel);
-    assert.equal(cancellation.files["fragments.txt"].getText(), targetBeforeCancel);
+    assert.equal(required(cancellation.files["fragments.txt"]).getText(), targetBeforeCancel);
     observed.cancellation = true;
     await cancelClient.stop();
 
@@ -336,8 +372,8 @@ async function run() {
       uri: nestedFragment.document.uri.toString(), version: nestedFragment.document.version,
       schema: nestedFragmentSchema,
     });
-    assert.deepEqual(nestedFragmentUpdated.response.diagnostics, []);
-    assert.equal(nestedFragmentUpdated.response.calls.length, 4);
+    assert.deepEqual(analysisResponse(nestedFragmentUpdated).diagnostics, []);
+    assert.equal(analysisResponse(nestedFragmentUpdated).calls.length, 4);
     await vscode.commands.executeCommand("undo");
     assert.equal(nestedFragment.document.getText(), nestedFragmentSource);
     observed.extractNestedFragmentRoundtripUndo = true;
@@ -359,8 +395,8 @@ async function run() {
       uri: capturedLocal.document.uri.toString(), version: capturedLocal.document.version,
       schema: capturedLocalSchema,
     });
-    assert.deepEqual(capturedLocalUpdated.response.diagnostics, []);
-    assert.equal(capturedLocalUpdated.response.calls.length, 4);
+    assert.deepEqual(analysisResponse(capturedLocalUpdated).diagnostics, []);
+    assert.equal(analysisResponse(capturedLocalUpdated).calls.length, 4);
     await vscode.commands.executeCommand("undo");
     assert.equal(capturedLocal.document.getText(), capturedLocalSource);
     observed.extractCapturedLocalFragmentRoundtripUndo = true;
@@ -383,8 +419,8 @@ async function run() {
       uri: deepCaptured.document.uri.toString(), version: deepCaptured.document.version,
       schema: deepCapturedSchema,
     });
-    assert.deepEqual(deepCapturedUpdated.response.diagnostics, []);
-    assert.equal(deepCapturedUpdated.response.calls.length, 3);
+    assert.deepEqual(analysisResponse(deepCapturedUpdated).diagnostics, []);
+    assert.equal(analysisResponse(deepCapturedUpdated).calls.length, 3);
     await vscode.commands.executeCommand("undo");
     assert.equal(deepCaptured.document.getText(), deepCapturedSource);
     observed.extractDeepCapturedLocalFragmentRoundtripUndo = true;
@@ -406,8 +442,8 @@ async function run() {
       uri: unrelatedDeclaration.document.uri.toString(), version: unrelatedDeclaration.document.version,
       schema: deepCapturedSchema,
     });
-    assert.deepEqual(unrelatedDeclarationUpdated.response.diagnostics, []);
-    assert.equal(unrelatedDeclarationUpdated.response.calls.length, 3);
+    assert.deepEqual(analysisResponse(unrelatedDeclarationUpdated).diagnostics, []);
+    assert.equal(analysisResponse(unrelatedDeclarationUpdated).calls.length, 3);
     await vscode.commands.executeCommand("undo");
     assert.equal(unrelatedDeclaration.document.getText(), unrelatedDeclarationSource);
     observed.extractCapturedLocalWithUnrelatedDeclarationRoundtripUndo = true;
@@ -502,9 +538,9 @@ async function run() {
       uri: qualifiedExtraction.document.uri.toString(),
       version: qualifiedExtraction.document.version,
     });
-    assert.equal(reparsed.response.calls.length, 2);
-    assert.ok(reparsed.response.calls.every(item => item.index));
-    assert.deepEqual(reparsed.response.diagnostics, []);
+    assert.equal(analysisResponse(reparsed).calls.length, 2);
+    assert.ok(analysisResponse(reparsed).calls.every(item => item.index));
+    assert.deepEqual(analysisResponse(reparsed).diagnostics, []);
     await vscode.commands.executeCommand("undo");
     assert.equal(qualifiedExtraction.document.getText(), qualifiedSource);
     observed.extractQualifiedRoundtripUndo = true;
@@ -521,8 +557,8 @@ async function run() {
         external.replace(staleExtract.document.uri,
           new Range(staleExtract.document.positionAt(start), staleExtract.document.positionAt(start + 4)), "id");
         assert.ok(await vscode.workspace.applyEdit(external));
-        const result = await next(params);
-        rejectedExtraction = result?.applied === false;
+        const result = await next(params, CancellationToken.None);
+        rejectedExtraction = !!result && "applied" in result && result.applied === false;
         return result;
       } } },
     });
@@ -536,9 +572,9 @@ async function run() {
 
     observed.step = "extract-cancellation";
     const cancelledExtract = await pythonExtractionDocument("extract-cancel");
-    let capturedExtract, releaseExtract;
-    const capturedExtractPromise = new Promise(resolve => { capturedExtract = resolve; });
-    const extractGate = new Promise(resolve => { releaseExtract = resolve; });
+    let capturedExtract!: () => void, releaseExtract!: () => void;
+    const capturedExtractPromise = new Promise<void>(resolve => { capturedExtract = resolve; });
+    const extractGate = new Promise<void>(resolve => { releaseExtract = resolve; });
     const cancelledExtractClient = createRenameLanguageClient(vscode, cancelledExtract.language, {
       isTrusted: () => true, beforeReturn: async () => { capturedExtract(); await extractGate; },
     });
@@ -561,7 +597,7 @@ async function run() {
     await fs.writeFile(resultPath, JSON.stringify(observed), "utf8");
     console.log(`Fragment rename LSP evidence: ${resultPath}`);
   } catch (error) {
-    observed.error = error?.stack ?? String(error);
+    observed.error = error instanceof Error ? error.stack ?? String(error) : String(error);
     console.error(`Fragment rename test failed at ${observed.step}: ${observed.error}`);
     throw error;
   } finally {
@@ -570,4 +606,4 @@ async function run() {
   }
 }
 
-module.exports = { run };
+export = { run };

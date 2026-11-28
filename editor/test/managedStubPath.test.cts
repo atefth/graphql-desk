@@ -1,36 +1,78 @@
-"use strict";
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const fsSync = require("node:fs");
-const fs = require("node:fs/promises");
-const { createHash } = require("node:crypto");
-const os = require("node:os");
-const path = require("node:path");
-const { createManagedStubPath, managedStateKeys, updateManagedState } = require("../src/managedStubPath");
-const { drainPublications } = require("../src/extension");
+import test = require("node:test");
+import assert = require("node:assert/strict");
+import fsSync = require("node:fs");
+import fs = require("node:fs/promises");
+import { createHash } from "node:crypto";
+import os = require("node:os");
+import path = require("node:path");
+import stubPath = require("../src/managedStubPath");
+import extension = require("../src/extension");
 
-async function fixture(t, setting, dirty = false, settingLayer = "workspaceFolderValue") {
+const { managedStateKeys, updateManagedState } = stubPath;
+const { drainPublications } = extension;
+
+type SettingLayer = "globalValue" | "workspaceValue" | "workspaceFolderValue";
+type FixtureConfig = {
+  get(name: string, fallback?: string): string | undefined;
+  inspect(): Partial<Record<SettingLayer | "defaultValue", string | undefined>>;
+  update(key: string, value: string | undefined, target: number, check?: () => boolean): Promise<void>;
+};
+type FixtureStateRecord = { current?: string; currentPresent?: boolean; previous?: string; pending?: boolean };
+type FixtureDocument = { uri: { scheme: string; fsPath: string }; isDirty: boolean };
+type FixtureVerification = {
+  directory: string;
+  manifest: { owner: string; format: number; id: string; artifactFingerprint?: string };
+  manifestFingerprint?: string;
+  verify(): FixtureVerification;
+};
+type Manager = Awaited<ReturnType<typeof stubPath.createManagedStubPath>>;
+type Options = Omit<NonNullable<Parameters<typeof stubPath.createManagedStubPath>[3]>, "config"> & {
+  config?: FixtureConfig;
+};
+
+function createManagedStubPath(
+  vscode: Awaited<ReturnType<typeof fixture>>["vscode"],
+  folder: Awaited<ReturnType<typeof fixture>>["folder"],
+  workspaceState?: Parameters<typeof stubPath.createManagedStubPath>[2],
+  options: Options = {},
+) {
+  type CreateArguments = Parameters<typeof stubPath.createManagedStubPath>;
+  return stubPath.createManagedStubPath(
+    vscode as unknown as CreateArguments[0], folder as CreateArguments[1],
+    workspaceState, options as CreateArguments[3],
+  );
+}
+
+function selectGeneration(managed: Manager, directory: string, current?: () => boolean, verification?: FixtureVerification) {
+  // The fixture deliberately allows incomplete evidence so rejection paths can be exercised.
+  return managed.selectGeneration(directory, current, verification as Parameters<Manager["selectGeneration"]>[2]);
+}
+
+async function fixture(
+  t: test.TestContext, setting: string | undefined, dirty = false, settingLayer: SettingLayer = "workspaceFolderValue",
+) {
   const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "graphql-desk-stub-path-"));
   const settingsPath = path.join(workspace, ".vscode", "settings.json");
   await fs.mkdir(path.dirname(settingsPath));
-  const settings = { "editor.tabSize": 2 };
+  const settings: Record<string, number | string | undefined> = { "editor.tabSize": 2 };
   await fs.writeFile(settingsPath, JSON.stringify(settings));
-  const values = { "analysis.stubPath": setting };
-  const updates = [];
-  const stored = new Map();
+  const values: Record<string, string | undefined> = { "analysis.stubPath": setting };
+  const updates: [string, string | undefined, number][] = [];
+  const stored = new Map<string, FixtureStateRecord | undefined>();
   let rejectNextUpdate = false;
   let rejectNextStateUpdate = false;
-  let delayedUpdate;
-  let delayedAfterWrite;
-  let onConfigUpdate;
-  let onConfigWrite;
-  let onStateUpdate;
-  const workspaceState = { get: key => stored.get(key), update: async (key, value) => {
-    onStateUpdate?.(value);
+  let delayedUpdate: { promise: Promise<void> } | null = null;
+  let delayedAfterWrite: { promise: Promise<void> } | null = null;
+  let onConfigUpdate: (() => void) | undefined;
+  let onConfigWrite: (() => void) | undefined;
+  let onStateUpdate: ((value: FixtureStateRecord | undefined) => void) | undefined;
+  const workspaceState = { get: <T,>(key: string) => stored.get(key) as T | undefined, update: async (key: string, value: unknown) => {
+    const record = value as FixtureStateRecord | undefined;
+    onStateUpdate?.(record);
     if (rejectNextStateUpdate) { rejectNextStateUpdate = false; throw new Error("workspace state write failed"); }
-    stored.set(key, value);
+    stored.set(key, record);
   } };
-  const config = {
+  const config: FixtureConfig = {
     get: (_key, fallback) => values["analysis.stubPath"] ?? fallback,
     inspect: () => ({ defaultValue: "./typings", [settingLayer]: values["analysis.stubPath"] }),
     async update(key, value, target) {
@@ -50,7 +92,7 @@ async function fixture(t, setting, dirty = false, settingLayer = "workspaceFolde
   };
   const vscode = { ConfigurationTarget: { WorkspaceFolder: 2 }, workspace: {
     isTrusted: true, workspaceFile: null,
-    textDocuments: dirty ? [{ uri: { scheme: "file", fsPath: settingsPath }, isDirty: true }] : [],
+    textDocuments: (dirty ? [{ uri: { scheme: "file", fsPath: settingsPath }, isDirty: true }] : []) as FixtureDocument[],
     getConfiguration: () => config,
   } };
   const folder = { uri: { scheme: "file", fsPath: workspace } };
@@ -58,25 +100,25 @@ async function fixture(t, setting, dirty = false, settingLayer = "workspaceFolde
   return { workspace, settings, settingsPath, vscode, folder, values, updates, workspaceState,
     rejectNextUpdate() { rejectNextUpdate = true; },
     rejectNextStateUpdate() { rejectNextStateUpdate = true; },
-    delayNextUpdate() { let release; const promise = new Promise(resolve => { release = resolve; }); delayedUpdate = { promise }; return release; },
-    delayNextUpdateAfterWrite() { let release; const promise = new Promise(resolve => { release = resolve; }); delayedAfterWrite = { promise }; return release; },
-    onConfigUpdate(callback) { onConfigUpdate = callback; },
-    onConfigWrite(callback) { onConfigWrite = callback; },
-    onStateUpdate(callback) { onStateUpdate = callback; },
+    delayNextUpdate() { let release!: () => void; const promise = new Promise<void>(resolve => { release = resolve; }); delayedUpdate = { promise }; return release; },
+    delayNextUpdateAfterWrite() { let release!: () => void; const promise = new Promise<void>(resolve => { release = resolve; }); delayedAfterWrite = { promise }; return release; },
+    onConfigUpdate(callback: () => void) { onConfigUpdate = callback; },
+    onConfigWrite(callback: () => void) { onConfigWrite = callback; },
+    onStateUpdate(callback: (value: FixtureStateRecord | undefined) => void) { onStateUpdate = callback; },
     stored };
 }
 
-async function ownGeneration(managed, verification) {
+async function ownGeneration(managed: Manager, verification: FixtureVerification) {
   verification.manifestFingerprint ??= "a".repeat(64);
   assert.equal(await managed.recordGeneration(verification.directory, verification.manifestFingerprint), true);
 }
 
 test("a queued managed-state clear checks the record after earlier writes settle", async () => {
-  const values = new Map([["selection", "owned"]]);
-  let entered, release;
-  const started = new Promise(resolve => { entered = resolve; });
-  const held = new Promise(resolve => { release = resolve; });
-  const state = { get: key => values.get(key), async update(key, value) {
+  const values = new Map<string, unknown>([["selection", "owned"]]);
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const state = { get: <T,>(key: string) => values.get(key) as T | undefined, async update(key: string, value: unknown) {
     if (value === "foreign") { entered(); await held; }
     values.set(key, value);
   } };
@@ -96,10 +138,10 @@ test("only a custom configuration adapter receives the final synchronous generat
   const config = f.vscode.workspace.getConfiguration();
   const update = config.update.bind(config);
   let current = true;
-  let finalGuard;
+  let finalGuard: (() => boolean) | undefined;
   config.update = async (key, value, target, guard) => {
     finalGuard = guard;
-    await new Promise(resolve => setImmediate(resolve));
+    await new Promise<void>(resolve => setImmediate(resolve));
     current = false;
     if (guard && !guard()) throw new Error("custom configuration became stale before commit");
     return update(key, value, target);
@@ -107,24 +149,24 @@ test("only a custom configuration adapter receives the final synchronous generat
   const managed = await createManagedStubPath(f.vscode, f.folder, f.workspaceState, { config });
   const generation = path.join(managed.root, "generations", "g-1-00000000-0000-0000-0000-000000000000");
   await fs.mkdir(generation, { recursive: true });
-  const verified = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2, id: path.basename(generation), artifactFingerprint: "a" }, verify() { return this; } };
+  const verified: FixtureVerification = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2, id: path.basename(generation), artifactFingerprint: "a" }, verify() { return this; } };
   await ownGeneration(managed, verified);
-  await assert.rejects(managed.selectGeneration(generation, () => current, verified), /custom configuration became stale/);
+  await assert.rejects(selectGeneration(managed, generation, () => current, verified), /custom configuration became stale/);
   assert.equal(typeof finalGuard, "function");
   assert.equal(f.values["analysis.stubPath"], undefined);
   assert.equal(f.updates.length, 0, "stale generations are never temporarily committed");
 });
 
-for (const layer of ["workspaceValue", "globalValue"]) {
+for (const layer of ["workspaceValue", "globalValue"] as const) {
   test(`managed-root initialization does not absorb ${layer} changes during its ownership write`, async t => {
     const f = await fixture(t, undefined);
     const config = f.vscode.workspace.getConfiguration();
-    const values = {};
+    const values: Partial<Record<SettingLayer, string>> = {};
     config.inspect = () => ({ ...values });
     config.get = (_name, fallback) => values.workspaceFolderValue ?? values.workspaceValue ?? values.globalValue ?? fallback;
-    let entered, release;
-    const started = new Promise(resolve => { entered = resolve; });
-    const gate = new Promise(resolve => { release = resolve; });
+    let entered!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
     const update = f.workspaceState.update;
     f.workspaceState.update = async (key, value) => { await update(key, value); entered(); await gate; };
     const pending = createManagedStubPath(f.vscode, f.folder, f.workspaceState);
@@ -144,19 +186,19 @@ test("fallback routing release drains native selection and removes only its comp
   const managed = await createManagedStubPath(f.vscode, f.folder, f.workspaceState);
   const generation = path.join(managed.root, "generations", "g-1-00000000-0000-0000-0000-000000000000");
   await fs.mkdir(generation, { recursive: true });
-  const verification = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2,
+  const verification: FixtureVerification = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2,
     id: path.basename(generation), artifactFingerprint: "a" }, manifestFingerprint: "b".repeat(64), verify() { return this; } };
   await ownGeneration(managed, verification);
-  let started;
-  const entered = new Promise(resolve => { started = resolve; });
+  let started!: () => void;
+  const entered = new Promise<void>(resolve => { started = resolve; });
   f.onConfigUpdate(() => started());
   const finishUpdate = f.delayNextUpdate();
-  const selecting = managed.selectGeneration(generation, () => true, verification);
+  const selecting = selectGeneration(managed, generation, () => true, verification);
   await Promise.race([entered, selecting.then(() => assert.fail("native selection should be held"))]);
   let finished = false;
   const releasing = managed.releaseForRouting().then(() => { finished = true; });
   try {
-    await new Promise(resolve => setImmediate(resolve));
+    await new Promise<void>(resolve => setImmediate(resolve));
     assert.equal(finished, false);
     assert.equal(f.updates.length, 1);
   } finally { finishUpdate(); }
@@ -208,9 +250,9 @@ test("rotates only the extension-owned setting and restores ownership across act
   await fs.mkdir(generations);
   const generation = path.join(generations, "g-1-00000000-0000-0000-0000-000000000000");
   await fs.mkdir(generation);
-  const verified = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2, id: path.basename(generation), artifactFingerprint: "a" }, verify() { return this; } };
+  const verified: FixtureVerification = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2, id: path.basename(generation), artifactFingerprint: "a" }, verify() { return this; } };
   await ownGeneration(first, verified);
-  assert.equal(await first.selectGeneration(generation, () => true, verified), true);
+  assert.equal(await selectGeneration(first, generation, () => true, verified), true);
   assert.equal(f.values["analysis.stubPath"], ".graphql-desk/typings/generations/g-1-00000000-0000-0000-0000-000000000000");
   const restarted = await createManagedStubPath(f.vscode, f.folder, f.workspaceState);
   assert.equal(restarted.ownsSetting, true);
@@ -221,7 +263,7 @@ test("rotates only the extension-owned setting and restores ownership across act
   const userManager = await createManagedStubPath(custom.vscode, custom.folder, custom.workspaceState);
   assert.equal(userManager.ownsSetting, false);
   const customPath = custom.values["analysis.stubPath"];
-  assert.equal(await userManager.selectGeneration(generation, () => true, verified), false);
+  assert.equal(await selectGeneration(userManager, generation, () => true, verified), false);
   assert.equal(custom.values["analysis.stubPath"], customPath);
 });
 
@@ -232,15 +274,15 @@ test("setting-change checks wait for selection and retain an intervening user ov
   await fs.mkdir(generations);
   const generation = path.join(generations, "g-1-00000000-0000-0000-0000-000000000000");
   await fs.mkdir(generation);
-  const verified = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2,
+  const verified: FixtureVerification = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2,
     id: path.basename(generation), artifactFingerprint: "a" }, verify() { return this; } };
   await ownGeneration(managed, verified);
   const releaseUpdate = f.delayNextUpdateAfterWrite();
-  let writeFinished;
-  const written = new Promise(resolve => { writeFinished = resolve; });
+  let writeFinished!: () => void;
+  const written = new Promise<void>(resolve => { writeFinished = resolve; });
   f.onConfigWrite(writeFinished);
 
-  const selecting = managed.selectGeneration(generation, () => true, verified);
+  const selecting = selectGeneration(managed, generation, () => true, verified);
   await written;
   const settled = managed.waitForGenerationSelection();
   f.values["analysis.stubPath"] = "user-stubs";
@@ -261,20 +303,20 @@ test("ownership inspection waits for an in-flight selection rollback", async t =
   const managed = await createManagedStubPath(f.vscode, f.folder, f.workspaceState);
   const directory = path.join(managed.root, "generations", "g-1-00000000-0000-0000-0000-000000000000");
   await fs.mkdir(directory, { recursive: true });
-  const verified = { directory, manifest: { owner: "graphql-desk-analysis-generation", format: 2,
+  const verified: FixtureVerification = { directory, manifest: { owner: "graphql-desk-analysis-generation", format: 2,
     id: path.basename(directory), artifactFingerprint: "a" }, verify() { return this; } };
   await ownGeneration(managed, verified);
   let current = true;
-  let selected;
-  const written = new Promise(resolve => { selected = resolve; });
+  let selected!: () => void;
+  const written = new Promise<void>(resolve => { selected = resolve; });
   f.onConfigWrite(selected);
   const finishSelection = f.delayNextUpdateAfterWrite();
-  const selecting = managed.selectGeneration(directory, () => current, verified);
+  const selecting = selectGeneration(managed, directory, () => current, verified);
   await written;
   current = false;
   const finishRollback = f.delayNextUpdate();
-  let rollingBack;
-  const rollback = new Promise(resolve => { rollingBack = resolve; });
+  let rollingBack!: () => void;
+  const rollback = new Promise<void>(resolve => { rollingBack = resolve; });
   f.onConfigUpdate(rollingBack);
   finishSelection();
   await rollback;
@@ -295,15 +337,15 @@ test("shutdown preserves the completed generation when its setting update is in 
   const managed = await createManagedStubPath(f.vscode, f.folder, f.workspaceState);
   const directory = path.join(managed.root, "generations", "g-1-00000000-0000-0000-0000-000000000000");
   await fs.mkdir(directory, { recursive: true });
-  const verified = { directory, manifest: { owner: "graphql-desk-analysis-generation", format: 2,
+  const verified: FixtureVerification = { directory, manifest: { owner: "graphql-desk-analysis-generation", format: 2,
     id: path.basename(directory), artifactFingerprint: "a" }, verify() { return this; } };
   await ownGeneration(managed, verified);
   const finishUpdate = f.delayNextUpdateAfterWrite();
-  let selected;
-  const written = new Promise(resolve => { selected = resolve; });
+  let selected!: () => void;
+  const written = new Promise<void>(resolve => { selected = resolve; });
   f.onConfigWrite(selected);
   let cancelled = false;
-  const selecting = managed.selectGeneration(directory, () => !cancelled, verified);
+  const selecting = selectGeneration(managed, directory, () => !cancelled, verified);
   await written;
   const shutdown = drainPublications(new Set([selecting]), () => { cancelled = true; });
   await Promise.resolve();
@@ -312,7 +354,7 @@ test("shutdown preserves the completed generation when its setting update is in 
   await shutdown;
   assert.equal(await selecting, true);
   assert.equal(cancelled, true);
-  assert.equal(path.resolve(f.workspace, f.values["analysis.stubPath"]), directory);
+  assert.equal(path.resolve(f.workspace, f.values["analysis.stubPath"]!), directory);
   assert.equal(JSON.parse(await fs.readFile(f.settingsPath, "utf8"))["analysis.stubPath"], managed.selectedSetting);
 });
 
@@ -327,9 +369,9 @@ test("recovers the reserved managed root after workspace state is lost", async t
     owner: "graphql-desk-analysis-generation", format: 2, id: path.basename(generation), sequence: 1,
     files: [], operationManifest: [], inputFingerprint: "b".repeat(64), artifactFingerprint: "a".repeat(64),
   }));
-  const verified = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2, id: path.basename(generation) }, verify() { return this; } };
+  const verified: FixtureVerification = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2, id: path.basename(generation) }, verify() { return this; } };
   await ownGeneration(first, verified);
-  assert.equal(await first.selectGeneration(generation, () => true, { ...verified, manifestFingerprint: "a".repeat(64) }), true);
+  assert.equal(await selectGeneration(first, generation, () => true, { ...verified, manifestFingerprint: "a".repeat(64) }), true);
   f.stored.clear();
 
   const restarted = await createManagedStubPath(f.vscode, f.folder, f.workspaceState);
@@ -357,7 +399,7 @@ test("does not claim a global stubPath that resembles a GraphQL Desk generation"
 test("does not infer GraphQL Desk ownership from an incomplete or linked generation", async t => {
   for (const linked of [false, true]) {
     const f = await fixture(t, ".graphql-desk/typings/generations/g-1-00000000-0000-0000-0000-000000000000");
-    const directory = path.resolve(f.workspace, f.values["analysis.stubPath"]);
+    const directory = path.resolve(f.workspace, f.values["analysis.stubPath"]!);
     await fs.mkdir(path.dirname(directory), { recursive: true });
     if (linked) {
       const target = path.join(f.workspace, "foreign");
@@ -385,15 +427,15 @@ test("recovers ownership when activation interrupts a managed stubPath rotation"
   const nextPath = path.join(f.workspace, next);
   await fs.mkdir(previousPath);
   await fs.mkdir(nextPath);
-  const verified = { directory: nextPath, manifest: {
+  const verified: FixtureVerification = { directory: nextPath, manifest: {
     owner: "graphql-desk-analysis-generation", format: 2,
     id: path.basename(nextPath), artifactFingerprint: "a",
   }, verify() { return this; } };
   await ownGeneration(first, verified);
 
   const releaseSettingsWrite = f.delayNextUpdate();
-  const selection = first.selectGeneration(nextPath, () => true, verified);
-  await new Promise(resolve => setImmediate(resolve));
+  const selection = selectGeneration(first, nextPath, () => true, verified);
+  await new Promise<void>(resolve => setImmediate(resolve));
   const pendingOwner = [...f.stored.values()].find(value => value?.pending === true);
   assert.deepEqual(pendingOwner, {
     base: ".graphql-desk/typings", current: next,
@@ -427,9 +469,9 @@ test("recognizes owned stubPath when VS Code stores a single-folder setting at w
   await fs.mkdir(generations);
   const generation = path.join(generations, "g-1-00000000-0000-0000-0000-000000000000");
   await fs.mkdir(generation);
-  const verified = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2, id: path.basename(generation), artifactFingerprint: "a" }, verify() { return this; } };
+  const verified: FixtureVerification = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2, id: path.basename(generation), artifactFingerprint: "a" }, verify() { return this; } };
   await ownGeneration(managed, verified);
-  assert.equal(await managed.selectGeneration(generation, () => true, verified), true);
+  assert.equal(await selectGeneration(managed, generation, () => true, verified), true);
   assert.equal(managed.stillOwnsSetting(), true);
   const restarted = await createManagedStubPath(f.vscode, f.folder, f.workspaceState);
   assert.equal(restarted.ownsSetting, true);
@@ -443,14 +485,14 @@ test("rolls ownership state back when the workspace setting write fails before m
   await fs.mkdir(generations);
   const generation = path.join(generations, "g-1-00000000-0000-0000-0000-000000000000");
   await fs.mkdir(generation);
-  const verified = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2, id: path.basename(generation), artifactFingerprint: "a" }, verify() { return this; } };
+  const verified: FixtureVerification = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2, id: path.basename(generation), artifactFingerprint: "a" }, verify() { return this; } };
   await ownGeneration(managed, verified);
   f.rejectNextUpdate();
-  await assert.rejects(managed.selectGeneration(generation, () => true, verified), /settings write failed/);
+  await assert.rejects(selectGeneration(managed, generation, () => true, verified), /settings write failed/);
   assert.equal(f.values["analysis.stubPath"], undefined);
   assert.equal(managed.selectedSetting, "");
   assert.equal(managed.stillOwnsSetting(), true);
-  assert.ok([...f.stored.values()].some(value => value.current === ""), "persisted ownership must match the unchanged setting");
+  assert.ok([...f.stored.values()].some(value => value!.current === ""), "persisted ownership must match the unchanged setting");
 });
 
 test("restores in-memory ownership when persisting the selected setting fails before mutation", async t => {
@@ -460,14 +502,14 @@ test("restores in-memory ownership when persisting the selected setting fails be
   await fs.mkdir(generations);
   const generation = path.join(generations, "g-1-00000000-0000-0000-0000-000000000000");
   await fs.mkdir(generation);
-  const verified = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2, id: path.basename(generation), artifactFingerprint: "a" }, verify() { return this; } };
+  const verified: FixtureVerification = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2, id: path.basename(generation), artifactFingerprint: "a" }, verify() { return this; } };
   await ownGeneration(managed, verified);
   f.rejectNextStateUpdate();
-  await assert.rejects(managed.selectGeneration(generation, () => true, verified), /workspace state write failed/);
+  await assert.rejects(selectGeneration(managed, generation, () => true, verified), /workspace state write failed/);
   assert.equal(f.values["analysis.stubPath"], undefined);
   assert.equal(managed.selectedSetting, "");
   assert.equal(managed.stillOwnsSetting(), true);
-  assert.ok([...f.stored.values()].some(value => value.current === ""), "the previous ownership record remains authoritative");
+  assert.ok([...f.stored.values()].some(value => value!.current === ""), "the previous ownership record remains authoritative");
 });
 
 test("serializes overlapping generation selection so the latest edit wins", async t => {
@@ -479,18 +521,18 @@ test("serializes overlapping generation selection so the latest edit wins", asyn
   const second = path.join(generations, "g-2-00000000-0000-0000-0000-000000000000");
   await fs.mkdir(first);
   await fs.mkdir(second);
-  const verified = directory => ({ directory, manifest: { owner: "graphql-desk-analysis-generation", format: 2, id: path.basename(directory), artifactFingerprint: "a" }, verify() { return this; } });
+  const verified = (directory: string): FixtureVerification => ({ directory, manifest: { owner: "graphql-desk-analysis-generation", format: 2, id: path.basename(directory), artifactFingerprint: "a" }, verify() { return this; } });
   const firstVerification = verified(first);
   const secondVerification = verified(second);
   await ownGeneration(managed, firstVerification);
   await ownGeneration(managed, secondVerification);
   let firstIsCurrent = true;
   const releaseFirstWrite = f.delayNextUpdate();
-  const oldSelection = managed.selectGeneration(first, () => firstIsCurrent, firstVerification);
-  await new Promise(resolve => setImmediate(resolve));
+  const oldSelection = selectGeneration(managed, first, () => firstIsCurrent, firstVerification);
+  await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(f.updates.length, 1, "the first update is waiting on the simulated slow settings write");
   firstIsCurrent = false;
-  const latestSelection = managed.selectGeneration(second, () => true, secondVerification);
+  const latestSelection = selectGeneration(managed, second, () => true, secondVerification);
   releaseFirstWrite();
   assert.equal(await oldSelection, false);
   assert.equal(await latestSelection, true);
@@ -505,19 +547,19 @@ test("waits for generation rotation before recording staging ownership", async t
   await fs.mkdir(generations);
   const generation = path.join(generations, "g-1-00000000-0000-0000-0000-000000000000");
   await fs.mkdir(generation);
-  const verified = { directory: generation, manifest: {
+  const verified: FixtureVerification = { directory: generation, manifest: {
     owner: "graphql-desk-analysis-generation", format: 2, id: path.basename(generation), artifactFingerprint: "a",
   }, verify() { return this; } };
   await ownGeneration(managed, verified);
 
   const releaseSettingsWrite = f.delayNextUpdate();
-  const selection = managed.selectGeneration(generation, () => true, verified);
-  await new Promise(resolve => setImmediate(resolve));
+  const selection = selectGeneration(managed, generation, () => true, verified);
+  await new Promise<void>(resolve => setImmediate(resolve));
   let stagingSettled = false;
   const staging = managed.recordStaging(generation, "b".repeat(64),
     ".graphql-desk-00000000-0000-0000-0000-000000000001-marker-00000000-0000-0000-0000-000000000002.tmp")
     .then(result => { stagingSettled = true; return result; });
-  await new Promise(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(stagingSettled, false, "staging waits while the configured path is rotating");
 
   releaseSettingsWrite();
@@ -545,7 +587,7 @@ test("serializes staging ownership and release cleanup across managers", async t
   const stagingStateKey = managedStateKeys(f.workspace).stagingStateKey;
   const update = f.workspaceState.update;
   f.workspaceState.update = async (key, value) => {
-    if (key === stagingStateKey) await new Promise(resolve => setImmediate(resolve));
+    if (key === stagingStateKey) await new Promise<void>(resolve => setImmediate(resolve));
     return update(key, value);
   };
   const generations = path.join(first.root, "generations");
@@ -579,20 +621,20 @@ test("a stale first generation rollback leaves an originally absent stubPath uns
   await fs.mkdir(generations);
   const generation = path.join(generations, "g-1-00000000-0000-0000-0000-000000000000");
   await fs.mkdir(generation);
-  const verified = { directory: generation, manifest: {
+  const verified: FixtureVerification = { directory: generation, manifest: {
     owner: "graphql-desk-analysis-generation", format: 2, id: path.basename(generation), artifactFingerprint: "a",
   }, verify() { return this; } };
   await ownGeneration(managed, verified);
   let currentChecks = 0;
 
-  assert.equal(await managed.selectGeneration(generation, () => ++currentChecks === 1, verified), false);
+  assert.equal(await selectGeneration(managed, generation, () => ++currentChecks === 1, verified), false);
   assert.equal(f.values["analysis.stubPath"], undefined);
   assert.equal(Object.hasOwn(JSON.parse(await fs.readFile(f.settingsPath, "utf8")), "analysis.stubPath"), false,
     "rollback must remove its override instead of writing an empty value");
   assert.deepEqual(f.updates.map(([, value]) => value), [
     ".graphql-desk/typings/generations/g-1-00000000-0000-0000-0000-000000000000", undefined,
   ]);
-  assert.ok([...f.stored.values()].some(value => value.current === "" && value.currentPresent === false),
+  assert.ok([...f.stored.values()].some(value => value!.current === "" && value!.currentPresent === false),
     "persisted ownership records that the prior setting was absent");
 });
 
@@ -611,7 +653,7 @@ test("revalidates generation bytes immediately before selecting stubPath", async
   f.onStateUpdate(value => {
     if (value?.current === targetSetting) fsSync.writeFileSync(artifact, "changed during state update");
   });
-  const verified = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2, id: path.basename(generation), artifactFingerprint: "a" },
+  const verified: FixtureVerification = { directory: generation, manifest: { owner: "graphql-desk-analysis-generation", format: 2, id: path.basename(generation), artifactFingerprint: "a" },
     verify() {
       const current = fsSync.readFileSync(artifact);
       if (createHash("sha256").update(current).digest("hex") !== fingerprint) throw new Error("generation changed");
@@ -619,7 +661,7 @@ test("revalidates generation bytes immediately before selecting stubPath", async
     } };
   verified.manifestFingerprint = "b".repeat(64);
   await ownGeneration(managed, verified);
-  await assert.rejects(managed.selectGeneration(generation, () => true, verified), /generation changed/);
+  await assert.rejects(selectGeneration(managed, generation, () => true, verified), /generation changed/);
   assert.equal(f.values["analysis.stubPath"], undefined);
   assert.equal(managed.selectedSetting, "");
   assert.equal(f.updates.length, 0, "Pylance is not pointed at a generation that changed during ownership persistence");

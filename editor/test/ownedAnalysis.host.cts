@@ -1,11 +1,13 @@
-"use strict";
-const assert = require("node:assert/strict");
-const fs = require("node:fs/promises");
-const path = require("node:path");
-const vscode = require("vscode");
-const { createOwnedAnalysisStub } = require("../src/ownedAnalysisStub");
+import assert = require("node:assert/strict");
+import fs = require("node:fs/promises");
+import path = require("node:path");
+import vscode = require("vscode");
+import ownedAnalysisStub = require("../src/ownedAnalysisStub");
+import { hoverText, requiredEnv, type HostResult } from "./recoveryHost.cjs";
 
-async function until(check, label, milliseconds = 20000) {
+const { createOwnedAnalysisStub } = ownedAnalysisStub;
+
+async function until(check: () => boolean | Promise<boolean>, label: string, milliseconds = 20000) {
   const deadline = Date.now() + milliseconds;
   while (Date.now() < deadline) {
     if (await check()) return true;
@@ -15,23 +17,23 @@ async function until(check, label, milliseconds = 20000) {
   return false;
 }
 
-exports.run = async () => {
-  const results = { host: vscode.version, disk: {}, pylance: {}, lifecycle: {} };
-  const workspace = process.env.GRAPHQL_DESK_TEST_WORKSPACE;
-  const root = process.env.GRAPHQL_DESK_STUB_ROOT;
+export async function run() {
+  const results: HostResult & { disk: Record<string, boolean>; pylance: Record<string, unknown> } =
+    { host: vscode.version, disk: {}, pylance: {}, lifecycle: {} };
+  const workspace = requiredEnv("GRAPHQL_DESK_TEST_WORKSPACE");
+  const root = requiredEnv("GRAPHQL_DESK_STUB_ROOT");
   const savedUri = vscode.Uri.file(path.join(workspace, "generated.pyi"));
   const consumerUri = vscode.Uri.file(path.join(workspace, "consumer.py"));
   const names = ["generated.pyi", "generated.py", "consumer.py", "user.py", ".vscode/settings.json"];
-  const snapshot = new Map(await Promise.all(names.map(async name => [name, await fs.readFile(path.join(workspace, name))])));
+  const snapshot = new Map(await Promise.all(names.map(async name => [name, await fs.readFile(path.join(workspace, name))] as const)));
   async function unchangedProject() {
     for (const [name, bytes] of snapshot) assert.deepEqual(await fs.readFile(path.join(workspace, name)), bytes, name);
   }
   const original = await fs.readFile(savedUri.fsPath, "utf8");
   const nullable = original.replace("selected: str", "selected: str | None");
-  let handle;
   try {
     assert.equal(vscode.workspace.isTrusted, true);
-    handle = createOwnedAnalysisStub(vscode, workspace, root, "generated", original);
+    const handle = createOwnedAnalysisStub(vscode, workspace, root, "generated", original);
     const initialBytes = await fs.readFile(handle.uri.fsPath);
     results.disk.seededBeforeActivation = true;
     assert.throws(() => createOwnedAnalysisStub(vscode, workspace, root, "generated", original), /EEXIST/);
@@ -45,15 +47,13 @@ exports.run = async () => {
     }
     const consumer = await vscode.workspace.openTextDocument(consumerUri);
     await vscode.window.showTextDocument(consumer, { preview: false });
-    const hover = async () => {
-      const items = await vscode.commands.executeCommand("vscode.executeHoverProvider", consumerUri, new vscode.Position(2, 2)) || [];
-      return items.flatMap(item => item.contents.map(c => typeof c === "string" ? c : c.value)).join("\n");
-    };
+    const hover = () => hoverText(consumerUri, new vscode.Position(2, 2));
     const errors = () => vscode.languages.getDiagnostics(consumerUri).filter(d => d.range.start.line === 3 && d.severity === vscode.DiagnosticSeverity.Error);
     assert.ok(await until(async () => (await hover()).includes("selected: str") && !errors().length, "saved baseline", 30000));
     results.pylance.savedBaseline = await hover();
-    const definitions = await vscode.commands.executeCommand("vscode.executeDefinitionProvider", consumerUri, new vscode.Position(0, 9)) || [];
-    results.pylance.baselineDefinitions = definitions.map(d => (d.targetUri || d.uri).toString());
+    const definitions = await vscode.commands.executeCommand<(vscode.Location | vscode.LocationLink)[]>(
+      "vscode.executeDefinitionProvider", consumerUri, new vscode.Position(0, 9)) || [];
+    results.pylance.baselineDefinitions = definitions.map(d => ("targetUri" in d ? d.targetUri : d.uri).toString());
     await unchangedProject();
     let current = 1;
     assert.equal(await handle.publish(nullable, () => current === 0), false);
@@ -136,11 +136,11 @@ exports.run = async () => {
     results.lifecycle.associatedUntitledPreserved = true;
     results.outcome = results.pylance.consumerUpdated && results.pylance.repaired && results.pylance.beforeCleanupNullable && results.pylance.cleanupRestored ? "bounded-owned-analysis-observed" : "blocked-no-complete-consumer-refresh";
   } catch (error) {
-    results.error = String(error.stack || error);
+    results.error = String(error instanceof Error ? error.stack || error : error);
     results.outcome = "harness-or-ownership-failure";
     throw error;
   } finally {
-    await fs.writeFile(process.env.GRAPHQL_DESK_RESULT_PATH, JSON.stringify(results, null, 2));
+    await fs.writeFile(requiredEnv("GRAPHQL_DESK_RESULT_PATH"), JSON.stringify(results, null, 2));
     console.log(`GRAPHQL_DESK_OWNED_ANALYSIS ${JSON.stringify(results)}`);
   }
-};
+}

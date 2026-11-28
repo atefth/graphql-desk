@@ -1,24 +1,183 @@
-"use strict";
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const fs = require("node:fs/promises");
-const { realpathSync, writeFileSync } = require("node:fs");
-const path = require("node:path");
-const os = require("node:os");
-const { createHash } = require("node:crypto");
-const http = require("node:http");
-const { pathToFileURL, fileURLToPath } = require("node:url");
-const { buildSchema, introspectionFromSchema } = require("graphql");
-const { createAnalysisController } = require("../src/analysisController");
-const { createAnalysisWorker } = require("../src/analysisWorker");
-const { acknowledgePendingConfigWrite, stateKey: projectConfigStateKey } = require("../src/projectPyrightConfig");
-const { createLanguageFeatures } = require("../src/languageFeatures");
-const { createHighlighting } = require("../src/highlighting");
-const { createOwnedAnalysisArtifacts, renderOwnedAnalysisArtifact } = require("../src/ownedAnalysisArtifacts");
+import test = require("node:test");
+import assert = require("node:assert/strict");
+import fs = require("node:fs/promises");
+import fsSync = require("node:fs");
+const { realpathSync, writeFileSync } = fsSync;
+import path = require("node:path");
+import os = require("node:os");
+import http = require("node:http");
+import { createHash } from "node:crypto";
+import { pathToFileURL, fileURLToPath } from "node:url";
+import { buildSchema, introspectionFromSchema } from "graphql";
+import controllerModule = require("../src/analysisController");
+import workerModule = require("../src/analysisWorker");
+import projectConfig = require("../src/projectPyrightConfig");
+import language = require("../src/languageFeatures");
+import highlighting = require("../src/highlighting");
+import ownedArtifacts = require("../src/ownedAnalysisArtifacts");
+const { stateKey: projectConfigStateKey } = projectConfig;
+const { renderOwnedAnalysisArtifact } = ownedArtifacts;
+
+type RealController = ReturnType<typeof controllerModule.createAnalysisController>;
+type Host = Parameters<typeof controllerModule.createAnalysisController>[0];
+type Options = NonNullable<Parameters<typeof controllerModule.createAnalysisController>[1]>;
+type WorkerOptions = Parameters<NonNullable<Options["workerFactory"]>>[0];
+type RealWorker = ReturnType<NonNullable<Options["workerFactory"]>>;
+type WorkerCall = Parameters<RealWorker["request"]>;
+type WorkerMessage = WorkerCall[0] & {
+  temporary: string;
+  text: string;
+  action: string;
+  schema_name: string;
+  environment: Record<string, string>;
+  credential_revision: string;
+  candidates: string[];
+  documents: { path: string; id: string; version: number; is_dirty: boolean }[];
+  buffers: { path: string; version: number; text: string; is_dirty: boolean }[];
+};
+type WorkerReply = Record<string, unknown> & {
+  status?: string;
+  request?: { schemas?: unknown[] };
+  unavailable_schemas?: unknown[];
+  remote_schemas: { project: string }[];
+};
+type Worker = {
+  request(message: WorkerMessage, settings?: WorkerCall[1]): Promise<unknown>;
+  invalidate(): void;
+  dispose(): void;
+};
+type FixtureUri = { scheme: string; fsPath: string; toString(): string };
+type FixtureFolder = { uri: FixtureUri };
+type FixtureDocument = { uri: FixtureUri; version: number; text: string; languageId: string; isDirty: boolean; getText(): string };
+type FixtureChange = Partial<FixtureDocument> & {
+  document?: Pick<FixtureDocument, "uri"> & Partial<FixtureDocument>;
+  affectsConfiguration?(name: string): boolean;
+  contentChanges?: { rangeOffset: number; rangeLength: number; text?: string }[];
+  added?: FixtureFolder[];
+  removed?: FixtureFolder[];
+};
+type Environment = { id: string; path: string };
+type ResolvedEnvironment = { executable?: { uri?: Pick<FixtureUri, "scheme" | "fsPath"> } };
+type EnvironmentChange = { path: string; resource?: FixtureUri | FixtureFolder };
+type PythonApi = { environments: {
+  getActiveEnvironmentPath(resource: FixtureUri): Environment | undefined;
+  resolveEnvironment(record: Environment): Promise<ResolvedEnvironment | undefined>;
+  onDidChangeActiveEnvironmentPath(listener: (change: EnvironmentChange) => void): { dispose(): void };
+} };
+type Pattern = { base: FixtureFolder; pattern: string };
+type FixtureWindow = {
+  activeTextEditor?: { document: FixtureDocument };
+  showQuickPick<T>(items: readonly T[]): Promise<T | undefined>;
+  showWarningMessage?(message: string, options: { modal?: boolean }, confirm: string): Promise<string>;
+  withProgress?<T>(options: { cancellable?: boolean }, action: (progress: object, token: FixtureCancellation) => Promise<T>): Promise<T>;
+};
+type FixtureHost = {
+  Uri: typeof Uri;
+  workspace: {
+    isTrusted: boolean;
+    workspaceFolders: FixtureFolder[];
+    textDocuments: FixtureDocument[];
+    getWorkspaceFolder(value: FixtureUri): FixtureFolder | undefined;
+    getConfiguration(section: string, folder: FixtureUri): {
+      get(name: string, fallback?: unknown): unknown;
+      inspect?(name: string): { workspaceValue?: string } | undefined;
+    };
+    findFiles(pattern: Pattern, exclude: null): Promise<FixtureUri[]>;
+  };
+  RelativePattern: new (base: FixtureFolder, pattern: string) => Pattern;
+  window: FixtureWindow;
+  extensions?: { getExtension(id: string): { activate(): Promise<PythonApi | undefined> } };
+  ProgressLocation?: { Notification: number };
+};
+type FixtureCancellation = { isCancellationRequested: boolean; onCancellationRequested?: ReturnType<typeof event<unknown>>["subscribe"] };
+type Analysis = NonNullable<Awaited<ReturnType<RealController["analyze"]>>>;
+type ArtifactFile = { relative_path: string; text: string };
+type Artifacts = NonNullable<Awaited<ReturnType<RealController["artifacts"]>>> &
+  { id: string; ok: boolean; isCurrent(): boolean; projects: { files: ArtifactFile[] }[] };
+type Doctor = NonNullable<Awaited<ReturnType<RealController["doctor"]>>> & {
+  id: string;
+  report: { runtime: { python_version: string; executable: string }; checks: { name: string; status: string }[] };
+};
+type Quarantine = { ok: boolean };
+type Controller = Omit<RealController, "snapshot" | "analyze" | "artifacts" | "doctor" | "isCurrent" | "refresh" |
+  "editPyrightConfig" | "configFile" | "resetConfigWorkspace" | "quarantine" | "trackOwnedProjectConfigWrite"> & {
+  snapshot(document: FixtureDocument): ReturnType<RealController["snapshot"]>;
+  analyze(snapshot: Parameters<RealController["analyze"]>[0], token?: FixtureCancellation): ReturnType<RealController["analyze"]>;
+  artifacts(snapshot: Parameters<RealController["artifacts"]>[0], token?: FixtureCancellation, skip?: Parameters<RealController["artifacts"]>[2]): Promise<Artifacts | null>;
+  doctor(snapshot: Parameters<RealController["doctor"]>[0]): Promise<Doctor | null>;
+  isCurrent(analysis: Analysis | null, snapshot: Parameters<RealController["isCurrent"]>[1], token?: FixtureCancellation): ReturnType<RealController["isCurrent"]>;
+  refresh(token?: FixtureCancellation): ReturnType<RealController["refresh"]>;
+  editPyrightConfig(folder: FixtureFolder, ...args: Tail<Parameters<RealController["editPyrightConfig"]>>): ReturnType<RealController["editPyrightConfig"]>;
+  configFile(folder: FixtureFolder, ...args: Tail<Parameters<RealController["configFile"]>>): ReturnType<RealController["configFile"]>;
+  resetConfigWorkspace(folder: FixtureFolder): ReturnType<RealController["resetConfigWorkspace"]>;
+  quarantine(request: Parameters<RealController["quarantine"]>[0]): Promise<Quarantine | null>;
+  trackOwnedProjectConfigWrite(file: string, hash: string | null, options: Parameters<RealController["trackOwnedProjectConfigWrite"]>[2]): boolean;
+};
+type Tail<T> = T extends [unknown, ...infer Rest] ? Rest : never;
+type Diagnostic = { uri: string; version: number; code: string; message: string; range: { start: { line: number; character: number }; end: { line: number; character: number } } };
+
+// Adapt the partial VS Code host and deliberately invalid worker replies at their injection seam.
+function createAnalysisController(host: FixtureHost, options?: Omit<Options, "workerFactory"> & {
+  workerFactory?(options: WorkerOptions): Worker;
+}) {
+  return controllerModule.createAnalysisController(host as unknown as Host, options as Options) as unknown as Controller;
+}
+function createAnalysisWorker(options: WorkerOptions) {
+  const worker = workerModule.createAnalysisWorker(options);
+  return worker as unknown as Omit<Worker, "request"> & {
+    request(message: WorkerMessage, settings?: WorkerCall[1]): Promise<WorkerReply>;
+  };
+}
+function createLanguageFeatures(options: Pick<Controller, "analyze" | "isCurrent" | "isTrusted" | "clientDirectives" | "mapSnapshot">) {
+  return language.createLanguageFeatures(options as unknown as Parameters<typeof language.createLanguageFeatures>[0]);
+}
+function createHighlighting(options: Pick<Controller, "analyze" | "isCurrent" | "isTrusted" | "mapSnapshot">) {
+  return highlighting.createHighlighting(options as unknown as Parameters<typeof highlighting.createHighlighting>[0]);
+}
+function createOwnedAnalysisArtifacts(host: FixtureHost, ...args: Tail<Parameters<typeof ownedArtifacts.createOwnedAnalysisArtifacts>>) {
+  return ownedArtifacts.createOwnedAnalysisArtifacts(host as unknown as Parameters<typeof ownedArtifacts.createOwnedAnalysisArtifacts>[0], ...args);
+}
+function required<T>(value: T | null | undefined): T {
+  assert.ok(value !== undefined && value !== null);
+  return value;
+}
+function listen(server: http.Server) {
+  return new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+}
+function localPort(server: http.Server) {
+  const address = required(server.address());
+  assert.ok(typeof address !== "string");
+  return address.port;
+}
+type Change = Parameters<NonNullable<Options["changed"]>>;
+type PollListener = (current?: Pick<fsSync.BigIntStats, "nlink">, previous?: Pick<fsSync.BigIntStats, "nlink">) => void;
+type PollOptions = { persistent: boolean; bigint: true; interval?: number };
+type FileRead = (filename: string, ...args: unknown[]) => Buffer | string;
+// These spies capture the narrower overloads the controller actually calls.
+const watchApi = fsSync as unknown as {
+  watchFile(filename: string, options: PollOptions, listener: PollListener): unknown;
+  unwatchFile(filename: string, listener: PollListener): void;
+  lstatSync(filename: string): fsSync.Stats;
+  readFileSync: FileRead;
+  realpathSync: { native(value: string): string };
+};
+function capturedValue<T>(value: T): { value: T; error?: never } { return { value }; }
+function capturedReply<T>(reply: T): { reply: T; error?: never } { return { reply }; }
+function capturedError(error: unknown): { error: Error; value?: never; reply?: never } {
+  assert.ok(error instanceof Error);
+  return { error };
+}
+function acknowledgePendingConfigWrite(host: FixtureHost, folder: FixtureFolder,
+  state: { get(name: string): unknown; update(name: string, value: unknown): unknown },
+  reset: () => void) {
+  type Args = Parameters<typeof projectConfig.acknowledgePendingConfigWrite>;
+  return projectConfig.acknowledgePendingConfigWrite(host as unknown as Args[0], folder as unknown as Args[1],
+    state as Args[2], reset);
+}
 const python = process.env.GRAPHQL_DESK_PYTHON ?? path.resolve(__dirname, "../../.venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
 const realTimeout = setTimeout;
 
-async function eventually(accept) {
+async function eventually(accept: () => unknown) {
   for (let attempt = 0; attempt < 500; attempt += 1) {
     if (accept()) return;
     await new Promise(resolve => realTimeout(resolve, 10));
@@ -26,9 +185,9 @@ async function eventually(accept) {
   assert.fail("Polling did not settle");
 }
 
-async function configRequestStarted(started, request) {
+async function configRequestStarted(started: Promise<unknown>, request: Promise<{ error?: unknown } | object>) {
   await Promise.race([started, request.then(result => {
-    if (result.error) throw result.error;
+    if ("error" in result && result.error) throw result.error;
     assert.fail("Config request completed before worker dispatch");
   })]);
 }
@@ -42,8 +201,8 @@ test("doctor uses the selected real worker and keeps its health bound to one cap
   assert.ok(observation?.report, "the analyzed worker supplies captured health");
   assert.equal(observation.report.runtime.python_version.split(".").length, 3);
   assert.equal(realpathSync(observation.report.runtime.executable).toLowerCase(), realpathSync(python).toLowerCase());
-  assert.equal(observation.report.checks.find(item => item.name === "configuration").status, "ready");
-  assert.equal(observation.report.checks.find(item => item.name === "live-bridge").status, "unavailable",
+  assert.equal(observation.report.checks.find(item => item.name === "configuration")?.status, "ready");
+  assert.equal(observation.report.checks.find(item => item.name === "live-bridge")?.status, "unavailable",
     "worker health cannot attest to editor publication");
   assert.equal(await observation.isCurrent(), true);
   await fs.writeFile(path.join(fixture.root, "schema.graphql"), "type Query { changed: Int! }");
@@ -55,7 +214,7 @@ test("doctor uses the selected real worker and keeps its health bound to one cap
   assert.equal(await fresh.isCurrent(), true);
 });
 
-for (const ordinary of ["analyze", "artifacts"]) test(`doctor alone never enables polling, while later ${ordinary} and refresh still do`, async t => {
+for (const ordinary of ["analyze", "artifacts"] as const) test(`doctor alone never enables polling, while later ${ordinary} and refresh still do`, async t => {
   const fixture = await setup(t, 'schema="http://127.0.0.1:1/graphql"\nschema_refresh_interval=1\n');
   let refreshes = 0;
   const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
@@ -91,7 +250,7 @@ test("config staging sends a canonical worker path while preserving the caller's
   const fixture = await setup(t);
   const folder = fixture.vscode.workspace.workspaceFolders[0];
   const text = "staged config";
-  const hash = value => createHash("sha256").update(value).digest("hex");
+  const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
   const file = path.join(fixture.root, "pyproject.toml");
   const previousHash = hash(await fs.readFile(file));
   const temporary = `${fixture.root}${path.sep}..${path.sep}${path.basename(fixture.root)}${path.sep}.graphql-desk-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.tmp`;
@@ -101,7 +260,7 @@ test("config staging sends a canonical worker path while preserving the caller's
     invalidate() {}, dispose() {}, async request(message) {
       assert.equal(path.dirname(message.temporary), message.workspace, "Python requires the exact canonical parent");
       await fs.writeFile(message.temporary, text);
-      fixture.watchers.find(item => item.pattern.pattern === "**/*").fire(Uri.file(temporary));
+      required(fixture.watchers.find(item => item.pattern.pattern === "**/*")).fire(Uri.file(temporary));
       return { ok: true, token: "a".repeat(32) };
     },
   }) });
@@ -112,29 +271,38 @@ test("config staging sends a canonical worker path while preserving the caller's
   assert.equal(invalidations, 0);
 });
 
-function uri(value) {
+function uri(value: string) {
   const parsed = new URL(value);
   return { scheme: parsed.protocol.slice(0, -1), fsPath: fileURLToPath(new URL(value.replace(/^untitled:/, "file:"))), toString: () => value };
 }
-const Uri = { file: value => uri(pathToFileURL(value).href), parse: uri };
-function pythonApi(fixture, options = {}) {
+const Uri = { file: (value: string) => uri(pathToFileURL(value).href), parse: uri };
+function pythonApi(fixture: Awaited<ReturnType<typeof setup>>, options: {
+  activate?(api: PythonApi): Promise<PythonApi | undefined>;
+  resolve?(environment: Environment): Promise<ResolvedEnvironment | undefined>;
+} = {}) {
   let selected = { id: "selected", path: path.dirname(path.dirname(python)) };
-  const changes = event();
-  const stats = { activations: 0, resolutions: 0, resources: [], disposed: 0 };
-  const environments = {
+  const changes = event<EnvironmentChange>();
+  const resources: string[] = [];
+  const stats = { activations: 0, resolutions: 0, resources, disposed: 0 };
+  const environments: PythonApi["environments"] = {
     getActiveEnvironmentPath(resource) { stats.resources.push(resource.toString()); return selected; },
     resolveEnvironment(record) { stats.resolutions += 1; assert.deepEqual(record, selected); return options.resolve ? options.resolve(record) : Promise.resolve({ executable: { uri: Uri.file(python) } }); },
     onDidChangeActiveEnvironmentPath(listener) { const handle = changes.subscribe(listener); return { dispose() { stats.disposed += 1; handle.dispose(); } }; },
   };
   const api = { environments };
   fixture.vscode.extensions = { getExtension(id) { assert.equal(id, "ms-python.python"); return { activate() { stats.activations += 1; return options.activate ? options.activate(api) : Promise.resolve(api); } }; } };
-  return { stats, api, changes, set(record) { selected = record; }, select(record, resource = fixture.vscode.workspace.workspaceFolders[0]) { selected = record; changes.fire({ path: record.path, resource }); } };
+  return { stats, api, changes, set(record: Environment) { selected = record; }, select(record: Environment, resource: FixtureUri | FixtureFolder = fixture.vscode.workspace.workspaceFolders[0]) { selected = record; changes.fire({ path: record.path, resource }); } };
 }
-function event() {
-  const listeners = new Set();
-  return { subscribe(listener) { listeners.add(listener); return { dispose: () => listeners.delete(listener) }; }, fire(value) { for (const listener of listeners) listener(value); } };
+function event<T = FixtureChange>() {
+  const listeners = new Set<(value: T) => void>();
+  return { subscribe(listener: (value: T) => void) {
+    listeners.add(listener);
+    return { dispose() { listeners.delete(listener); } };
+  }, fire(...values: undefined extends T ? [T?] : [T]) {
+    for (const listener of listeners) listener(values[0] as T);
+  } };
 }
-async function setup(t, config = 'schema="schema.graphql"\n', { deferCleanup = false } = {}) {
+async function setup(t: test.TestContext, config = 'schema="schema.graphql"\n', { deferCleanup = false } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "graphql-desk-controller-"));
   const cleanup = () => fs.rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 });
   if (!deferCleanup) t.after(cleanup);
@@ -144,26 +312,30 @@ async function setup(t, config = 'schema="schema.graphql"\n', { deferCleanup = f
   await fs.writeFile(path.join(root, "main.py"), source);
   let candidates = [Uri.file(path.join(root, "main.py"))];
   const folder = { uri: Uri.file(root) };
-  const events = {};
-  const watchers = [];
+  const names = ["onDidOpenTextDocument", "onDidChangeTextDocument", "onDidCloseTextDocument", "onDidSaveTextDocument", "onDidChangeConfiguration", "onDidChangeWorkspaceFolders", "onDidGrantWorkspaceTrust"] as const;
+  const events = Object.fromEntries(names.map(name => [name, event<FixtureChange | undefined>()])) as
+    Record<typeof names[number], ReturnType<typeof event<FixtureChange | undefined>>>;
+  const watchers: { pattern: Pattern; disposed: boolean; disposals: number; fire(uri: FixtureUri): void }[] = [];
   let selectedPython = python;
   let selectedStubPath = "";
   const defaultStubPath = "./typings";
   let explicitlyConfiguredStubPath = false;
-  const workspace = { isTrusted: true, workspaceFolders: [folder], textDocuments: [],
+  const workspace: FixtureHost["workspace"] & {
+    createFileSystemWatcher(pattern: Pattern): (typeof watchers)[number];
+  } & Partial<Record<typeof names[number], ReturnType<typeof event<FixtureChange | undefined>>["subscribe"]>> = { isTrusted: true, workspaceFolders: [folder], textDocuments: [],
     getWorkspaceFolder: value => workspace.workspaceFolders.includes(folder) && value.fsPath.toLowerCase().startsWith(root.toLowerCase()) ? folder : undefined,
     getConfiguration: section => ({
       get: (name, fallback) => section === "python" && name === "analysis.stubPath" ? (explicitlyConfiguredStubPath ? selectedStubPath : defaultStubPath) : name === "pythonPath" ? selectedPython : fallback,
       inspect: name => section === "python" && name === "analysis.stubPath" && explicitlyConfiguredStubPath ? { workspaceValue: selectedStubPath } : undefined,
     }),
     findFiles: async (_pattern, exclude) => { assert.equal(exclude, null); return candidates; },
-    createFileSystemWatcher: pattern => { const e = event(); const watcher = { pattern, disposed: false, disposals: 0, onDidChange: e.subscribe, onDidCreate: e.subscribe, onDidDelete: e.subscribe, dispose() { this.disposed = true; this.disposals += 1; }, fire: e.fire }; watchers.push(watcher); return watcher; },
+    createFileSystemWatcher: pattern => { const e = event<FixtureUri>(); const watcher = { pattern, disposed: false, disposals: 0, onDidChange: e.subscribe, onDidCreate: e.subscribe, onDidDelete: e.subscribe, dispose() { this.disposed = true; this.disposals += 1; }, fire: e.fire }; watchers.push(watcher); return watcher; },
   };
-  for (const name of ["onDidOpenTextDocument", "onDidChangeTextDocument", "onDidCloseTextDocument", "onDidSaveTextDocument", "onDidChangeConfiguration", "onDidChangeWorkspaceFolders", "onDidGrantWorkspaceTrust"]) {
-    events[name] = event(); workspace[name] = events[name].subscribe;
-  }
-  const vscode = { Uri, workspace, RelativePattern: class { constructor(base, pattern) { this.base = base; this.pattern = pattern; } }, window: { showQuickPick: async choices => choices[0] } };
-  function document(name, text = source, scheme = "file") {
+  for (const name of names) workspace[name] = events[name].subscribe;
+  const vscode: FixtureHost = { Uri, workspace, RelativePattern: class {
+    constructor(readonly base: FixtureFolder, readonly pattern: string) {}
+  }, window: { showQuickPick: async choices => choices[0] } };
+  function document(name: string, text = source, scheme = "file") {
     const value = { uri: scheme === "file" ? Uri.file(path.join(root, name)) : uri(pathToFileURL(path.join(root, name)).href.replace(/^file:/, "untitled:")),
       version: 1, isDirty: scheme !== "file", languageId: "python", getText: () => value.text, text };
     workspace.textDocuments.push(value);
@@ -171,14 +343,14 @@ async function setup(t, config = 'schema="schema.graphql"\n', { deferCleanup = f
   }
   const main = document("main.py");
   vscode.window.activeTextEditor = { document: main };
-  return { root, vscode, main, document, events, watchers, cleanup, interpreter: value => { selectedPython = value; },
-    stubPath: value => { selectedStubPath = value; explicitlyConfiguredStubPath = true; }, candidates: values => { candidates = values.map(value => Uri.file(path.join(root, value))); } };
+  return { root, vscode, main, document, events, watchers, cleanup, interpreter: (value: string) => { selectedPython = value; },
+    stubPath: (value: string) => { selectedStubPath = value; explicitlyConfiguredStubPath = true; }, candidates: (values: string[]) => { candidates = values.map(value => Uri.file(path.join(root, value))); } };
 }
 
 test("real worker captures unsaved source/config/schema, shares concurrent providers and maps associated untitled identities", async t => {
   const fixture = await setup(t);
   const { vscode, main, document, root } = fixture;
-  const messages = [];
+  const messages: WorkerMessage[] = [];
   const controller = createAnalysisController(vscode, { workerFactory: options => {
     const worker = createAnalysisWorker(options);
     return { ...worker, request(message) { messages.push(message); return worker.request(message); } };
@@ -193,7 +365,7 @@ test("real worker captures unsaved source/config/schema, shares concurrent provi
   assert.ok(first); assert.equal(first, second);
   assert.equal(messages.filter(message => message.op === "analyze").length, 1);
   assert.equal(first.request.schemas[0].text, schema.text);
-  assert.equal(first.request.modules.find(item => item.uri === controller.mapSnapshot(snapshot, first).uri).source, unsaved.text);
+  assert.equal(required(first.request.modules.find(item => item.uri === controller.mapSnapshot(snapshot, first).uri)).source, unsaved.text);
   assert.equal(controller.resolveUri(snapshot.uri).toString(), unsaved.uri.toString());
   assert.equal(await controller.isCurrent(first, snapshot), true);
   assert.deepEqual(controller.clientDirectives(first, first.response.calls[0]), ["local"]);
@@ -219,11 +391,11 @@ test("TOML Pyright ownership maps across the controller, worker protocol and Pyt
 for (const revokeTrust of [false, true]) {
   test(`native config actions serialize without coalescing${revokeTrust ? " and reject a revoked workspace" : ""}`, async t => {
     const fixture = await setup(t);
-    let release;
-    const held = new Promise(resolve => { release = resolve; });
-    let started;
-    const firstStarted = new Promise(resolve => { started = resolve; });
-    const requests = [];
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let started!: () => void;
+    const firstStarted = new Promise<void>(resolve => { started = resolve; });
+    const requests: WorkerMessage[] = [];
     let busy = false;
     const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
       assert.equal(options.configFiles, true);
@@ -243,10 +415,10 @@ for (const revokeTrust of [false, true]) {
     t.after(() => { release(); controller.dispose(); });
     const folder = fixture.vscode.workspace.workspaceFolders[0];
     const first = controller.configFile(folder, "verify", { token: "a".repeat(32) })
-      .then(value => ({ value }), error => ({ error }));
+      .then(capturedValue, capturedError);
     await configRequestStarted(firstStarted, first);
     const second = controller.configFile(folder, "verify", { token: "b".repeat(32) })
-      .then(value => ({ value }), error => ({ error }));
+      .then(capturedValue, capturedError);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(requests.length, 1);
     if (revokeTrust) fixture.vscode.workspace.isTrusted = false;
@@ -256,7 +428,7 @@ for (const revokeTrust of [false, true]) {
       assert.equal(requests.length, 1);
       assert.ok(results.every(result => result.error));
     } else {
-      assert.deepEqual(results.map(result => result.value.token), ["a".repeat(32), "b".repeat(32)]);
+      assert.deepEqual(results.map(result => required(result.value).token), ["a".repeat(32), "b".repeat(32)]);
       assert.equal(requests.length, 2);
     }
   });
@@ -267,12 +439,12 @@ test("source quarantine preserves an active owned config receipt and serializes 
   const folder = fixture.vscode.workspace.workspaceFolders[0];
   const file = path.join(fixture.root, "pyproject.toml");
   const temporary = path.join(fixture.root, ".graphql-desk-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.tmp");
-  const hash = value => createHash("sha256").update(value).digest("hex");
-  let release, started;
-  const held = new Promise(resolve => { release = resolve; });
-  const firstStarted = new Promise(resolve => { started = resolve; });
+  const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
+  let release!: () => void, started!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const firstStarted = new Promise<void>(resolve => { started = resolve; });
   let invalidations = 0, busy = false;
-  const actions = [];
+  const actions: string[] = [];
   const controller = createAnalysisController(fixture.vscode, { workerFactory: () => ({
     invalidate() { invalidations += 1; }, dispose() {}, async request(request) {
       assert.equal(busy, false, "quarantine must wait for the native config phase");
@@ -291,7 +463,7 @@ test("source quarantine preserves an active owned config receipt and serializes 
   assert.equal(controller.trackOwnedProjectConfigWrite(file, hash(text), { phase: "begin", previousHash: expectedHash,
     temporaryPath: temporary }), true);
   const stage = controller.configFile(folder, "stage", { file: "pyproject.toml", temporary, text, expected_hash: expectedHash })
-    .then(value => ({ value }), error => ({ error }));
+    .then(capturedValue, capturedError);
   await configRequestStarted(firstStarted, stage);
   const quarantine = controller.quarantine({ workspace: fixture.root, projects: [], invalidated_owners: [] });
   assert.equal(invalidations, 0);
@@ -308,7 +480,7 @@ test("source quarantine preserves an active owned config receipt and serializes 
 test("acknowledging a config record disposes the real controller's occupied workspace worker", async t => {
   const fixture = await setup(t);
   const folder = fixture.vscode.workspace.workspaceFolders[0];
-  const workers = [];
+  const workers: { disposed: boolean }[] = [];
   const controller = createAnalysisController(fixture.vscode, { workerFactory: () => {
     const worker = { occupied: false, disposed: false, invalidate() {}, dispose() { this.disposed = true; }, async request() {
       if (this.occupied) throw new Error("stage already needs recovery");
@@ -329,9 +501,9 @@ test("acknowledging a config record disposes the real controller's occupied work
   await assert.rejects(controller.configFile(folder, "stage", request), /needs recovery/);
   assert.equal(workers[0].disposed, false, "ordinary trusted invalidation is not a worker reset");
   const key = `${projectConfigStateKey(fixture.root)}:pending-config-write`;
-  const values = new Map([[key, { version: 2, file: request.file, temporaryPath: temporary,
+  const values = new Map<string, unknown>([[key, { version: 2, file: request.file, temporaryPath: temporary,
     hash: "b".repeat(64), previousHash: request.expected_hash, receipt: null, token: null }]]);
-  const state = { get: name => values.get(name), update: async (name, value) => values.set(name, value) };
+  const state = { get: (name: string) => values.get(name), update: async (name: string, value: unknown) => values.set(name, value) };
   fixture.vscode.window.showWarningMessage = async (_message, _options, confirm) => confirm;
   assert.equal(await acknowledgePendingConfigWrite(fixture.vscode, folder, state, () => controller.resetConfigWorkspace(folder)), true);
   assert.equal(workers[0].disposed, true);
@@ -350,13 +522,13 @@ for (const scenario of ["success", "failure", "unreadable", "delayed dispatch"])
     const file = path.join(fixture.root, "pyproject.toml");
     const temporary = path.join(fixture.root, ".graphql-desk-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.tmp");
     const text = '[tool.pyright]\nstubPath="managed"\n';
-    const hash = value => createHash("sha256").update(value).digest("hex");
+    const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
     const previousHash = hash(await fs.readFile(file));
     let invalidations = 0;
-    let started;
-    const firstStarted = new Promise(resolve => { started = resolve; });
-    let release;
-    const held = new Promise(resolve => { release = resolve; });
+    let started!: () => void;
+    const firstStarted = new Promise<void>(resolve => { started = resolve; });
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
     const controller = createAnalysisController(fixture.vscode, { changed() { invalidations += 1; },
       workerFactory: () => ({ invalidate() {}, dispose() {}, async request(request) {
         assert.equal(request.action, "stage");
@@ -368,12 +540,12 @@ for (const scenario of ["success", "failure", "unreadable", "delayed dispatch"])
         return { ok: true, token: "a".repeat(32) };
       } }) });
     t.after(() => { release(); controller.dispose(); });
-    const watcher = fixture.watchers.find(item => item.pattern.pattern === "**/*");
+    const watcher = required(fixture.watchers.find(item => item.pattern.pattern === "**/*"));
     assert.equal(controller.trackOwnedProjectConfigWrite(file, hash(text), { phase: "begin", previousHash, temporaryPath: temporary }), true);
     if (scenario === "delayed dispatch") t.mock.timers.tick(6000);
     const stage = controller.configFile(fixture.vscode.workspace.workspaceFolders[0], "stage",
       { file: "pyproject.toml", temporary, expected_hash: previousHash, text })
-      .then(value => ({ value }), error => ({ error }));
+      .then(capturedValue, capturedError);
     await configRequestStarted(firstStarted, stage);
     watcher.fire(Uri.file(temporary));
     assert.equal(invalidations, 0, "secured empty stage is not a source change");
@@ -382,9 +554,8 @@ for (const scenario of ["success", "failure", "unreadable", "delayed dispatch"])
     watcher.fire(Uri.file(temporary));
     assert.equal(invalidations, 0, "the active RPC outlives the ordinary notification grace timer");
     if (scenario === "unreadable") {
-      const fsSync = require("node:fs");
-      const originalRead = fsSync.readFileSync;
-      const blockedRead = t.mock.method(fsSync, "readFileSync", function (filename, ...args) {
+      const originalRead = watchApi.readFileSync;
+      const blockedRead = t.mock.method(watchApi, "readFileSync", function (this: unknown, filename: string, ...args: unknown[]) {
         if (path.resolve(filename).toLowerCase() === temporary.toLowerCase()) throw Object.assign(new Error("unreadable"), { code: "EACCES" });
         return originalRead.call(this, filename, ...args);
       });
@@ -412,12 +583,12 @@ test("a queued config stage cannot exempt a temporary path before worker dispatc
   const fixture = await setup(t);
   const file = path.join(fixture.root, "pyproject.toml");
   const temporary = path.join(fixture.root, ".graphql-desk-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.tmp");
-  const hash = value => createHash("sha256").update(value).digest("hex");
+  const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
   const previousHash = hash(await fs.readFile(file));
-  let release;
-  const held = new Promise(resolve => { release = resolve; });
-  let started;
-  const firstStarted = new Promise(resolve => { started = resolve; });
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let started!: () => void;
+  const firstStarted = new Promise<void>(resolve => { started = resolve; });
   let invalidations = 0;
   let calls = 0;
   const controller = createAnalysisController(fixture.vscode, { changed() { invalidations += 1; },
@@ -427,13 +598,13 @@ test("a queued config stage cannot exempt a temporary path before worker dispatc
   t.after(() => { release(); controller.dispose(); });
   const folder = fixture.vscode.workspace.workspaceFolders[0];
   const first = controller.configFile(folder, "verify", { token: "a".repeat(32) })
-    .then(value => ({ value }), error => ({ error }));
+    .then(capturedValue, capturedError);
   await configRequestStarted(firstStarted, first);
   assert.equal(controller.trackOwnedProjectConfigWrite(file, hash("next"), { phase: "begin", previousHash, temporaryPath: temporary }), true);
   const queued = controller.configFile(folder, "stage", { file: "pyproject.toml", temporary, expected_hash: previousHash, text: "next" }).catch(() => null);
   await new Promise(resolve => setImmediate(resolve));
   await fs.writeFile(temporary, "");
-  fixture.watchers.find(item => item.pattern.pattern === "**/*").fire(Uri.file(temporary));
+  required(fixture.watchers.find(item => item.pattern.pattern === "**/*")).fire(Uri.file(temporary));
   assert.equal(invalidations, 1);
   fixture.vscode.workspace.isTrusted = false;
   release();
@@ -456,7 +627,7 @@ test("a foreign config change clears a pending temp registration after its timer
   await fs.writeFile(temporaryPath, ownedText);
   t.mock.timers.tick(6000);
   await fs.writeFile(file, "foreign config contents");
-  const watcher = fixture.watchers.find(item => item.pattern.pattern === "**/*");
+  const watcher = required(fixture.watchers.find(item => item.pattern.pattern === "**/*"));
   watcher.fire(Uri.file(file));
   assert.equal(invalidations, 1);
   controller.trackOwnedProjectConfigWrite(file, null, { phase: "cancel" });
@@ -466,9 +637,9 @@ test("a foreign config change clears a pending temp registration after its timer
 
 test("configuration diagnostics follow the current dirty pyproject and clear after repair", async t => {
   const fixture = await setup(t);
-  const reports = [];
+  const reports: { workspace: string; diagnostics: Diagnostic[] }[] = [];
   const controller = createAnalysisController(fixture.vscode, {
-    configurationDiagnostics: (workspace, diagnostics) => reports.push({ workspace, diagnostics }),
+    configurationDiagnostics: (workspace, diagnostics) => reports.push({ workspace, diagnostics: diagnostics as Diagnostic[] }),
   });
   t.after(() => controller.dispose());
   const invalid = '[tool.graphql-desk]\nschema=\nschema_output="graphql_desk_generated/default.pyi"\n';
@@ -477,7 +648,7 @@ test("configuration diagnostics follow the current dirty pyproject and clear aft
   config.version += 1;
   fixture.events.onDidChangeTextDocument.fire({ document: config, contentChanges: [{ rangeOffset: 0, rangeLength: 1 }] });
   await controller.analyze(controller.snapshot(fixture.main));
-  const failure = reports.at(-1);
+  const failure = required(reports.at(-1));
   assert.equal(failure.workspace, fixture.vscode.workspace.workspaceFolders[0].uri.toString());
   assert.equal(failure.diagnostics.length, 1);
   assert.equal(
@@ -492,7 +663,7 @@ test("configuration diagnostics follow the current dirty pyproject and clear aft
   config.version += 1;
   fixture.events.onDidChangeTextDocument.fire({ document: config, contentChanges: [{ rangeOffset: 0, rangeLength: invalid.length }] });
   await controller.analyze(controller.snapshot(fixture.main));
-  assert.deepEqual(reports.at(-1).diagnostics, []);
+  assert.deepEqual(required(reports.at(-1)).diagnostics, []);
 });
 
 test("managed runtime companions are excluded from project source candidates", async t => {
@@ -507,14 +678,20 @@ test("managed runtime companions are excluded from project source candidates", a
   await fs.writeFile(previousGenerated, renderOwnedAnalysisArtifact("graphql_desk_generated", "previous.py", "value = 1\n"));
   fixture.stubPath(path.relative(fixture.root, generation));
   fixture.candidates(["main.py", path.relative(fixture.root, generated), path.relative(fixture.root, previousGenerated)]);
-  const requests = [];
+  const requests: WorkerMessage[] = [];
+  const replies: WorkerReply[] = [];
   const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
     const worker = createAnalysisWorker(options);
-    return { ...worker, async request(message, requestOptions) { requests.push(message); const reply = await worker.request(message, requestOptions); requests.push(reply); return reply; } };
+    return { ...worker, async request(message, requestOptions) {
+      requests.push(message);
+      const reply = await worker.request(message, requestOptions);
+      replies.push(reply);
+      return reply;
+    } };
   } });
   t.after(() => controller.dispose());
 
-  assert.ok(await controller.analyze(controller.snapshot(fixture.main)), JSON.stringify(requests));
+  assert.ok(await controller.analyze(controller.snapshot(fixture.main)), JSON.stringify({ requests, replies }));
   const prepare = requests.find(message => message.op === "prepare");
   assert.ok(prepare);
   const canonicalMain = await fs.realpath(fixture.main.uri.fsPath);
@@ -538,14 +715,20 @@ test("a custom stubPath excludes only generated artifacts, not user source modul
   fixture.candidates(["main.py", path.relative(fixture.root, userSource), path.relative(fixture.root, generatedSource), path.relative(fixture.root, largeGeneratedSource), path.relative(fixture.root, forgedSource)]);
   const unsaved = fixture.document("src/unsaved.py", "value = 3\n");
   unsaved.isDirty = true;
-  const requests = [];
+  const requests: WorkerMessage[] = [];
+  const replies: WorkerReply[] = [];
   const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
     const worker = createAnalysisWorker(options);
-    return { ...worker, async request(message, requestOptions) { requests.push(message); const reply = await worker.request(message, requestOptions); requests.push(reply); return reply; } };
+    return { ...worker, async request(message, requestOptions) {
+      requests.push(message);
+      const reply = await worker.request(message, requestOptions);
+      replies.push(reply);
+      return reply;
+    } };
   } });
   t.after(() => controller.dispose());
 
-  assert.ok(await controller.analyze(controller.snapshot(fixture.main)), JSON.stringify(requests));
+  assert.ok(await controller.analyze(controller.snapshot(fixture.main)), JSON.stringify({ requests, replies }));
   const prepare = requests.find(message => message.op === "prepare");
   assert.ok(prepare);
   const candidates = prepare.candidates.map(value => value.toLowerCase());
@@ -558,7 +741,7 @@ test("a custom stubPath excludes only generated artifacts, not user source modul
 
 test("stale artifact reply is a no-publish result and the worker remains usable", async t => {
   const fixture = await setup(t);
-  const requests = [];
+  const requests: string[] = [];
   const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
     const worker = createAnalysisWorker(options);
     return { ...worker, request(message, requestOptions) {
@@ -569,7 +752,7 @@ test("stale artifact reply is a no-publish result and the worker remains usable"
   } });
   t.after(() => controller.dispose());
   const snapshot = controller.snapshot(fixture.main);
-  const skipped = [];
+  const skipped: string[] = [];
   assert.equal(await controller.artifacts(snapshot, undefined, reason => skipped.push(reason)), null);
   assert.deepEqual(skipped, ["worker-artifacts-stale"]);
   assert.ok(await controller.analyze(snapshot), "a stale artifact response must not kill the worker");
@@ -579,12 +762,12 @@ test("stale artifact reply is a no-publish result and the worker remains usable"
 
 test("source invalidation aborts active artifact work and discards its late generation", async t => {
   const fixture = await setup(t);
-  let release;
-  let started;
-  const ready = new Promise(resolve => { started = resolve; });
-  const held = new Promise(resolve => { release = resolve; });
+  let release!: () => void;
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
   let artifactCalls = 0;
-  let artifactSignal;
+  let artifactSignal: AbortSignal | undefined;
   const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
     const worker = createAnalysisWorker(options);
     return { ...worker, async request(message, requestOptions) {
@@ -606,7 +789,7 @@ test("source invalidation aborts active artifact work and discards its late gene
   fixture.main.text += "# invalidating edit\n";
   fixture.main.isDirty = true;
   fixture.events.onDidChangeTextDocument.fire({ document: fixture.main });
-  assert.equal(artifactSignal.aborted, true, "invalidation reaches the worker request's cancellation signal");
+  assert.equal(required(artifactSignal).aborted, true, "invalidation reaches the worker request's cancellation signal");
   release();
 
   assert.equal(await active, null, "a worker result returned after cancellation cannot be published");
@@ -618,7 +801,7 @@ test("source invalidation aborts active artifact work and discards its late gene
 
 test("empty text change notifications do not broaden operation invalidation", async t => {
   const fixture = await setup(t);
-  const changes = [];
+  const changes: Change[] = [];
   const controller = createAnalysisController(fixture.vscode, { changed: (...args) => changes.push(args) });
   t.after(() => controller.dispose());
 
@@ -636,11 +819,11 @@ test("empty text change notifications do not broaden operation invalidation", as
 test("caller cancellation and controller disposal abort active artifacts and reject late generations", async t => {
   for (const transition of ["caller-cancellation", "disposal"]) {
     const fixture = await setup(t);
-    let release;
-    let started;
-    const ready = new Promise(resolve => { started = resolve; });
-    const held = new Promise(resolve => { release = resolve; });
-    let artifactSignal;
+    let release!: () => void;
+    let started!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let artifactSignal: AbortSignal | undefined;
     const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
       const worker = createAnalysisWorker(options);
       let artifactCalls = 0;
@@ -654,7 +837,7 @@ test("caller cancellation and controller disposal abort active artifacts and rej
         return reply;
       } };
     } });
-    const cancellation = event();
+    const cancellation = event<unknown>();
     const token = { isCancellationRequested: false, onCancellationRequested: cancellation.subscribe };
     const active = controller.artifacts(controller.snapshot(fixture.main), token);
     await ready;
@@ -662,7 +845,7 @@ test("caller cancellation and controller disposal abort active artifacts and rej
       token.isCancellationRequested = true;
       cancellation.fire();
     } else controller.dispose();
-    assert.equal(artifactSignal.aborted, true, transition);
+    assert.equal(required(artifactSignal).aborted, true, transition);
     release();
     assert.equal(await active, null, `${transition} cannot publish the worker's late result`);
     if (transition === "caller-cancellation") assert.ok(await controller.artifacts(controller.snapshot(fixture.main)));
@@ -678,7 +861,7 @@ test("unrelated host documents do not stale artifacts, but required schema edits
   const schema = fixture.document("schema.graphql", "type Query { title: String }");
   schema.isDirty = true;
   let artifactCalls = 0;
-  let capturedDocuments = [];
+  let capturedDocuments: WorkerMessage["documents"] = [];
   const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
     const worker = createAnalysisWorker(options);
     return { ...worker, async request(message, requestOptions) {
@@ -701,7 +884,7 @@ test("unrelated host documents do not stale artifacts, but required schema edits
   const analysis = await controller.analyze(snapshot);
   assert.ok(analysis);
   assert.equal(await controller.isCurrent(analysis, snapshot), true, "an unrelated host document must not stale editor analysis");
-  const skipped = [];
+  const skipped: string[] = [];
   assert.equal(await controller.artifacts(snapshot, undefined, reason => skipped.push(reason)), null,
     "editing a required schema buffer must invalidate its prior result");
   assert.deepEqual(skipped, ["analysis-snapshot-stale"]);
@@ -738,7 +921,7 @@ test("a transient Python extension activation failure is traced and retried for 
     if (activations === 1) throw new Error("private activation detail");
     return value;
   } });
-  const skipped = [];
+  const skipped: string[] = [];
   const controller = createAnalysisController(fixture.vscode);
   t.after(() => controller.dispose());
   const snapshot = controller.snapshot(fixture.main);
@@ -768,13 +951,13 @@ test("closed-source rename and deletion replace only owned obsolete companion ar
   assert.ok(initial);
   const stubs = path.join(fixture.root, "stubs");
   await fs.mkdir(stubs);
-  const stubFiles = result => result.projects.flatMap(project => project.files.filter(file => file.relative_path.endsWith(".pyi")));
+  const stubFiles = (result: Artifacts) => result.projects.flatMap(project => project.files.filter(file => file.relative_path.endsWith(".pyi")));
   const owned = createOwnedAnalysisArtifacts(fixture.vscode, fixture.root, stubs, "graphql_desk_generated", stubFiles(initial));
-  const alias = name => path.join(stubs, "graphql_desk_generated", "sources", `${name}.pyi`);
+  const alias = (name: string) => path.join(stubs, "graphql_desk_generated", "sources", `${name}.pyi`);
   await fs.access(alias("dependency"));
   await fs.rename(dependency, renamed);
   fixture.candidates(["main.py", "renamed.py"]);
-  fixture.watchers.find(watcher => watcher.pattern.pattern === "**/*").fire(Uri.file(dependency));
+  required(fixture.watchers.find(watcher => watcher.pattern.pattern === "**/*")).fire(Uri.file(dependency));
   const next = await controller.artifacts(snapshot);
   assert.ok(next);
   assert.equal(initial.isCurrent(), false);
@@ -784,7 +967,7 @@ test("closed-source rename and deletion replace only owned obsolete companion ar
   fixture.document("renamed.py", source);
   await fs.unlink(renamed);
   fixture.candidates(["main.py"]);
-  fixture.watchers.find(watcher => watcher.pattern.pattern === "**/*").fire(Uri.file(renamed));
+  required(fixture.watchers.find(watcher => watcher.pattern.pattern === "**/*")).fire(Uri.file(renamed));
   const removed = await controller.artifacts(snapshot);
   assert.ok(removed);
   await owned.publish(stubFiles(removed), removed.isCurrent);
@@ -820,7 +1003,7 @@ test("real configured factory capture highlights incomplete Python lexically and
   foreignDiagnostic.response.diagnostics[0].module.project = "foreign";
   assert.deepEqual(await createHighlighting({ ...controller, analyze: async () => foreignDiagnostic, isCurrent: async () => true }).highlight(snapshot), []);
   const ambiguous = structuredClone(captured);
-  ambiguous.request.modules.push({ ...ambiguous.request.modules[0], project: "foreign" });
+  ambiguous.request.modules = [...ambiguous.request.modules, { ...ambiguous.request.modules[0], project: "foreign" }];
   assert.deepEqual(await createHighlighting({ ...controller, analyze: async () => ambiguous, isCurrent: async () => true }).highlight(snapshot), []);
   assert.deepEqual(await createHighlighting({ ...controller, analyze: async () => captured }).highlight({ ...snapshot, version: snapshot.version + 1 }), []);
   fixture.vscode.workspace.isTrusted = false;
@@ -850,7 +1033,7 @@ test("opening a verified live generation artifact does not change the source sna
   const controller = createAnalysisController(fixture.vscode);
   t.after(() => controller.dispose());
   const snapshot = controller.snapshot(fixture.main);
-  const bundle = await controller.analyze(snapshot);
+  const bundle = required(await controller.analyze(snapshot));
   assert.ok(bundle);
   const generation = `g-1-${"a".repeat(8)}-${"b".repeat(4)}-${"c".repeat(4)}-${"d".repeat(4)}-${"e".repeat(12)}`;
   const generationRoot = path.join(fixture.root, ".graphql-desk", "live-typings", "generations", generation);
@@ -875,7 +1058,7 @@ test("only exact owned config replacement temp paths and hashes are ignored by t
   const controller = createAnalysisController(fixture.vscode, { changed() { invalidations += 1; } });
   t.after(() => controller.dispose());
   assert.ok(await controller.analyze(controller.snapshot(fixture.main)));
-  const watcher = fixture.watchers.find(item => item.pattern.pattern === "**/*");
+  const watcher = required(fixture.watchers.find(item => item.pattern.pattern === "**/*"));
   for (const [filename, originalText, ownedText, userText] of [
     ["pyrightconfig.json", '{"stubPath":"typings"}\n', '{"stubPath":".graphql-desk/live-typings/generations/g-1-owned"}\n',
       '{"stubPath":".graphql-desk/live-typings/generations/g-1-owned","typeCheckingMode":"strict"}\n'],
@@ -936,7 +1119,7 @@ test("delayed owned config temp deletion preserves fresh artifacts after an inte
     assert.ok(fresh);
     assert.equal(previous.isCurrent(), false);
     assert.equal(fresh.isCurrent(), true);
-    const watcher = fixture.watchers.find(item => item.pattern.pattern === "**/*");
+    const watcher = required(fixture.watchers.find(item => item.pattern.pattern === "**/*"));
     const file = path.join(fixture.root, "pyrightconfig.json");
     const original = '{"stubPath":"typings"}\n';
     const updated = '{"stubPath":".graphql-desk/live-typings"}\n';
@@ -980,7 +1163,7 @@ test("finished config transactions do not exempt existing, unreadable or unregis
     let invalidations = 0;
     const controller = createAnalysisController(fixture.vscode, { changed() { invalidations += 1; } });
     t.after(() => controller.dispose());
-    const watcher = fixture.watchers.find(item => item.pattern.pattern === "**/*");
+    const watcher = required(fixture.watchers.find(item => item.pattern.pattern === "**/*"));
     const file = path.join(fixture.root, "pyrightconfig.json");
     const temporaryPath = path.join(fixture.root, ".graphql-desk-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.tmp");
     const previousHash = createHash("sha256").update("previous").digest("hex");
@@ -990,9 +1173,8 @@ test("finished config transactions do not exempt existing, unreadable or unregis
       await fs.writeFile(temporaryPath, kind === "foreign bytes" ? "foreign bytes" : "owned bytes");
     }
     if (kind === "unreadable") {
-      const fsSync = require("node:fs");
-      const lstat = fsSync.lstatSync;
-      const blocked = t.mock.method(fsSync, "lstatSync", filename => {
+      const lstat = watchApi.lstatSync;
+      const blocked = t.mock.method(watchApi, "lstatSync", (filename: string) => {
         if (path.resolve(filename) === path.resolve(temporaryPath)) throw Object.assign(new Error("unreadable"), { code: "EACCES" });
         return lstat(filename);
       });
@@ -1008,7 +1190,7 @@ test("finished config transactions do not exempt existing, unreadable or unregis
 
 test("only the active workspace TOML stubPath ownership is forwarded to Python analysis", async t => {
   const fixture = await setup(t);
-  const requests = [];
+  const requests: WorkerMessage[] = [];
   const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
     const worker = createAnalysisWorker(options);
     return { ...worker, request(message) { requests.push(message); return worker.request(message); } };
@@ -1026,7 +1208,7 @@ test("only the active workspace TOML stubPath ownership is forwarded to Python a
     configPath, "../custom-stubs", "custom-stubs", true), false);
   const bundle = await controller.analyze(controller.snapshot(fixture.main));
   assert.ok(bundle);
-  const prepare = requests.find(message => message.op === "prepare");
+  const prepare = required(requests.find(message => message.op === "prepare"));
   assert.equal(prepare.managed_pyright_config_path, "pyproject.toml");
   assert.equal(prepare.managed_pyright_stub_path, generation);
   assert.equal(prepare.managed_pyright_previous_stub_path, "custom-stubs");
@@ -1035,7 +1217,7 @@ test("only the active workspace TOML stubPath ownership is forwarded to Python a
 
 test("current analysis accepts only an exact owned TOML stubPath rotation", async t => {
   const fixture = await setup(t);
-  const requests = [];
+  const requests: WorkerMessage[] = [];
   const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
     const worker = createAnalysisWorker(options);
     return { ...worker, request(message) { requests.push(message); return worker.request(message); } };
@@ -1057,11 +1239,11 @@ test("current analysis accepts only an exact owned TOML stubPath rotation", asyn
     `${original}[tool.pyright]\nstubPath = "${next}"\n`);
   const generated = await controller.artifacts(controller.snapshot(fixture.main));
   assert.ok(generated, "Artifact freshness tolerates an exact owner-verified root rotation");
-  assert.equal(requests.filter(message => message.op === "artifacts").at(-1).managed_pyright_stub_path, next,
+  assert.equal(required(requests.filter(message => message.op === "artifacts").at(-1)).managed_pyright_stub_path, next,
     "The artifact freshness check receives the exact newly owned project setting");
   assert.equal(await controller.isCurrent(analysis, controller.snapshot(fixture.main)), true,
     "An exact owner-verified generation rotation does not stale unchanged analysis inputs");
-  assert.equal(requests.filter(message => message.op === "current").at(-1).managed_pyright_stub_path, next,
+  assert.equal(required(requests.filter(message => message.op === "current").at(-1)).managed_pyright_stub_path, next,
     "The current check receives the newly owned exact project setting");
 
   const afterRotation = await controller.analyze(controller.snapshot(fixture.main));
@@ -1074,7 +1256,7 @@ test("current analysis accepts only an exact owned TOML stubPath rotation", asyn
 
 test("current analysis accepts the exact owner-verified initial TOML takeover", async t => {
   const fixture = await setup(t);
-  const requests = [];
+  const requests: WorkerMessage[] = [];
   const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
     const worker = createAnalysisWorker(options);
     return { ...worker, request(message) { requests.push(message); return worker.request(message); } };
@@ -1092,7 +1274,7 @@ test("current analysis accepts the exact owner-verified initial TOML takeover", 
     `${original}[tool.pyright]\nstubPath = "${managed}"\nextraPaths = ["vendor"]\n`);
   const generated = await controller.artifacts(controller.snapshot(fixture.main));
   assert.ok(generated, "The first owned config takeover preserves unchanged analysis facts");
-  const current = requests.filter(message => message.op === "artifacts").at(-1);
+  const current = required(requests.filter(message => message.op === "artifacts").at(-1));
   assert.equal(current.managed_pyright_stub_path, managed);
   assert.equal(current.managed_pyright_previous_stub_path, "custom-stubs");
   assert.equal(current.managed_pyright_previous_stub_path_present, true);
@@ -1105,7 +1287,7 @@ test("current analysis accepts the exact owner-verified initial TOML takeover", 
 
 test("persisted TOML ownership is loaded before the first restart artifacts request", async t => {
   const fixture = await setup(t);
-  const requests = [];
+  const requests: WorkerMessage[] = [];
   const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
     const worker = createAnalysisWorker(options);
     return { ...worker, request(message) { requests.push(message); return worker.request(message); } };
@@ -1118,7 +1300,7 @@ test("persisted TOML ownership is loaded before the first restart artifacts requ
   assert.equal(controller.setManagedProjectStubPath(fixture.root, configPath, managed, undefined, false), true);
   const artifacts = await controller.artifacts(controller.snapshot(fixture.main));
   assert.ok(artifacts, "The first request after restoring persisted ownership can publish artifacts");
-  const request = requests.find(message => message.op === "artifacts");
+  const request = required(requests.find(message => message.op === "artifacts"));
   assert.equal(request.managed_pyright_config_path, "pyproject.toml");
   assert.equal(request.managed_pyright_stub_path, managed);
   assert.equal(request.managed_pyright_previous_stub_path_present, false);
@@ -1131,8 +1313,8 @@ test("duplicate watcher reports for identical schema bytes cause one refresh, ch
   const controller = createAnalysisController(fixture.vscode, { changed() { invalidations += 1; } });
   t.after(() => controller.dispose());
   assert.ok(await controller.analyze(controller.snapshot(fixture.main)));
-  const workspaceWatcher = fixture.watchers.find(item => item.pattern.pattern === "**/*");
-  const schemaWatcher = fixture.watchers.find(item => item.pattern.pattern === "schema.graphql");
+  const workspaceWatcher = required(fixture.watchers.find(item => item.pattern.pattern === "**/*"));
+  const schemaWatcher = required(fixture.watchers.find(item => item.pattern.pattern === "schema.graphql"));
   assert.ok(workspaceWatcher);
   assert.ok(schemaWatcher);
   const schemaUri = Uri.file(path.join(fixture.root, "schema.graphql"));
@@ -1152,9 +1334,9 @@ for (const kind of ["artifact", "generation manifest", "generation directory"]) 
     const controller = createAnalysisController(fixture.vscode, { changed() { invalidations += 1; } });
     t.after(() => controller.dispose());
     const snapshot = controller.snapshot(fixture.main);
-    const bundle = await controller.analyze(snapshot);
+    const bundle = required(await controller.analyze(snapshot));
     assert.ok(bundle);
-    const watcher = fixture.watchers.find(item => item.pattern.pattern === "**/*");
+    const watcher = required(fixture.watchers.find(item => item.pattern.pattern === "**/*"));
     const generation = path.join(fixture.root, ".graphql-desk", "typings", "generations", "g-1-00000000-0000-0000-0000-000000000001");
     const filename = kind === "generation directory" ? generation : kind === "generation manifest"
       ? path.join(generation, "complete.json")
@@ -1202,9 +1384,9 @@ test("valid large generation control files and their typed marker do not invalid
   const controller = createAnalysisController(fixture.vscode, { changed() { invalidations += 1; } });
   t.after(() => controller.dispose());
   const snapshot = controller.snapshot(fixture.main);
-  const bundle = await controller.analyze(snapshot);
+  const bundle = required(await controller.analyze(snapshot));
   assert.ok(bundle);
-  const watcher = fixture.watchers.find(item => item.pattern.pattern === "**/*");
+  const watcher = required(fixture.watchers.find(item => item.pattern.pattern === "**/*"));
   const id = "g-1-00000000-0000-0000-0000-000000000001";
   const generation = path.join(fixture.root, ".graphql-desk", "live-typings", "generations", id);
   const manifest = path.join(generation, "complete.json");
@@ -1237,7 +1419,7 @@ test("a verified generation removal can be the first watcher notification", asyn
   let invalidations = 0;
   const controller = createAnalysisController(fixture.vscode, { changed() { invalidations += 1; } });
   t.after(() => controller.dispose());
-  const watcher = fixture.watchers.find(item => item.pattern.pattern === "**/*");
+  const watcher = required(fixture.watchers.find(item => item.pattern.pattern === "**/*"));
   const generations = path.join(fixture.root, ".graphql-desk", "live-typings", "generations");
   const directory = path.join(generations, "g-1-00000000-0000-0000-0000-000000000001");
   const resource = Uri.file(directory);
@@ -1275,7 +1457,7 @@ test("clean generated document notifications after owned cleanup preserve fresh 
   let invalidations = 0;
   const controller = createAnalysisController(fixture.vscode, { changed() { invalidations += 1; } });
   t.after(() => controller.dispose());
-  const watcher = fixture.watchers.find(item => item.pattern.pattern === "**/*");
+  const watcher = required(fixture.watchers.find(item => item.pattern.pattern === "**/*"));
   const filename = path.join(fixture.root, ".graphql-desk", "typings", "graphql_desk_generated", "default.pyi");
   const bytes = renderOwnedAnalysisArtifact("graphql_desk_generated", "default.pyi", "class Generated: ...\n");
   await fs.mkdir(path.dirname(filename), { recursive: true });
@@ -1284,7 +1466,7 @@ test("clean generated document notifications after owned cleanup preserve fresh 
   const document = fixture.document(path.relative(fixture.root, filename), bytes.toString("utf8"));
   await fs.unlink(filename);
   watcher.fire(document.uri);
-  for (const name of ["onDidOpenTextDocument", "onDidSaveTextDocument", "onDidCloseTextDocument"]) {
+  for (const name of ["onDidOpenTextDocument", "onDidSaveTextDocument", "onDidCloseTextDocument"] as const) {
     fixture.events[name].fire(document);
   }
   fixture.events.onDidChangeTextDocument.fire({ document, contentChanges: [{ rangeOffset: 0, rangeLength: 1 }] });
@@ -1313,7 +1495,7 @@ test("unobserved output deletion still invalidates and owned-delete bookkeeping 
   let invalidations = 0;
   const controller = createAnalysisController(fixture.vscode, { changed() { invalidations += 1; } });
   t.after(() => controller.dispose());
-  const watcher = fixture.watchers.find(item => item.pattern.pattern === "**/*");
+  const watcher = required(fixture.watchers.find(item => item.pattern.pattern === "**/*"));
   const filename = path.join(fixture.root, ".graphql-desk", "typings", "graphql_desk_generated", "default.pyi");
   const resource = Uri.file(filename);
   await fs.mkdir(path.dirname(filename), { recursive: true });
@@ -1351,7 +1533,7 @@ test("ownership metadata staging does not invalidate analysis after generation s
   const root = path.join(fixture.root, ".graphql-desk", "live-typings");
   await fs.mkdir(root, { recursive: true });
   fixture.stubPath(path.relative(fixture.root, path.join(root, "generations", "g-3-123e4567-e89b-12d3-a456-426614174000")));
-  const watcher = fixture.watchers.find(item => item.pattern.pattern === "**/*");
+  const watcher = required(fixture.watchers.find(item => item.pattern.pattern === "**/*"));
   const filename = path.join(root, ".graphql-desk-owner-123e4567-e89b-12d3-a456-426614174000.tmp");
   const resource = Uri.file(filename);
   for (const text of ["", '{"phase":"rotate"}\n']) {
@@ -1367,7 +1549,7 @@ test("ownership metadata staging does not invalidate analysis after generation s
   for (const foreign of [path.join(root, ".graphql-desk-123e4567-e89b-12d3-a456-426614174000.tmp"),
     path.join(root, ".graphql-desk-owner-not-a-uuid.tmp"),
     path.join(fixture.root, path.basename(filename))]) {
-    const before = invalidations;
+    const before: number = invalidations;
     await fs.writeFile(foreign, "user temporary content\n");
     watcher.fire(Uri.file(foreign));
     assert.equal(invalidations, before + 1, "Unrelated, malformed and out-of-root temporary files remain observable");
@@ -1375,29 +1557,29 @@ test("ownership metadata staging does not invalidate analysis after generation s
 });
 
 test("stat fallback refreshes closed sources when every VS Code watcher event is lost", async t => {
-  const disk = require("node:fs");
+  const disk = watchApi;
   const watchFile = disk.watchFile;
   const unwatchFile = disk.unwatchFile;
-  const active = new Map();
-  t.mock.method(disk, "watchFile", (filename, options, listener) => {
+  const active = new Map<string, PollListener>();
+  t.mock.method(disk, "watchFile", (filename: string, options: PollOptions, listener: PollListener) => {
     assert.deepEqual(options, { persistent: false, bigint: true });
     active.set(filename.toLowerCase(), listener);
     return watchFile(filename, { ...options, interval: 25 }, listener);
   });
-  t.mock.method(disk, "unwatchFile", (filename, listener) => {
+  t.mock.method(disk, "unwatchFile", (filename: string, listener: PollListener) => {
     assert.equal(active.get(filename.toLowerCase()), listener);
     active.delete(filename.toLowerCase());
     return unwatchFile(filename, listener);
   });
   const fixture = await setup(t);
-  const pollKey = name => path.join(disk.realpathSync.native(fixture.root), name).toLowerCase();
+  const pollKey = (name: string) => path.join(disk.realpathSync.native(fixture.root), name).toLowerCase();
   const source = 'from graphql_desk import gql\nclosed = gql("{title}")\n';
   let filename = path.join(fixture.root, "closed.py");
   await fs.writeFile(filename, source);
   fixture.candidates(["main.py", "closed.py"]);
-  const changes = [];
-  let latest;
-  let refresh;
+  const changes: Change[0][] = [];
+  let latest: Analysis | null | undefined;
+  let refresh: Promise<unknown> | undefined;
   const controller = createAnalysisController(fixture.vscode, { changed(uri) {
     changes.push(uri);
     refresh = controller.analyze(controller.snapshot(fixture.main)).then(bundle => { latest = bundle; });
@@ -1405,7 +1587,7 @@ test("stat fallback refreshes closed sources when every VS Code watcher event is
   t.after(() => controller.dispose());
   assert.ok(await controller.analyze(controller.snapshot(fixture.main)));
   assert.equal(active.size, 2, "Only analyzed source paths are stat-polled");
-  const broad = fixture.watchers.find(watcher => watcher.pattern.pattern === "**/*");
+  const broad = required(fixture.watchers.find(watcher => watcher.pattern.pattern === "**/*"));
   for (const name of ["renamed.py", "final.py"]) {
     const previous = filename;
     const next = path.join(fixture.root, name);
@@ -1416,7 +1598,7 @@ test("stat fallback refreshes closed sources when every VS Code watcher event is
     assert.equal(active.has(pollKey(path.basename(previous))), false, "Obsolete poll listeners are retired");
     assert.ok(active.has(pollKey(name)), "The renamed source has a replacement poll");
     assert.equal(active.size, 2);
-    const count = changes.length;
+    const count: number = changes.length;
     broad.fire(Uri.file(previous));
     assert.equal(changes.length, count, "Late native duplicate shares the missing-file fingerprint");
     filename = next;
@@ -1424,13 +1606,13 @@ test("stat fallback refreshes closed sources when every VS Code watcher event is
   const edited = source.replace("{title}", "{title title}");
   await fs.writeFile(filename, edited);
   await eventually(() => latest?.request.modules.find(module => module.module === "final")?.source === edited);
-  const count = changes.length;
+  const count: number = changes.length;
   await new Promise(resolve => realTimeout(resolve, 100));
   assert.equal(changes.length, count, "Unchanged stat scans do not republish");
-  const removedPoll = active.get(pollKey("final.py"));
+  const removedPoll = required(active.get(pollKey("final.py")));
   assert.equal(typeof removedPoll, "function");
   const nativeUnlink = fs.unlink;
-  t.mock.method(fs, "unlink", async target => {
+  t.mock.method(fs, "unlink", async (target: string) => {
     await nativeUnlink(target);
     if (target === filename) {
       removedPoll({ nlink: 0n }, { nlink: 1n });
@@ -1447,21 +1629,21 @@ test("stat fallback refreshes closed sources when every VS Code watcher event is
 });
 
 test("source polls stay filtered through invalid config and ignore retired or untrusted callbacks", async t => {
-  const disk = require("node:fs");
-  const active = new Map();
-  t.mock.method(disk, "watchFile", (filename, _options, listener) => active.set(filename.toLowerCase(), listener));
-  t.mock.method(disk, "unwatchFile", (filename, listener) => {
+  const disk = watchApi;
+  const active = new Map<string, PollListener>();
+  t.mock.method(disk, "watchFile", (filename: string, _options: PollOptions, listener: PollListener) => active.set(filename.toLowerCase(), listener));
+  t.mock.method(disk, "unwatchFile", (filename: string, listener: PollListener) => {
     assert.equal(active.get(filename.toLowerCase()), listener);
     active.delete(filename.toLowerCase());
   });
   const fixture = await setup(t);
-  const pollKey = name => path.join(disk.realpathSync.native(fixture.root), name).toLowerCase();
+  const pollKey = (name: string) => path.join(disk.realpathSync.native(fixture.root), name).toLowerCase();
   const config = path.join(fixture.root, "pyproject.toml");
   const original = await fs.readFile(config, "utf8");
   const filename = path.join(fixture.root, "closed.py");
   await fs.writeFile(filename, 'from graphql_desk import gql\nclosed = gql("{title}")\n');
   fixture.candidates(["main.py", "closed.py"]);
-  let refresh;
+  let refresh: Promise<unknown> | undefined;
   let changes = 0;
   const controller = createAnalysisController(fixture.vscode, { changed() {
     changes += 1;
@@ -1469,9 +1651,9 @@ test("source polls stay filtered through invalid config and ignore retired or un
   } });
   t.after(() => controller.dispose());
   assert.ok(await controller.analyze(controller.snapshot(fixture.main)));
-  const retired = active.get(pollKey("closed.py"));
-  const schema = fixture.watchers.find(watcher => watcher.pattern.pattern === "schema.graphql");
-  const broad = fixture.watchers.find(watcher => watcher.pattern.pattern === "**/*");
+  const retired = required(active.get(pollKey("closed.py")));
+  const schema = required(fixture.watchers.find(watcher => watcher.pattern.pattern === "schema.graphql"));
+  const broad = required(fixture.watchers.find(watcher => watcher.pattern.pattern === "**/*"));
   await fs.writeFile(config, '[tool.graphql-desk]\nschema =\n');
   broad.fire(Uri.file(config)); await refresh;
   assert.equal(active.size, 2, "Previously analyzed inputs remain available during config repair");
@@ -1492,7 +1674,7 @@ test("source polls stay filtered through invalid config and ignore retired or un
   const unsaved = fixture.document("unsaved.py", 'from graphql_desk import gql\nunsaved = gql("{title}")\n');
   unsaved.isDirty = true;
   assert.ok(await controller.analyze(controller.snapshot(fixture.main)));
-  const initiallyAbsent = active.get(pollKey("unsaved.py"));
+  const initiallyAbsent = required(active.get(pollKey("unsaved.py")));
   count = changes;
   initiallyAbsent({ nlink: 0n }, { nlink: 0n });
   assert.equal(changes, count, "A never-saved input's initial absence is already captured");
@@ -1523,19 +1705,19 @@ test("source polls stay filtered through invalid config and ignore retired or un
 });
 
 test("source polling handles initial disappearance, refuses redirection and cleans failed registrations", async t => {
-  const disk = require("node:fs");
-  const active = new Map();
+  const disk = watchApi;
+  const active = new Map<string, PollListener>();
   let reject = false;
-  t.mock.method(disk, "watchFile", (filename, _options, listener) => {
+  t.mock.method(disk, "watchFile", (filename: string, _options: PollOptions, listener: PollListener) => {
     active.set(filename.toLowerCase(), listener);
     if (reject) throw new Error("Polling unavailable");
   });
-  t.mock.method(disk, "unwatchFile", (filename, listener) => {
+  t.mock.method(disk, "unwatchFile", (filename: string, listener: PollListener) => {
     assert.equal(active.get(filename.toLowerCase()), listener);
     active.delete(filename.toLowerCase());
   });
   const fixture = await setup(t);
-  const changes = [];
+  const changes: Change[0][] = [];
   const controller = createAnalysisController(fixture.vscode, { changed: uri => changes.push(uri) });
   t.after(() => controller.dispose());
   reject = true;
@@ -1546,16 +1728,16 @@ test("source polling handles initial disappearance, refuses redirection and clea
   const realFilename = path.join(disk.realpathSync.native(fixture.root), "main.py");
   const filename = realFilename.toLowerCase();
   const inputUri = Uri.file(process.platform === "win32" ? filename : realFilename).toString();
-  const listener = active.get(filename);
+  const listener = required(active.get(filename));
   await fs.unlink(fixture.main.uri.fsPath);
   listener({ nlink: 0n }, { nlink: 0n });
   assert.deepEqual(changes, [inputUri], "A discovered disk source disappearing before the first stat still invalidates");
   const realpath = disk.realpathSync.native;
-  t.mock.method(disk.realpathSync, "native", value => value.toLowerCase() === filename
+  t.mock.method(disk.realpathSync, "native", (value: string) => value.toLowerCase() === filename
     ? path.resolve(fixture.root, "..", "redirected.py") : realpath(value));
-  const reads = [];
+  const reads: string[] = [];
   const readFile = disk.readFileSync;
-  t.mock.method(disk, "readFileSync", (...args) => { reads.push(args[0]); return readFile(...args); });
+  t.mock.method(disk, "readFileSync", (filename: string, ...args: unknown[]) => { reads.push(filename); return readFile(filename, ...args); });
   listener({ nlink: 0n }, { nlink: 0n });
   assert.deepEqual(changes, [inputUri, null], "Redirected input requests a new capture without trusting its contents");
   assert.deepEqual(reads, [], "The disk-event fingerprint must not read a redirected file");
@@ -1577,8 +1759,8 @@ test("workspace folder watchers follow additions and removals and refresh closed
     ? [Uri.file(path.join(added.root, "main.py")), Uri.file(dependency)]
     : [Uri.file(path.join(fixture.root, "main.py"))];
   let invalidations = 0;
-  let refresh;
-  let active;
+  let refresh: ReturnType<Controller["analyze"]> | undefined;
+  let active: FixtureDocument | undefined;
   const controller = createAnalysisController(fixture.vscode, { changed() {
     invalidations += 1;
     if (active) refresh = controller.analyze(controller.snapshot(active));
@@ -1602,13 +1784,13 @@ test("workspace folder watchers follow additions and removals and refresh closed
   await fs.writeFile(generatedStub, renderOwnedAnalysisArtifact("graphql_desk_generated", "default.pyi", "class Generated: ...\n"));
   addedWatch.fire(Uri.file(generatedStub));
   assert.equal(invalidations, beforeGeneratedStub, "Generated typing files must not invalidate the capture that produced them");
-  const generatedDocument = { uri: Uri.file(generatedStub) };
+  const generatedDocument: Pick<FixtureDocument, "uri"> & Partial<FixtureDocument> = { uri: Uri.file(generatedStub) };
   fixture.events.onDidOpenTextDocument.fire(generatedDocument);
   fixture.events.onDidChangeTextDocument.fire({ document: generatedDocument, contentChanges: [{ rangeOffset: 0, rangeLength: 1 }] });
   fixture.events.onDidSaveTextDocument.fire(generatedDocument);
   fixture.events.onDidCloseTextDocument.fire(generatedDocument);
   assert.equal(invalidations, beforeGeneratedStub, "Pylance opening generated typing files must not invalidate their own capture");
-  const internalDocument = { uri: { scheme: "vscode-userdata", fsPath: "", toString: () => "vscode-userdata:/input-0" } };
+  const internalDocument: Pick<FixtureDocument, "uri"> & Partial<FixtureDocument> = { uri: { scheme: "vscode-userdata", fsPath: "", toString: () => "vscode-userdata:/input-0" } };
   fixture.events.onDidOpenTextDocument.fire(internalDocument);
   fixture.events.onDidChangeTextDocument.fire({ document: internalDocument, contentChanges: [{ rangeOffset: 0, rangeLength: 1 }] });
   fixture.events.onDidCloseTextDocument.fire(internalDocument);
@@ -1767,8 +1949,8 @@ test("workspace folder watchers follow additions and removals and refresh closed
   addedWatch.fire(Uri.file(userStub));
   assert.equal(invalidations, beforeUserStub + 3, "Deleting a user-owned typing stub remains observed");
   const features = createLanguageFeatures(controller);
-  const dependencySnapshot = bundle => {
-    const module = bundle.request.modules.find(item => item.module === "dependency");
+  const dependencySnapshot = (bundle: Analysis | null | undefined) => {
+    const module = required(required(bundle).request.modules.find(item => item.module === "dependency"));
     return { uri: module.uri, version: module.version, text: module.source };
   };
   assert.ok((await features.diagnostics(dependencySnapshot(first))).some(item => /beforeMissing/.test(item.message)));
@@ -1829,10 +2011,10 @@ test("late analysis results are rejected after any captured input changes", asyn
       }
       if (input === "interpreter") fixture.interpreter("");
       const python = input === "interpreter" ? pythonApi(fixture) : null;
-      let release;
-      let started;
-      const ready = new Promise(resolve => { started = resolve; });
-      const held = new Promise(resolve => { release = resolve; });
+      let release!: () => void;
+      let started!: () => void;
+      const ready = new Promise<void>(resolve => { started = resolve; });
+      const held = new Promise<void>(resolve => { release = resolve; });
       t.after(() => release());
       let workerCreates = 0;
       const controller = createAnalysisController(fixture.vscode, {
@@ -1876,9 +2058,9 @@ test("late analysis results are rejected after any captured input changes", asyn
       } else if (input === "project-config") {
         const configPath = path.join(fixture.root, "pyproject.toml");
         await fs.appendFile(configPath, 'client_directives=["local"]\n');
-        fixture.watchers.find(item => item.pattern.pattern === "**/*").fire(Uri.file(configPath));
+        required(fixture.watchers.find(item => item.pattern.pattern === "**/*")).fire(Uri.file(configPath));
       } else {
-        python.select({ id: "changed", path: "changed-environment" });
+        required(python).select({ id: "changed", path: "changed-environment" });
       }
       release();
 
@@ -1886,9 +2068,9 @@ test("late analysis results are rejected after any captured input changes", asyn
       const fresh = await controller.analyze(controller.snapshot(fixture.main));
       assert.ok(fresh, "a later analysis can publish under the changed inputs");
       if (input === "source") {
-        assert.match(fresh.request.modules.find(module => module.module === "main").source, /changed during analysis/);
+        assert.match(required(fresh.request.modules.find(module => module.module === "main")).source, /changed during analysis/);
       } else if (input === "dependency") {
-        assert.equal(fresh.request.modules.find(module => module.module === "dependency").source,
+        assert.equal(required(fresh.request.modules.find(module => module.module === "dependency")).source,
           'from graphql_desk import gql\nq=gql("{missing}")\n');
       } else if (input === "schema") {
         assert.equal(fresh.request.schemas[0].text, "type Query { title: Int }");
@@ -1913,11 +2095,11 @@ test("in-flight artifacts abort and cannot publish after dependency, schema, con
         fixture.candidates(["main.py", "dependency.py"]);
       }
       if (input === "interpreter") fixture.interpreter("");
-      const api = input === "interpreter" ? pythonApi(fixture) : null;
-      let started;
-      const ready = new Promise(resolve => { started = resolve; });
+      const api = input === "interpreter" ? pythonApi(fixture) : undefined;
+      let started!: () => void;
+      const ready = new Promise<void>(resolve => { started = resolve; });
       let artifactCalls = 0;
-      let signal;
+      let signal: AbortSignal | undefined;
       let requestObservedAbort = false;
       const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
         const worker = createAnalysisWorker(options);
@@ -1925,8 +2107,8 @@ test("in-flight artifacts abort and cannot publish after dependency, schema, con
           if (message.op === "artifacts" && artifactCalls++ === 0) {
             signal = requestOptions?.signal;
             started();
-            return new Promise((_, reject) => signal.addEventListener("abort", () => {
-              requestObservedAbort = signal.aborted;
+            return new Promise((_, reject) => required(signal).addEventListener("abort", () => {
+              requestObservedAbort = required(signal).aborted;
               reject(new Error("Worker request aborted"));
             }, { once: true }));
           }
@@ -1941,19 +2123,19 @@ test("in-flight artifacts abort and cannot publish after dependency, schema, con
       await ready;
       if (input === "dependency") {
         await fs.writeFile(dependencyPath, 'from graphql_desk import gql\nq=gql("{missing}")\n');
-        fixture.watchers.find(item => item.pattern.pattern === "**/*").fire(Uri.file(dependencyPath));
+        required(fixture.watchers.find(item => item.pattern.pattern === "**/*")).fire(Uri.file(dependencyPath));
       } else if (input === "schema") {
         schema.text = "type Query { title: Int }";
         schema.version += 1;
-        fixture.watchers.find(item => item.pattern.pattern.endsWith(".graphql")).fire(schema.uri);
+        required(fixture.watchers.find(item => item.pattern.pattern.endsWith(".graphql"))).fire(schema.uri);
       } else if (input === "project-config") {
         const configPath = path.join(fixture.root, "pyproject.toml");
         await fs.appendFile(configPath, 'client_directives=["local"]\n');
-        fixture.watchers.find(item => item.pattern.pattern === "**/*").fire(Uri.file(configPath));
+        required(fixture.watchers.find(item => item.pattern.pattern === "**/*")).fire(Uri.file(configPath));
       } else {
-        api.select({ id: "changed", path: "changed-environment" });
+        required(api).select({ id: "changed", path: "changed-environment" });
       }
-      assert.equal(signal.aborted, true, `${input} invalidation reaches active artifact generation`);
+      assert.equal(required(signal).aborted, true, `${input} invalidation reaches active artifact generation`);
       assert.equal(requestObservedAbort, true, "the pending worker-side request observes cancellation before resolving");
       assert.equal(await pending, null, "a late result from the invalidated artifact request cannot publish");
 
@@ -1989,58 +2171,58 @@ test("untrusted, cancelled, superseded and disposed captures cannot publish or l
 
 test("explicit remote refresh survives typing without HTTP, but changed credentials/config remove contexts", async t => {
   let requests = 0;
-  const completed = [];
+  const completed: string[] = [];
   const payload = JSON.stringify({ data: introspectionFromSchema(buildSchema("type Query { title: String }")) });
   const server = http.createServer((request, response) => {
     requests += 1;
     serveIntrospection(request, response, payload, completed);
   });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  await listen(server);
   t.after(() => new Promise(resolve => server.close(resolve)));
-  const fixture = await setup(t, `schema={url="http://127.0.0.1:${server.address().port}/graphql",headers={"X-Key"="\${env:TOKEN}"}}\n`);
-  let environment = { TOKEN: "PRIVATE_SECRET", UNRELATED: "NEVER_SEND" };
-  const messages = [];
-  const statuses = [];
-  const reports = [];
+  const fixture = await setup(t, `schema={url="http://127.0.0.1:${localPort(server)}/graphql",headers={"X-Key"="\${env:TOKEN}"}}\n`);
+  let environment: NodeJS.ProcessEnv = { TOKEN: "PRIVATE_SECRET", UNRELATED: "NEVER_SEND" };
+  const messages: WorkerMessage[] = [];
+  const statuses: (string | null)[] = [];
+  const reports: string[] = [];
   const controller = createAnalysisController(fixture.vscode, { status: value => statuses.push(value), report: value => reports.push(value), environment: () => environment, workerFactory: options => {
     const worker = createAnalysisWorker(options);
     return { ...worker, request(message) { messages.push(message); return worker.request(message); } };
   } }); t.after(() => controller.dispose());
   let snapshot = controller.snapshot(fixture.main);
-  assert.equal((await controller.analyze(snapshot)).request.schemas.length, 0); assert.equal(requests, 0);
+  assert.equal(required(await controller.analyze(snapshot)).request.schemas.length, 0); assert.equal(requests, 0);
   assert.equal(statuses.at(-1), "Schema unavailable");
   await controller.refresh(); assert.ok(requests > 0); assert.equal(reports.at(-1), "Schema refreshed.");
   const fetched = requests;
-  let bundle = await controller.analyze(snapshot); assert.equal(bundle.request.schemas.length, 1);
+  let bundle = required(await controller.analyze(snapshot)); assert.equal(bundle.request.schemas.length, 1);
   assert.equal(statuses.at(-1), null);
   fixture.main.text += "# typing\n"; fixture.main.version += 1; fixture.main.isDirty = true;
   fixture.events.onDidChangeTextDocument.fire({ document: fixture.main });
   snapshot = controller.snapshot(fixture.main);
-  bundle = await controller.analyze(snapshot); assert.equal(bundle.request.schemas.length, 1); assert.equal(requests, fetched);
-  const refresh = messages.find(message => message.op === "refresh");
+  bundle = required(await controller.analyze(snapshot)); assert.equal(bundle.request.schemas.length, 1); assert.equal(requests, fetched);
+  const refresh = required(messages.find(message => message.op === "refresh"));
   assert.deepEqual({ ...refresh.environment }, { TOKEN: "PRIVATE_SECRET" });
   assert.match(refresh.credential_revision, /^[0-9a-f-]{36}$/);
   assert.equal(JSON.stringify(messages.filter(message => message.op !== "refresh")).includes("PRIVATE_SECRET"), false);
   environment = { TOKEN: "CHANGED" };
   assert.equal(await controller.isCurrent(bundle, snapshot), false);
-  bundle = await controller.analyze(snapshot); assert.equal(bundle.request.schemas.length, 0); assert.equal(requests, fetched);
+  bundle = required(await controller.analyze(snapshot)); assert.equal(bundle.request.schemas.length, 0); assert.equal(requests, fetched);
   await controller.refresh();
   assert.deepEqual(reports, ["Schema refreshed.", "Schema refreshed."],
     `Loopback refresh started ${requests - fetched} requests; completed operations: ${JSON.stringify(completed.slice(fetched))}`);
   assert.ok(requests > fetched);
   assert.equal(completed.length, requests);
-  assert.equal((await controller.analyze(snapshot)).request.schemas.length, 1);
+  assert.equal(required(await controller.analyze(snapshot)).request.schemas.length, 1);
   await fs.appendFile(path.join(fixture.root, "pyproject.toml"), 'client_directives=["local"]\n');
   fixture.events.onDidChangeConfiguration.fire();
-  assert.equal((await controller.analyze(snapshot)).request.schemas.length, 0);
+  assert.equal(required(await controller.analyze(snapshot)).request.schemas.length, 0);
 });
 
 test("refresh does not offer stale remote targets when its queued capture is invalidated", async t => {
   const fixture = await setup(t, 'schema={url="http://127.0.0.1:1/graphql"}\n');
-  let release;
-  let started;
-  const ready = new Promise(resolve => { started = resolve; });
-  const held = new Promise(resolve => { release = resolve; });
+  let release!: () => void;
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
   let holdNextPrepare = false;
   let choices = 0;
   fixture.vscode.window.showQuickPick = async values => { choices += 1; return values[0]; };
@@ -2074,20 +2256,20 @@ test("refresh does not offer stale remote targets when its queued capture is inv
 
 
 test("opt-in polling reuses authenticated refresh, retains source-edit deadlines and stops on config disable", async t => {
-  const headers = [];
+  const headers: (string | string[] | undefined)[] = [];
   let fail = false;
   const payload = JSON.stringify({ data: introspectionFromSchema(buildSchema("type Query { title: String }")) });
   const server = http.createServer((request, response) => {
     headers.push(request.headers["x-key"]); request.resume(); response.setHeader("Content-Type", "application/json");
     if (fail) { response.statusCode = 503; response.end("{}"); } else response.end(payload);
   });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  await listen(server);
   t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
-  const fixture = await setup(t, `schema={url="http://127.0.0.1:${server.address().port}/graphql",headers={"X-Key"="\${env:TOKEN}"}}\nschema_refresh_interval=2\n`);
+  const fixture = await setup(t, `schema={url="http://127.0.0.1:${localPort(server)}/graphql",headers={"X-Key"="\${env:TOKEN}"}}\nschema_refresh_interval=2\n`);
   let environment = { TOKEN: "FIRST_PRIVATE" };
   let changes = 0;
-  const reports = [];
-  const pollReplies = [];
+  const reports: string[] = [];
+  const pollReplies: { op: string; status?: string; schemas?: number; unavailable?: number }[] = [];
   const controller = createAnalysisController(fixture.vscode, { environment: () => environment, changed: () => { changes += 1; }, report: value => reports.push(value),
     workerFactory: options => {
       const worker = createAnalysisWorker(options);
@@ -2102,7 +2284,7 @@ test("opt-in polling reuses authenticated refresh, retains source-edit deadlines
   t.after(() => controller.dispose());
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
   const snapshot = () => controller.snapshot(fixture.main);
-  assert.equal((await controller.analyze(snapshot())).request.schemas.length, 0);
+  assert.equal(required(await controller.analyze(snapshot())).request.schemas.length, 0);
   t.mock.timers.tick(1000);
   fixture.main.text += "# dirty source\n"; fixture.main.version += 1; fixture.main.isDirty = true;
   fixture.events.onDidChangeTextDocument.fire({ document: fixture.main });
@@ -2111,8 +2293,8 @@ test("opt-in polling reuses authenticated refresh, retains source-edit deadlines
   t.mock.timers.tick(1000);
   await eventually(() => changes === 2);
   assert.ok(headers.length > 0);
-  assert.ok(headers.every(value => value === "FIRST_PRIVATE"));
-  const firstPolled = await controller.analyze(snapshot());
+  assert.ok(headers.slice().every(value => value === "FIRST_PRIVATE"));
+  const firstPolled = required(await controller.analyze(snapshot()));
   assert.equal(firstPolled.request.schemas.length, 1, JSON.stringify(pollReplies));
   assert.deepEqual(reports, [], "Automatic refreshes do not display periodic notifications");
   const first = headers.length;
@@ -2124,7 +2306,7 @@ test("opt-in polling reuses authenticated refresh, retains source-edit deadlines
   fail = true;
   t.mock.timers.tick(2000);
   await eventually(() => changes === 4);
-  assert.equal((await controller.analyze(snapshot())).request.schemas.length, 0, "A failed poll never reuses a last-good schema as current");
+  assert.equal(required(await controller.analyze(snapshot())).request.schemas.length, 0, "A failed poll never reuses a last-good schema as current");
   const fetched = headers.length;
   const config = path.join(fixture.root, "pyproject.toml");
   await fs.writeFile(config, (await fs.readFile(config, "utf8")).replace("schema_refresh_interval=2", "schema_refresh_interval=0"));
@@ -2138,16 +2320,16 @@ test("opt-in polling reuses authenticated refresh, retains source-edit deadlines
 
 test("polling waits for interactive work without losing its deadline and cancels active HTTP on retirement", async t => {
   let requests = 0;
-  let heldResponse;
+  let heldResponse: http.ServerResponse | undefined;
   const server = http.createServer((request, response) => { requests += 1; request.resume(); heldResponse = response; });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  await listen(server);
   t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
-  const fixture = await setup(t, `schema="http://127.0.0.1:${server.address().port}/graphql"\nschema_refresh_interval=1\n`);
-  let release;
-  let entered;
+  const fixture = await setup(t, `schema="http://127.0.0.1:${localPort(server)}/graphql"\nschema_refresh_interval=1\n`);
+  let release!: () => void;
+  let entered!: () => void;
   let hold = false;
-  const ready = new Promise(resolve => { entered = resolve; });
-  const gate = new Promise(resolve => { release = resolve; });
+  const ready = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
   let active = 0;
   let maximum = 0;
   const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
@@ -2175,14 +2357,14 @@ test("polling waits for interactive work without losing its deadline and cancels
   controller.dispose();
   await eventually(() => active === 0);
   const count = requests;
-  heldResponse?.end("{}");
+  (heldResponse as http.ServerResponse | undefined)?.end("{}");
   t.mock.timers.tick(10000);
   assert.equal(requests, count);
 });
 
 test("huge finite polling intervals use safe timeout chunks and untrusted workspaces never fetch", async t => {
   const fixture = await setup(t, 'schema="https://example.invalid/graphql"\nschema_refresh_interval=1e308\n');
-  const messages = [];
+  const messages: WorkerMessage[] = [];
   const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
     const worker = createAnalysisWorker(options);
     return { ...worker, request(message, settings) { messages.push(message); return worker.request(message, settings); } };
@@ -2200,20 +2382,20 @@ test("huge finite polling intervals use safe timeout chunks and untrusted worksp
 });
 
 test("polling revalidates increased intervals before HTTP and fairly refreshes each named schema", async t => {
-  const requests = [];
+  const requests: (string | undefined)[] = [];
   const payload = JSON.stringify({ data: introspectionFromSchema(buildSchema("type Query { title: String }")) });
   const server = http.createServer((request, response) => {
     requests.push(request.url); request.resume(); response.setHeader("Content-Type", "application/json"); response.end(payload);
   });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  await listen(server);
   t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
   const fixture = await setup(t);
   const config = path.join(fixture.root, "pyproject.toml");
   const text = `[tool.graphql-desk]\nschema_refresh_interval=1\n` + ["alpha", "beta"].map(name =>
-    `[[tool.graphql-desk.schemas]]\nname="${name}"\nschema="http://127.0.0.1:${server.address().port}/${name}"\nschema_output="graphql_desk_generated/${name}.pyi"\n`).join("");
+    `[[tool.graphql-desk.schemas]]\nname="${name}"\nschema="http://127.0.0.1:${localPort(server)}/${name}"\nschema_output="graphql_desk_generated/${name}.pyi"\n`).join("");
   await fs.writeFile(config, text);
   let changes = 0;
-  const refreshed = [];
+  const refreshed: string[] = [];
   const controller = createAnalysisController(fixture.vscode, { changed: () => { changes += 1; }, workerFactory: options => {
     const worker = createAnalysisWorker(options);
     return { ...worker, request(message, settings) {
@@ -2230,7 +2412,7 @@ test("polling revalidates increased intervals before HTTP and fairly refreshes e
   assert.deepEqual(refreshed, [], "The old due callback cannot fetch under a longer current interval");
   assert.equal(changes, 1, "Observed configuration changes invalidate displayed analysis without another user request");
   t.mock.timers.tick(9999);
-  assert.deepEqual(requests, []);
+  assert.deepEqual([...requests], []);
   t.mock.timers.tick(1);
   await eventually(() => changes === 2);
   t.mock.timers.tick(1);
@@ -2257,9 +2439,9 @@ test("automatic HTTP is aborted on trust loss, interpreter changes and workspace
     const server = http.createServer(request => {
       requests += 1; request.resume(); request.socket.once("close", () => { closed = true; });
     });
-    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    await listen(server);
     t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
-    const fixture = await setup(t, `schema="http://127.0.0.1:${server.address().port}/graphql"\nschema_refresh_interval=1\n`);
+    const fixture = await setup(t, `schema="http://127.0.0.1:${localPort(server)}/graphql"\nschema_refresh_interval=1\n`);
     const controller = createAnalysisController(fixture.vscode);
     t.after(() => controller.dispose());
     t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
@@ -2283,8 +2465,8 @@ test("automatic HTTP is aborted on trust loss, interpreter changes and workspace
   }
 });
 
-function serveIntrospection(request, response, payload, completed) {
-  const chunks = [];
+function serveIntrospection(request: http.IncomingMessage, response: http.ServerResponse, payload: string, completed: string[]) {
+  const chunks: Buffer[] = [];
   request.on("data", chunk => chunks.push(chunk));
   request.once("end", () => {
     const { operationName } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -2296,17 +2478,17 @@ function serveIntrospection(request, response, payload, completed) {
 test("explicit refresh preempts automatic HTTP while retaining normal foreground notifications", async t => {
   let requests = 0;
   let automaticClosed = false;
-  const completed = [];
+  const completed: string[] = [];
   const payload = JSON.stringify({ data: introspectionFromSchema(buildSchema("type Query { title: String }")) });
   const server = http.createServer((request, response) => {
     requests += 1;
     if (requests === 1) { request.resume(); request.socket.once("close", () => { automaticClosed = true; }); return; }
     serveIntrospection(request, response, payload, completed);
   });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  await listen(server);
   t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
-  const fixture = await setup(t, `schema="http://127.0.0.1:${server.address().port}/graphql"\nschema_refresh_interval=1\n`);
-  const reports = [];
+  const fixture = await setup(t, `schema="http://127.0.0.1:${localPort(server)}/graphql"\nschema_refresh_interval=1\n`);
+  const reports: string[] = [];
   const controller = createAnalysisController(fixture.vscode, { report: value => reports.push(value) });
   t.after(() => controller.dispose());
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
@@ -2318,18 +2500,18 @@ test("explicit refresh preempts automatic HTTP while retaining normal foreground
   assert.equal(automaticClosed, true);
   assert.ok(requests > 1);
   assert.deepEqual(reports, ["Schema refreshed."], `Completed loopback responses: ${JSON.stringify(completed)}`);
-  assert.equal((await controller.analyze(snapshot)).request.schemas.length, 1);
+  assert.equal(required(await controller.analyze(snapshot)).request.schemas.length, 1);
 });
 
 test("cancelling a resolved automatic prepare cannot install its watchers before foreground refresh", async t => {
   const payload = JSON.stringify({ data: introspectionFromSchema(buildSchema("type Query { title: String }")) });
-  const completed = [];
+  const completed: string[] = [];
   const server = http.createServer((request, response) => serveIntrospection(request, response, payload, completed));
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  await listen(server);
   t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
-  const fixture = await setup(t, `schema="http://127.0.0.1:${server.address().port}/graphql"\nschema_refresh_interval=1\n`);
+  const fixture = await setup(t, `schema="http://127.0.0.1:${localPort(server)}/graphql"\nschema_refresh_interval=1\n`);
   const cancelledPath = path.join(fixture.root, "cancelled-schema.graphql");
-  let foreground;
+  let foreground: ReturnType<Controller["refresh"]> | undefined;
   let intercepted = false;
   const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
     const worker = createAnalysisWorker(options);
@@ -2339,7 +2521,7 @@ test("cancelling a resolved automatic prepare cannot install its watchers before
         intercepted = true;
         foreground = controller.refresh();
         await new Promise(resolve => setImmediate(resolve));
-        assert.equal(settings.signal.aborted, true);
+        assert.equal(required(settings?.signal).aborted, true);
         return { ...result, local_schemas: [{ project: result.remote_schemas[0].project, schema_name: "default",
           path: cancelledPath, canonical_path: cancelledPath }] };
       }
@@ -2352,16 +2534,16 @@ test("cancelling a resolved automatic prepare cannot install its watchers before
   await eventually(() => foreground !== undefined);
   await foreground;
   assert.equal(fixture.watchers.some(watcher => watcher.pattern.pattern === "cancelled-schema.graphql"), false);
-  assert.equal((await controller.analyze(controller.snapshot(fixture.main))).request.schemas.length, 1,
+  assert.equal(required(await controller.analyze(controller.snapshot(fixture.main))).request.schemas.length, 1,
     `Completed loopback responses: ${JSON.stringify(completed)}`);
 });
 
 test("edit storms coalesce into one latest capture and cancelling one provider preserves shared work", async t => {
   const fixture = await setup(t);
-  let release;
-  let started;
-  const ready = new Promise(resolve => { started = resolve; });
-  const held = new Promise(resolve => { release = resolve; });
+  let release!: () => void;
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
   let prepares = 0;
   const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
     const worker = createAnalysisWorker(options);
@@ -2373,7 +2555,7 @@ test("edit storms coalesce into one latest capture and cancelling one provider p
   const cancelled = { isCancellationRequested: false };
   const first = controller.analyze(controller.snapshot(fixture.main), cancelled);
   await ready;
-  const pending = [];
+  const pending: ReturnType<Controller["analyze"]>[] = [];
   for (let index = 0; index < 50; index += 1) {
     fixture.main.version += 1; fixture.main.text += "# edit\n"; fixture.main.isDirty = true;
     fixture.events.onDidChangeTextDocument.fire({ document: fixture.main });
@@ -2382,7 +2564,7 @@ test("edit storms coalesce into one latest capture and cancelling one provider p
   cancelled.isCancellationRequested = true;
   release();
   assert.equal(await first, null);
-  const results = await Promise.all(pending);
+  const results = (await Promise.all(pending)).map(required);
   assert.equal(prepares, 2);
   assert.ok(results.every(Boolean));
   assert.ok(results.every(result => result === results[0]));
@@ -2397,10 +2579,10 @@ test("edit storms coalesce into one latest capture and cancelling one provider p
 
 test("artifact publication and a newer analysis both survive queue coalescing", async t => {
   const fixture = await setup(t);
-  let release;
-  let started;
-  const ready = new Promise(resolve => { started = resolve; });
-  const held = new Promise(resolve => { release = resolve; });
+  let release!: () => void;
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
   let currentCalls = 0;
   let artifactCalls = 0;
   let analyzeCalls = 0;
@@ -2415,7 +2597,7 @@ test("artifact publication and a newer analysis both survive queue coalescing", 
   } }); t.after(() => controller.dispose());
 
   const snapshot = controller.snapshot(fixture.main);
-  const bundle = await controller.analyze(snapshot);
+  const bundle = required(await controller.analyze(snapshot));
   assert.ok(bundle);
   const current = controller.isCurrent(bundle, snapshot);
   await ready;
@@ -2440,7 +2622,7 @@ test("same-input provider analysis does not stale an equivalent generated typing
   t.after(() => controller.dispose());
   const snapshot = controller.snapshot(fixture.main);
   assert.ok(await controller.analyze(snapshot));
-  const generated = await controller.artifacts(snapshot);
+  const generated = required(await controller.artifacts(snapshot));
   assert.ok(generated?.isCurrent());
   assert.ok(await controller.analyze(snapshot));
   assert.equal(generated.isCurrent(), true, "an equivalent analysis preserves artifact eligibility");
@@ -2459,7 +2641,7 @@ test("a rebuilt analysis cannot revive artifacts after a failed current check", 
 
   const snapshot = controller.snapshot(fixture.main);
   const analysis = await controller.analyze(snapshot);
-  const generated = await controller.artifacts(snapshot);
+  const generated = required(await controller.artifacts(snapshot));
   assert.ok(generated?.isCurrent());
   assert.equal(await controller.isCurrent(analysis, snapshot), false);
   assert.equal(generated.isCurrent(), false);
@@ -2470,10 +2652,10 @@ test("a rebuilt analysis cannot revive artifacts after a failed current check", 
 
 test("an invalidated queued analysis is skipped before worker dispatch", async t => {
   const fixture = await setup(t);
-  let release;
-  let started;
-  const ready = new Promise(resolve => { started = resolve; });
-  const held = new Promise(resolve => { release = resolve; });
+  let release!: () => void;
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
   let prepares = 0;
   const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
     const worker = createAnalysisWorker(options);
@@ -2506,10 +2688,10 @@ test("an invalidated queued analysis is skipped before worker dispatch", async t
 
 test("quarantine aborts active artifact work and sends the owned manifest to the matching worker", async t => {
   const fixture = await setup(t);
-  let artifactStarted;
-  const started = new Promise(resolve => { artifactStarted = resolve; });
+  let artifactStarted!: () => void;
+  const started = new Promise<void>(resolve => { artifactStarted = resolve; });
   let invalidations = 0;
-  let quarantineRequest;
+  let quarantineRequest: WorkerMessage | undefined;
   const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
     const worker = createAnalysisWorker(options);
     return { ...worker,
@@ -2517,7 +2699,7 @@ test("quarantine aborts active artifact work and sends the owned manifest to the
       request(message, settings) {
         if (message.op === "artifacts") return new Promise((_resolve, reject) => {
           artifactStarted();
-          settings.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+          required(settings?.signal).addEventListener("abort", () => reject(new Error("aborted")), { once: true });
         });
         if (message.op === "quarantine") { quarantineRequest = message; return Promise.resolve({ ok: true, id: message.id }); }
         return worker.request(message, settings);
@@ -2537,10 +2719,11 @@ test("quarantine aborts active artifact work and sends the owned manifest to the
 
   assert.equal(await artifacts, null, "aborted artifact work cannot return a late generation");
   assert.ok(reply?.ok);
-  assert.equal(quarantineRequest.workspace, process.platform === "win32" ? expectedWorkspace.toLowerCase() : expectedWorkspace);
+  assert.equal(required(quarantineRequest).workspace, process.platform === "win32" ? expectedWorkspace.toLowerCase() : expectedWorkspace);
+  assert.ok(quarantineRequest);
   assert.equal(quarantineRequest.op, "quarantine");
-  assert.deepEqual(quarantineRequest.projects, projects);
-  assert.deepEqual(quarantineRequest.invalidated_owners, invalidatedOwners);
+  assert.deepEqual(required(quarantineRequest).projects, projects);
+  assert.deepEqual(required(quarantineRequest).invalidated_owners, invalidatedOwners);
   assert.ok(invalidations > 0, "the old worker is terminated before quarantine is requested");
 });
 
@@ -2569,13 +2752,13 @@ test("selective post-analysis quarantine keeps the current snapshot valid", asyn
 });
 
 test("explicit refresh cancellation aborts the worker and cannot admit a late remote schema", async t => {
-  let entered;
-  const requested = new Promise(resolve => { entered = resolve; });
+  let entered!: () => void;
+  const requested = new Promise<void>(resolve => { entered = resolve; });
   const server = http.createServer(request => { request.resume(); entered(); });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  await listen(server);
   t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
-  const fixture = await setup(t, `schema="http://127.0.0.1:${server.address().port}/graphql"\n`, { deferCleanup: true });
-  const cancellation = event();
+  const fixture = await setup(t, `schema="http://127.0.0.1:${localPort(server)}/graphql"\n`, { deferCleanup: true });
+  const cancellation = event<unknown>();
   const token = { isCancellationRequested: false, onCancellationRequested: cancellation.subscribe };
   fixture.vscode.ProgressLocation = { Notification: 15 };
   fixture.vscode.window.withProgress = async (options, action) => { assert.equal(options.cancellable, true); return action({}, token); };
@@ -2625,9 +2808,9 @@ test("credentials changing during explicit network refresh cannot publish the ol
   let environment = { TOKEN: "first" };
   const payload = JSON.stringify({ data: introspectionFromSchema(buildSchema("type Query { title: String }")) });
   const server = http.createServer((request, response) => { request.resume(); environment = { TOKEN: "changed-during-fetch" }; response.setHeader("Content-Type", "application/json"); response.end(payload); });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  await listen(server);
   t.after(() => new Promise(resolve => server.close(resolve)));
-  const fixture = await setup(t, `schema={url="http://127.0.0.1:${server.address().port}/graphql",headers={"X-Key"="\${env:TOKEN}"}}\n`);
+  const fixture = await setup(t, `schema={url="http://127.0.0.1:${localPort(server)}/graphql",headers={"X-Key"="\${env:TOKEN}"}}\n`);
   const controller = createAnalysisController(fixture.vscode, { environment: () => environment }); t.after(() => controller.dispose());
   await controller.refresh();
   const bundle = await controller.analyze(controller.snapshot(fixture.main));
@@ -2657,7 +2840,7 @@ test("diagnostics checks closed disk changes once after calculation, including w
   } });
   t.after(() => controller.dispose());
   const snapshot = controller.snapshot(fixture.main);
-  let nextSchema;
+  let nextSchema: string | undefined;
   let failCalculation = false;
   const features = createLanguageFeatures({ ...controller, clientDirectives(bundle, call) {
     if (nextSchema) {
@@ -2704,7 +2887,7 @@ test("a missed closed disk edit clears failed freshness so the very next analysi
   assert.equal(await controller.isCurrent(first, snapshot), false);
   const fresh = await controller.analyze(snapshot);
   assert.ok(fresh); assert.notEqual(fresh, first);
-  const module = fresh.request.modules.find(item => item.module === "dependency");
+  const module = required(fresh.request.modules.find(item => item.module === "dependency"));
   assert.equal(module.source, edited);
   const features = createLanguageFeatures(controller);
   const diagnostics = await features.diagnostics({ uri: module.uri, version: module.version, text: module.source });
@@ -2727,9 +2910,9 @@ test("real worker retains associated unsaved sources through an aliased workspac
   const controller = createAnalysisController(fixture.vscode); t.after(() => controller.dispose());
   const snapshot = controller.snapshot(unsaved);
   assert.equal(fixture.vscode.workspace.getWorkspaceFolder(Uri.parse(snapshot.uri)), undefined, "Canonical identity differs from the lexical workspace URI");
-  const bundle = await controller.analyze(snapshot); assert.ok(bundle);
+  const bundle = required(await controller.analyze(snapshot)); assert.ok(bundle);
   const mapped = controller.mapSnapshot(snapshot, bundle);
-  assert.equal(bundle.request.modules.find(item => item.uri === mapped.uri).source, unsaved.text);
+  assert.equal(required(bundle.request.modules.find(item => item.uri === mapped.uri)).source, unsaved.text);
   assert.equal(controller.resolveUri(mapped.uri).toString(), unsaved.uri.toString());
   assert.equal(await controller.isCurrent(bundle, mapped), true);
   assert.ok(await controller.analyze(controller.snapshot(fixture.main)));
@@ -2752,11 +2935,11 @@ test("deepest canonical workspace owns a nested alias even when native lookup ch
   fixture.vscode.workspace.findFiles = async () => [Uri.file(path.join(alias, "main.py"))];
   const document = fixture.document("nested/main.py", source);
   document.uri = Uri.file(path.join(alias, "main.py"));
-  let selectedWorkspace;
+  let selectedWorkspace!: string;
   const controller = createAnalysisController(fixture.vscode, { workerFactory: options => { selectedWorkspace = options.workspace; return createAnalysisWorker(options); } });
   t.after(() => controller.dispose());
   const snapshot = controller.snapshot(document);
-  const bundle = await controller.analyze(snapshot); assert.ok(bundle);
+  const bundle = required(await controller.analyze(snapshot)); assert.ok(bundle);
   assert.equal(selectedWorkspace.toLowerCase(), (await fs.realpath(nested)).toLowerCase());
   assert.equal(await controller.isCurrent(bundle, controller.mapSnapshot(snapshot, bundle)), true);
   assert.equal(await controller.analyze({ uri: Uri.file(path.dirname(fixture.root)).toString(), version: 1, text: "" }), null);
@@ -2839,7 +3022,7 @@ test("missing API or unresolved/non-file executables never launch a worker and c
   const controller = createAnalysisController(fixture.vscode, { workerFactory: options => { launches += 1; return createAnalysisWorker(options); } }); t.after(() => controller.dispose());
   const snapshot = controller.snapshot(fixture.main);
   assert.equal(await controller.analyze(snapshot), null); assert.equal(launches, 0);
-  let result;
+  let result: ResolvedEnvironment | undefined;
   pythonApi(fixture, { resolve: () => Promise.resolve(result) });
   assert.equal(await controller.analyze(snapshot), null); assert.equal(launches, 0);
   result = { executable: { uri: { scheme: "remote", fsPath: python } } };
@@ -2853,8 +3036,8 @@ test("missing API or unresolved/non-file executables never launch a worker and c
 test("delayed Python activation cannot resolve or launch after trust loss, disposal or override changes", async t => {
   for (const mode of ["trust", "dispose", "override"]) {
     const fixture = await setup(t); fixture.interpreter("");
-    let entered; const started = new Promise(resolve => { entered = resolve; });
-    let release; const held = new Promise(resolve => { release = resolve; });
+    let entered!: () => void; const started = new Promise<void>(resolve => { entered = resolve; });
+    let release!: (value: PythonApi) => void; const held = new Promise<PythonApi>(resolve => { release = resolve; });
     const selected = pythonApi(fixture, { activate: () => { entered(); return held; } });
     let launches = 0;
     const controller = createAnalysisController(fixture.vscode, { workerFactory: options => { launches += 1; return createAnalysisWorker(options); } }); t.after(() => controller.dispose());
@@ -2870,8 +3053,8 @@ test("delayed Python activation cannot resolve or launch after trust loss, dispo
 test("late selected-environment resolutions cannot survive a switch, trust loss, disposal or config change", async t => {
   for (const mode of ["switch", "trust", "dispose", "override"]) {
     const fixture = await setup(t); fixture.interpreter("");
-    let entered; const started = new Promise(resolve => { entered = resolve; });
-    let release; const held = new Promise(resolve => { release = resolve; });
+    let entered!: () => void; const started = new Promise<void>(resolve => { entered = resolve; });
+    let release!: (value: ResolvedEnvironment) => void; const held = new Promise<ResolvedEnvironment>(resolve => { release = resolve; });
     const selected = pythonApi(fixture, { resolve: () => { entered(); return held; } });
     let launches = 0;
     const controller = createAnalysisController(fixture.vscode, { workerFactory: options => { launches += 1; return createAnalysisWorker(options); } }); t.after(() => controller.dispose());
@@ -2896,10 +3079,10 @@ test("selected-environment events evict only their affected workspace and unchan
   first.vscode.workspace.findFiles = async pattern => [Uri.file(path.join(pattern.base.uri.fsPath, "main.py"))];
   const selected = pythonApi(first);
   const choices = new Map([[folderA.uri.toString(), { id: "a", path: "environment-a" }], [folderB.uri.toString(), { id: "b", path: "environment-b" }]]);
-  const resources = [];
+  const resources: string[] = [];
   selected.api.environments.getActiveEnvironmentPath = resource => { resources.push(resource.toString()); return choices.get(resource.toString()); };
   selected.api.environments.resolveEnvironment = () => Promise.resolve({ executable: { uri: Uri.file(python) } });
-  const disposals = [];
+  const disposals: string[] = [];
   const controller = createAnalysisController(first.vscode, { workerFactory: options => {
     const worker = createAnalysisWorker(options); return { ...worker, dispose() { disposals.push(options.workspace); worker.dispose(); } };
   } }); t.after(() => controller.dispose());
@@ -2962,7 +3145,7 @@ test("local schema watchers retire with their state while live external buffers 
   const replacement = path.join(external.root, "replacement.graphql");
   const configPath = path.join(fixture.root, "pyproject.toml");
   const replacementConfig = `[tool.graphql-desk]\nschema="${replacement.replaceAll("\\", "/")}"\nschema_output="graphql_desk_generated/default.pyi"\n`;
-  const projectWatch = fixture.watchers.find(watcher => watcher.pattern.pattern === "**/*");
+  const projectWatch = required(fixture.watchers.find(watcher => watcher.pattern.pattern === "**/*"));
   await fs.writeFile(configPath, replacementConfig);
   projectWatch.fire(Uri.file(configPath));
   assert.equal(await controller.analyze(snapshot), null);
@@ -2988,7 +3171,7 @@ test("local schema watchers retire with their state while live external buffers 
   const generatedStub = path.join(fixture.root, "graphql_desk_generated", "default.pyi");
   await fs.mkdir(path.dirname(generatedStub), { recursive: true });
   await fs.writeFile(generatedStub, "# Generated by GraphQL Desk; analysis session test\nclass Generated: ...\n");
-  const folderWatch = fixture.watchers.find(watcher => watcher.pattern.pattern === "**/*");
+  const folderWatch = required(fixture.watchers.find(watcher => watcher.pattern.pattern === "**/*"));
   folderWatch.fire(Uri.file(generatedStub));
   fixture.vscode.workspace.workspaceFolders = [];
   fixture.events.onDidChangeWorkspaceFolders.fire();
@@ -2999,7 +3182,7 @@ test("local schema watchers retire with their state while live external buffers 
   fixture.vscode.workspace.workspaceFolders = [folder];
   fixture.events.onDidChangeWorkspaceFolders.fire();
   assert.ok(await controller.analyze(snapshot)); assert.equal(live().length, 1);
-  const readdedFolderWatch = fixture.watchers.find(watcher => watcher.pattern.pattern === "**/*" && !watcher.disposed);
+  const readdedFolderWatch = required(fixture.watchers.find(watcher => watcher.pattern.pattern === "**/*" && !watcher.disposed));
   const afterReadd = invalidations;
   await fs.writeFile(generatedStub, "class UserOwned: ...\n");
   await fs.unlink(generatedStub);
@@ -3016,10 +3199,10 @@ test("local schema watchers retire with their state while live external buffers 
 
 test("Pyright config requests wait for in-flight worker analysis", async t => {
   const fixture = await setup(t);
-  let analyzeStarted;
-  const started = new Promise(resolve => { analyzeStarted = resolve; });
-  let releaseAnalyze;
-  const hold = new Promise(resolve => { releaseAnalyze = resolve; });
+  let analyzeStarted!: () => void;
+  const started = new Promise<void>(resolve => { analyzeStarted = resolve; });
+  let releaseAnalyze!: () => void;
+  const hold = new Promise<void>(resolve => { releaseAnalyze = resolve; });
   let active = 0;
   let configRequests = 0;
   const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
@@ -3041,7 +3224,7 @@ test("Pyright config requests wait for in-flight worker analysis", async t => {
   const folder = fixture.vscode.workspace.workspaceFolders[0];
   const config = await fs.readFile(path.join(fixture.root, "pyproject.toml"), "utf8");
   const inspection = controller.editPyrightConfig(folder, config, "inspect");
-  const inspected = inspection.then(reply => ({ reply }), error => ({ error }));
+  const inspected = inspection.then(capturedReply, capturedError);
   await new Promise(resolve => realTimeout(resolve, 20));
   assert.equal(configRequests, 0, "config inspection stays queued while analysis owns the worker");
   releaseAnalyze();
@@ -3059,11 +3242,11 @@ for (const scenario of ["inspect recovers", "inspect fails twice", "trust revoke
     const folder = fixture.vscode.workspace.workspaceFolders[0];
     const text = '[tool.pyright]\nstubPath = "custom-stubs"\n';
     const action = scenario === "update fails once" ? "prepare_stub_path" : "inspect";
-    const requests = [];
-    let interrupt;
+    const requests: WorkerMessage[] = [];
+    let interrupt!: () => void;
     const interrupted = new Promise((_, reject) => { interrupt = () => reject(new Error("worker interrupted")); });
-    let started;
-    const firstStarted = new Promise(resolve => { started = resolve; });
+    let started!: () => void;
+    const firstStarted = new Promise<void>(resolve => { started = resolve; });
     const reply = { ok: true, found: true, stub_path: "custom-stubs" };
     const controller = createAnalysisController(fixture.vscode, { workerFactory: () => ({
       invalidate: interrupt,
@@ -3082,7 +3265,7 @@ for (const scenario of ["inspect recovers", "inspect fails twice", "trust revoke
     }) });
     t.after(() => controller.dispose());
     const pending = controller.editPyrightConfig(folder, text, action)
-      .then(value => ({ value }), error => ({ error }));
+      .then(capturedValue, capturedError);
     await configRequestStarted(firstStarted, pending);
     if (scenario === "trust revoked") {
       fixture.vscode.workspace.isTrusted = false;
@@ -3093,7 +3276,7 @@ for (const scenario of ["inspect recovers", "inspect fails twice", "trust revoke
     }
     const result = await pending;
     if (scenario === "inspect recovers") assert.equal(result.value, reply);
-    else assert.match(result.error?.message, /worker action.*failed/);
+    else assert.match(required(result.error).message, /worker action.*failed/);
     if (scenario.startsWith("inspect")) {
       assert.deepEqual(requests.map(request => request.op), ["pyright_config", "pyright_config", "quarantine"]);
       assert.deepEqual(requests[0], requests[1], "the queued retry uses exactly the captured text");
@@ -3107,11 +3290,11 @@ for (const scenario of ["inspect recovers", "inspect fails twice", "trust revoke
 for (const scenario of ["source invalidation", "same-action requests", "trust revocation"]) {
   test(`Pyright config requests handle ${scenario} safely`, async t => {
     const fixture = await setup(t);
-    let releaseAnalysis;
-    const hold = new Promise(resolve => { releaseAnalysis = resolve; });
-    let analysisStarted;
-    const started = new Promise(resolve => { analysisStarted = resolve; });
-    const configRequests = [];
+    let releaseAnalysis!: () => void;
+    const hold = new Promise<void>(resolve => { releaseAnalysis = resolve; });
+    let analysisStarted!: () => void;
+    const started = new Promise<void>(resolve => { analysisStarted = resolve; });
+    const configRequests: string[] = [];
     let active = false;
     const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
       const worker = createAnalysisWorker(options);
@@ -3133,7 +3316,7 @@ for (const scenario of ["source invalidation", "same-action requests", "trust re
     const texts = names.map(name => `[tool.pyright]\nextraPaths = ["${name}"]\n`);
     const inspections = texts.map(text => controller.editPyrightConfig(
       fixture.vscode.workspace.workspaceFolders[0], text, "inspect")
-      .then(reply => ({ reply }), error => ({ error })));
+      .then(capturedReply, capturedError));
     await new Promise(resolve => realTimeout(resolve, 20));
     if (scenario === "source invalidation") {
       fixture.main.version += 1;

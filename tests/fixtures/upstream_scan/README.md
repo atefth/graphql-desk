@@ -32,6 +32,7 @@ the project-local `.tmp/upstream-scan-archives` directory.
 
 ```text
 npm --cache .graphql-desk-local/cache/npm --logs-max=0 pack --ignore-scripts --pack-destination .tmp/upstream-scan-archives https://registry.npmjs.org/@gql.tada/cli-utils/-/cli-utils-1.9.4.tgz https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz
+npm --prefix editor run build
 node scripts/replay_upstream_scan.cjs .tmp/upstream-scan-archives/gql.tada-cli-utils-1.9.4.tgz .tmp/upstream-scan-archives/typescript-5.9.3.tgz
 python -m unittest discover -s tests -p test_upstream_scan_conformance.py
 ```

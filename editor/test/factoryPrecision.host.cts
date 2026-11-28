@@ -1,19 +1,27 @@
-"use strict";
-const assert = require("node:assert/strict");
-const fs = require("node:fs/promises");
-const path = require("node:path");
-const vscode = require("vscode");
+import assert = require("node:assert/strict");
+import fs = require("node:fs/promises");
+import path = require("node:path");
+import vscode = require("vscode");
+import { hoverText, requiredEnv, until as waitFor } from "./recoveryHost.cjs";
 
-async function until(check, label, timeout = 60000) {
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    if (await check()) return true;
-    await new Promise(resolve => setTimeout(resolve, 100));
-  }
-  assert.fail(label);
+type ExpectedWarning = { operand: string; context: string; message: string };
+type HoverEvidence = "initialFinalSource" | "initialLiteralSource" | "initialFinalOperation"
+  | "initialLiteralOperation" | "initialPreciseOperation" | "initialPreciseOperationName"
+  | "initialTupleFragment" | "repairedSource" | "repairedOperationName"
+  | "repairedOperationValue" | "repairedFragmentId" | "repairedFragment";
+type PrecisionEvidence = Record<string, unknown> & Partial<Record<HoverEvidence, string>> & {
+  host: string;
+  extensions: Record<string, { version: string; path: string; active: boolean }>;
+  warnings: { operand: string; code: string; severity: vscode.DiagnosticSeverity; message: string; range: string }[];
+  trace: string[];
+  lifecycle?: Record<string, unknown>;
+};
+
+function until(check: () => boolean | Promise<boolean>, label: string, timeout = 60000) {
+  return waitFor(check, label, timeout);
 }
 
-async function replace(document, before, after) {
+async function replace(document: vscode.TextDocument, before: string, after: string) {
   const source = document.getText();
   const start = source.indexOf(before);
   assert.ok(start >= 0, `Expected source expression: ${before}`);
@@ -22,33 +30,33 @@ async function replace(document, before, after) {
   assert.equal(await vscode.workspace.applyEdit(edit), true);
 }
 
-function diagnostics(document) {
+function diagnostics(document: vscode.TextDocument) {
   return vscode.languages.getDiagnostics(document.uri);
 }
 
-function precisionDiagnostics(document) {
+function precisionDiagnostics(document: vscode.TextDocument) {
   return diagnostics(document).filter(item => item.source === "GraphQL Desk" && String(item.code) === "factory-precision");
 }
 
-function hover(document, name) {
+function hover(document: vscode.TextDocument, name: string) {
   const offset = document.getText().indexOf(name) + 1;
   assert.ok(offset > 0, `Expected a source marker for ${name}`);
-  return vscode.commands.executeCommand("vscode.executeHoverProvider", document.uri, document.positionAt(offset))
-    .then(items => (items || []).flatMap(item => item.contents.map(content => typeof content === "string" ? content : content.value)).join("\n"));
+  return hoverText(document.uri, document.positionAt(offset));
 }
 
-function variableType(name, text) {
+function variableType(name: string, text: string | undefined) {
+  assert.ok(typeof text === "string", name);
   return text.match(new RegExp(`\\(variable\\) ${name}: ([^\\n]+)`))?.[1] || "";
 }
 
-function lineDiagnostics(document, name) {
+function lineDiagnostics(document: vscode.TextDocument, name: string) {
   const offset = document.getText().indexOf(name) + 1;
   assert.ok(offset > 0, `Expected a diagnostic marker for ${name}`);
   const line = document.positionAt(offset).line;
   return diagnostics(document).filter(item => item.range.start.line === line);
 }
 
-function warningContents(document, warning) {
+function warningContents(document: vscode.TextDocument, warning: ExpectedWarning & { item: vscode.Diagnostic }) {
   const text = document.getText();
   const contextStart = text.indexOf(warning.context);
   assert.ok(contextStart >= 0, `Expected warning context ${warning.context}`);
@@ -64,12 +72,12 @@ function warningContents(document, warning) {
   assert.equal(warning.item.message, warning.message);
 }
 
-function assertNoQuarantineFailures(trace, label) {
+function assertNoQuarantineFailures(trace: string[], label: string) {
   const failures = trace.filter(line => /Typing quarantine failed|quarantine (?:request|protocol).*(?:error|failed|rejected)/i.test(line));
   assert.deepEqual(failures, [], `${label}: ${failures.join("\n")}`);
 }
 
-async function assertPrecisionWarnings(document, expectedWarnings, label) {
+async function assertPrecisionWarnings(document: vscode.TextDocument, expectedWarnings: ExpectedWarning[], label: string) {
   await until(() => {
     const current = precisionDiagnostics(document);
     if (current.length !== expectedWarnings.length) return false;
@@ -96,8 +104,8 @@ async function assertPrecisionWarnings(document, expectedWarnings, label) {
   return found;
 }
 
-async function assertPreciseControls(document, label) {
-  let observed;
+async function assertPreciseControls(document: vscode.TextDocument, label: string) {
+  let observed: Record<string, string> | undefined;
   try {
     await until(async () => {
       observed = {
@@ -134,8 +142,8 @@ async function assertPreciseControls(document, label) {
   }
 }
 
-async function assertRepairedControls(document, label) {
-  let observed;
+async function assertRepairedControls(document: vscode.TextDocument, label: string) {
+  let observed: Record<string, string> | undefined;
   await until(async () => {
     observed = {
       sourceOperation: await hover(document, "loose_source_operation"),
@@ -154,7 +162,7 @@ async function assertRepairedControls(document, label) {
   return observed;
 }
 
-async function updateWorkspaceFolders(start, deleteCount, ...folders) {
+async function updateWorkspaceFolders(start: number, deleteCount: number, ...folders: { uri: vscode.Uri; name?: string }[]) {
   let changed = false;
   const listener = vscode.workspace.onDidChangeWorkspaceFolders(() => { changed = true; });
   try {
@@ -163,7 +171,7 @@ async function updateWorkspaceFolders(start, deleteCount, ...folders) {
   } finally { listener.dispose(); }
 }
 
-exports.run = async () => {
+export async function run() {
   const temporaryRoot = process.env.GRAPHQL_DESK_TEST_TEMP_ROOT;
   assert.ok(temporaryRoot, "The host runner must provide its owned temporary root");
   const expectedOsTemp = path.join(temporaryRoot, "os-temp");
@@ -175,25 +183,25 @@ exports.run = async () => {
     process.env.NODE_PATH = process.env.GRAPHQL_DESK_TEST_NODE_PATH;
     require("node:module").Module._initPaths();
   }
-  const workspace = process.env.GRAPHQL_DESK_TEST_WORKSPACE;
+  const workspace = requiredEnv("GRAPHQL_DESK_TEST_WORKSPACE");
   const python = process.env.GRAPHQL_DESK_PYTHON;
   const extensionsRoot = path.resolve(process.env.GRAPHQL_DESK_TEST_EXTENSIONS || "");
   assert.ok(process.env.GRAPHQL_DESK_TEST_EXTENSIONS, "The host runner must provide its isolated extensions directory");
   const sourceUri = vscode.Uri.file(path.join(workspace, "consumer.py"));
-  const results = { host: vscode.version, extensions: {}, warnings: [], trace: [] };
+  const results: PrecisionEvidence = { host: vscode.version, extensions: {}, warnings: [], trace: [] };
   const originalCreateOutputChannel = vscode.window.createOutputChannel;
-  vscode.window.createOutputChannel = (name, ...args) => {
-    const channel = originalCreateOutputChannel.call(vscode.window, name, ...args);
+  vscode.window.createOutputChannel = ((name: string, ...args: unknown[]) => {
+    const channel = Reflect.apply(originalCreateOutputChannel, vscode.window, [name, ...args]) as vscode.OutputChannel;
     if (name !== "GraphQL Desk") return channel;
     return new Proxy(channel, { get(target, property) {
-      if (property === "appendLine") return value => {
+      if (property === "appendLine") return (value: string) => {
         results.trace.push(String(value));
         return target.appendLine(value);
       };
       const value = Reflect.get(target, property, target);
       return typeof value === "function" ? value.bind(target) : value;
     } });
-  };
+  }) as typeof originalCreateOutputChannel;
   try {
     const pinnedCoreExtensions = new Map([["ms-python.python", "2026.10.0"], ["ms-python.vscode-pylance", "2026.4.1"]]);
     const extensionIds = [...pinnedCoreExtensions.keys(), "ms-python.debugpy", "ms-python.vscode-python-envs"];
@@ -280,7 +288,7 @@ exports.run = async () => {
       results.repairedOperationValue = await hover(document, "loose_operation_value");
       results.repairedFragmentId = await hover(document, "loose_fragment_id");
       results.repairedFragment = await hover(document, "loose_fragment_name");
-      results.repairedChecks = {
+      const checks = {
         warningsCleared: precisionDiagnostics(document).length === 0,
         sourceLiteral: /Literal\[['"]SourceLoose['"]\]/.test(results.repairedSource),
         operationLiteral: /Literal\[['"]Second['"]\]/.test(results.repairedOperationName),
@@ -291,9 +299,10 @@ exports.run = async () => {
         operationFallbackErrorCleared: lineDiagnostics(document, "loose_operation_result").length === 0,
         fragmentFallbackErrorCleared: lineDiagnostics(document, "loose_fragment_result").length === 0,
       };
+      results.repairedChecks = checks;
       results.repairedPylanceDiagnostics = diagnostics(document).filter(item => item.source !== "GraphQL Desk")
         .map(item => ({ message: item.message, range: item.range }));
-      return Object.values(results.repairedChecks).every(Boolean);
+      return Object.values(checks).every(Boolean);
     }, "Repairs clear warnings, restore typed overloads, and remove fallback errors");
     assert.ok(repaired, JSON.stringify(results));
     assertNoQuarantineFailures(results.trace, "The repaired source refresh must complete its worker quarantine request");
@@ -302,6 +311,7 @@ exports.run = async () => {
       assert.equal(lineDiagnostics(document, name).length, 0, `${name} should type-check`);
     }
     for (const name of ["final_source_bad", "literal_source_bad", "precise_operation_bad", "precise_operation_bad_variables", "tuple_fragment_id_bad", "tuple_fragment_name_bad"]) {
+      await until(() => lineDiagnostics(document, name).length > 0, `${name} should retain its expected type error`);
       assert.ok(lineDiagnostics(document, name).length > 0, `${name} should retain its expected type error`);
     }
     results.repaired = {
@@ -344,7 +354,9 @@ exports.run = async () => {
       const removedBuffer = removedDocument.getText();
       const removedVersion = removedDocument.version;
       const removedDisk = await fs.readFile(removedSourceUri.fsPath, "utf8");
-      const removedIndex = vscode.workspace.getWorkspaceFolder(removedUri).index;
+      const removedFolder = vscode.workspace.getWorkspaceFolder(removedUri);
+      assert.ok(removedFolder);
+      const removedIndex = removedFolder.index;
       await vscode.window.showTextDocument(document, { preview: false });
       await updateWorkspaceFolders(removedIndex, 1);
       await until(() => !vscode.workspace.getWorkspaceFolder(removedUri) && precisionDiagnostics(removedDocument).length === 0,
@@ -369,18 +381,20 @@ exports.run = async () => {
     results.lifecycle = { removedRootDiagnosticsCleared: Boolean(removedWorkspace), removedBufferPreserved: Boolean(removedWorkspace),
       otherRootDiagnosticsPreserved: Boolean(removedWorkspace),
       userSourceUnsaved: document.isDirty };
-    const selectedStubPath = vscode.workspace.getConfiguration("python", sourceUri).get("analysis.stubPath");
-    results.lifecycle.activeStubRoot = path.resolve(workspace, selectedStubPath);
+    const selectedStubPath = vscode.workspace.getConfiguration("python", sourceUri).get<string>("analysis.stubPath");
+    assert.ok(selectedStubPath);
+    const activeStubRoot = path.resolve(workspace, selectedStubPath);
+    results.lifecycle.activeStubRoot = activeStubRoot;
     results.lifecycle.activeDefaultStub = await fs.readFile(
-      path.join(results.lifecycle.activeStubRoot, "graphql_desk_generated", "default.pyi"), "utf8");
+      path.join(activeStubRoot, "graphql_desk_generated", "default.pyi"), "utf8");
     results.outcome = "factory-precision-diagnostics-observed";
   } catch (error) {
-    results.error = String(error.stack || error);
+    results.error = String(error instanceof Error ? error.stack || error : error);
     results.outcome = "factory-precision-diagnostics-failed";
     throw error;
   } finally {
     vscode.window.createOutputChannel = originalCreateOutputChannel;
-    require("node:fs").writeFileSync(process.env.GRAPHQL_DESK_RESULT_PATH, JSON.stringify(results, null, 2));
+    require("node:fs").writeFileSync(requiredEnv("GRAPHQL_DESK_RESULT_PATH"), JSON.stringify(results, null, 2));
     console.log(`GRAPHQL_DESK_FACTORY_PRECISION ${JSON.stringify(results)}`);
   }
-};
+}

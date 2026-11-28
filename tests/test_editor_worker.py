@@ -732,7 +732,11 @@ class EditorWorkerTests(unittest.TestCase):
             str, cast(list[dict[str, object]], projects[1]["files"])[0]["text"]
         )
         second_files = cast(list[dict[str, object]], second["files"])
-        self.assertIn("FixtureDocument[object, object, object]", first_text)
+        self.assertIn(
+            "FixtureDocument[object, object, "
+            "__graphql_desk_QuarantineMapping[str, object]]",
+            first_text,
+        )
         self.assertEqual(second_text, cast(str, second_files[0]["text"]))
 
     def test_quarantine_rejects_unmatched_owner(self) -> None:

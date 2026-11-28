@@ -1,11 +1,79 @@
-"use strict";
+import test = require("node:test");
+import assert = require("node:assert/strict");
+import languageFeatures = require("../src/languageFeatures");
+import { bundle as fixtureBundle, document, options as fixtureOptions, schema } from "./featureFixtures.cjs";
+import gql = require("graphql");
+import gls = require("graphql-language-service");
+import type { CancellationToken } from "vscode";
 
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const { createLanguageFeatures, registerLanguageFeatures, positionAt, toDecoded } = require("../src/languageFeatures");
-const { bundle, document, options, schema } = require("./featureFixtures.cjs");
-const gql = require("graphql");
-const gls = require("graphql-language-service");
+const { createLanguageFeatures, positionAt, toDecoded } = languageFeatures;
+
+type RegistrationOptions = Parameters<typeof languageFeatures.registerLanguageFeatures>[1];
+type Bundle = Parameters<RegistrationOptions["isCurrent"]>[0];
+type DiagnosticInput = Parameters<ReturnType<typeof createLanguageFeatures>["codeActions"]>[1][number];
+type WorkerCall = Bundle["response"]["calls"][number];
+type CallIndex = NonNullable<WorkerCall["index"]>;
+type ParsedCall = Omit<WorkerCall, "index"> & {
+  index?: Omit<CallIndex, "primary_fragment"> & { primary_fragment?: { name: string | null; type_condition?: string } | null } | null;
+};
+type FixtureOptions = NonNullable<Parameters<typeof fixtureBundle>[1]>;
+type TestFactory = Omit<NonNullable<FixtureOptions["factories"]>[number], "schema_name"> & { schema_name: string | null };
+
+function bundle(source: string, extra?: Omit<FixtureOptions, "factories"> & { factories?: TestFactory[] }) {
+  // The fixture runs the real Python analysis worker and parses its JSON.
+  const value = fixtureBundle(source, extra as FixtureOptions);
+  return value as typeof value & { response: Omit<Bundle["response"], "calls"> & { calls: readonly ParsedCall[] } };
+}
+
+function options(value: ReturnType<typeof bundle>, extra: Partial<RegistrationOptions> = {}): RegistrationOptions {
+  return fixtureOptions(value, extra) as RegistrationOptions;
+}
+
+const cancelledToken = { isCancellationRequested: true } as CancellationToken;
+
+type FixturePoint = { offset: number };
+type FixtureRange = { start: FixturePoint; end: FixturePoint };
+type FixtureUri = { scheme?: string; toString(): string };
+type FixtureDocument = {
+  uri: FixtureUri; version: number; languageId?: string; isClosed?: boolean;
+  getText(): string; positionAt(offset: number): FixturePoint; offsetAt?(position: FixturePoint): number;
+};
+type FixtureEdit = [FixtureUri, FixtureRange, string];
+type FixtureDiagnostic = { code: string; range: FixtureRange };
+type FixtureSymbols = { name: string; detail: string; kind: number };
+type FixtureAction = {
+  kind: number;
+  edit?: { changes: FixtureEdit[] };
+  command?: { command: string; arguments: [{ version: number }] };
+};
+type FixtureProviders = {
+  complete?: { provideCompletionItems(document: FixtureDocument, point: FixturePoint): Promise<unknown> };
+  hover?: unknown;
+  definition?: unknown;
+  references?: { provideReferences(document: FixtureDocument, point: FixturePoint, context: { includeDeclaration: boolean }): Promise<unknown[]> };
+  symbols?: { provideDocumentSymbols(document: FixtureDocument): Promise<FixtureSymbols[]> };
+  actions?: { provideCodeActions(
+    document: FixtureDocument, range: FixtureRange | undefined,
+    context: { diagnostics: FixtureDiagnostic[]; only?: { contains(kind: number): boolean } },
+  ): Promise<FixtureAction[]> };
+};
+type GuardedEdit = { uri: string; version: number; range: { start: number; end: number }; expected: string; replacement: string };
+type GuardedCommand = (change: GuardedEdit) => Promise<boolean>;
+type FixtureTextEditor = {
+  document: FixtureDocument;
+  edit(callback: (edit: { replace(): void }) => void): Promise<boolean>;
+};
+type Registration = ReturnType<typeof languageFeatures.registerLanguageFeatures>;
+
+function registerLanguageFeatures(host: object, options: RegistrationOptions) {
+  // The registration tests use offsets instead of VS Code Position objects.
+  return languageFeatures.registerLanguageFeatures(host as Parameters<typeof languageFeatures.registerLanguageFeatures>[0], options) as unknown as {
+    dispose(): void;
+    refresh(document: FixtureDocument): Promise<void>;
+    prepareRename(document: FixtureDocument, point: FixturePoint): ReturnType<Registration["prepareRename"]>;
+    rename(document: FixtureDocument, point: FixturePoint, name: string): ReturnType<Registration["rename"]>;
+  };
+}
 
 test("actual Python source maps give exact schema/deprecation diagnostics and clear on repair", async () => {
   const value = bundle("# 😀\r\nfrom graphql_desk import gql\r\nq=gql('{ user { missing old } }')");
@@ -13,10 +81,10 @@ test("actual Python source maps give exact schema/deprecation diagnostics and cl
   const service = createLanguageFeatures(options(value));
   const diagnostics = await service.diagnostics(snapshot);
   assert.equal(diagnostics.length, 2);
-  const missing = diagnostics.find((item) => item.code === "graphql.validation");
+  const missing = diagnostics.find((item) => item.code === "graphql.validation")!;
   assert.equal(snapshot.text.slice(missing.range.start, missing.range.end), "missing");
   assert.equal(missing.range.end - missing.range.start, 7);
-  const deprecated = diagnostics.find((item) => item.code === "graphql.deprecation");
+  const deprecated = diagnostics.find((item) => item.code === "graphql.deprecation")!;
   assert.equal(deprecated.severity, 2);
   assert.match(deprecated.message, /Use name/);
   const fixed = bundle("from graphql_desk import gql\nq=gql('{ user { name } }')");
@@ -86,7 +154,7 @@ test("bounded field usage removes only the proven unused leaf, retaining its con
   assert.equal(source.slice(0, actions[0].range.start) + source.slice(actions[0].range.end), source.replace("id name", "id"));
   assert.deepEqual(await service.codeActions(snapshot, [{ ...warning, range: { start: warning.range.start + 1, end: warning.range.end } }]), []);
   assert.deepEqual(await createLanguageFeatures(options(value, { isCurrent: async () => false })).codeActions(snapshot, [warning]), []);
-  assert.deepEqual(await service.codeActions(snapshot, [warning], { isCancellationRequested: true }), []);
+  assert.deepEqual(await service.codeActions(snapshot, [warning], cancelledToken), []);
 });
 
 test("unused leaf actions retain multiline formatting and exact Unicode/CRLF Python ranges", async () => {
@@ -162,7 +230,7 @@ test("stale persisted hashes produce an exact fix only for direct ID literals", 
   const stale = diagnostics.find(item => item.code === "graphql-desk.persisted-hash-mismatch");
   assert.ok(stale);
   assert.match(snapshot.text.slice(stale.range.start, stale.range.end), /^["']sha256:/);
-  const actions = await service.codeActions(snapshot, [{ code: stale.code, range: stale.range }]);
+  const actions = await service.codeActions(snapshot, [{ code: stale.code, range: stale.range } as DiagnosticInput]);
   assert.equal(actions.length, 1);
   assert.equal(snapshot.text.slice(actions[0].range.start, actions[0].range.end), snapshot.text.slice(stale.range.start, stale.range.end));
   assert.match(actions[0].replacement, /^"sha256:[0-9a-f]{64}"$/);
@@ -177,7 +245,7 @@ test("stale persisted hashes produce an exact fix only for direct ID literals", 
     .find(item => item.code === "graphql-desk.persisted-hash-mismatch");
   assert.ok(aliasDiagnostic);
   assert.deepEqual(await aliasService.codeActions(document(aliased), [
-    { code: aliasDiagnostic.code, range: aliasDiagnostic.range },
+    { code: aliasDiagnostic.code, range: aliasDiagnostic.range } as DiagnosticInput,
   ]), []);
 });
 
@@ -190,12 +258,12 @@ test("missing persisted ID action uses only unambiguous document arguments", asy
     item.code === "graphql-desk.persisted-id-missing");
   assert.ok(diagnostic);
   assert.equal(snapshot.text.slice(diagnostic.range.start, diagnostic.range.end), "gql.persisted(document=query)");
-  const actions = await service.codeActions(snapshot, [{ code: diagnostic.code, range: diagnostic.range }]);
+  const actions = await service.codeActions(snapshot, [{ code: diagnostic.code, range: diagnostic.range } as DiagnosticInput]);
   assert.equal(actions.length, 1);
   assert.deepEqual(actions[0].range, { start: source.indexOf("document"), end: source.indexOf("document") });
   assert.match(actions[0].replacement, /^id="sha256:[0-9a-f]{64}", $/);
   assert.deepEqual(await service.codeActions(snapshot, [{ code: diagnostic.code,
-    range: { start: diagnostic.range.start + 1, end: diagnostic.range.end } }]), []);
+    range: { start: diagnostic.range.start + 1, end: diagnostic.range.end } } as DiagnosticInput]), []);
 
   const positionalSource = source.replace("gql.persisted(document=query)", "gql.persisted(query)");
   const positional = bundle(positionalSource);
@@ -205,7 +273,7 @@ test("missing persisted ID action uses only unambiguous document arguments", asy
     item.code === "graphql-desk.persisted-id-missing");
   assert.ok(positionalDiagnostic);
   const positionalActions = await positionalService.codeActions(positionalSnapshot, [
-    { code: positionalDiagnostic.code, range: positionalDiagnostic.range },
+    { code: positionalDiagnostic.code, range: positionalDiagnostic.range } as DiagnosticInput,
   ]);
   assert.equal(positionalActions.length, 1);
   const argumentStart = positionalSource.indexOf("gql.persisted(query)") + "gql.persisted(".length;
@@ -351,7 +419,7 @@ test("hover keeps signatures/descriptions and definitions point to actual SDL fi
   const snapshot = document(value);
   const service = createLanguageFeatures(options(value));
   const offset = snapshot.text.indexOf("name") + 1;
-  const hover = await service.hover(snapshot, offset);
+  const hover = (await service.hover(snapshot, offset))!;
   assert.match(JSON.stringify(hover.contents), /String!/);
   assert.match(JSON.stringify(hover.contents), /Display name/);
   const definitions = await service.definition(snapshot, offset);
@@ -367,7 +435,7 @@ test("definition covers schema arguments, directives, enum/input members, types 
   const snapshot = document(value);
   const service = createLanguageFeatures(options(value));
   for (const [needle, skip, target] of [["id:$id", 0, "id"], ["tag(value", 0, "tag"],
-    ["RED", 0, "RED"], ["filter:{color", 8, "color"], ["$color:Color", 7, "Color"]]) {
+    ["RED", 0, "RED"], ["filter:{color", 8, "color"], ["$color:Color", 7, "Color"]] as const) {
     const definitions = await service.definition(snapshot, source.indexOf(needle) + skip + 1);
     assert.equal(definitions.length, 1, needle);
     assert.equal(value.request.schemas[0].text.slice(definitions[0].range.start, definitions[0].range.end), target, needle);
@@ -378,14 +446,14 @@ test("definition covers schema arguments, directives, enum/input members, types 
   assert.equal(snapshot.text.slice(local[0].range.start, local[0].range.end), "id");
   for (const [needle, skip, expected] of [["tag(value", 1, /Tag a query/],
     ["value:", 1, /Tag argument/], ["RED", 1, /Color.RED/],
-    ["filter:{color", 9, /Filter.color: Color/], ["$color:Color", 8, /Available colors/]]) {
-    const hover = await service.hover(snapshot, source.indexOf(needle) + skip);
+    ["filter:{color", 9, /Filter.color: Color/], ["$color:Color", 8, /Available colors/]] as const) {
+    const hover = (await service.hover(snapshot, source.indexOf(needle) + skip))!;
     assert.match(JSON.stringify(hover.contents), expected, needle);
   }
-  const inputHover = await service.hover(snapshot, source.indexOf("filter:{color") + 9);
+  const inputHover = (await service.hover(snapshot, source.indexOf("filter:{color") + 9))!;
   assert.match(JSON.stringify(inputHover.contents), /Default:/);
   assert.match(JSON.stringify(inputHover.contents), /RED/);
-  const argumentHover = await service.hover(snapshot, source.indexOf("id:$id") + 1);
+  const argumentHover = (await service.hover(snapshot, source.indexOf("id:$id") + 1))!;
   assert.match(JSON.stringify(argumentHover.contents), /Default:/);
 });
 
@@ -410,22 +478,22 @@ test("field hover includes schema arguments and GraphQL defaults in complete and
       const snapshot = document(value);
       const service = createLanguageFeatures(options(value));
       const start = source.indexOf("user");
-      const hover = await service.hover(snapshot, start + 1);
+      const hover = (await service.hover(snapshot, start + 1))!;
       assert.equal(hover.contents, `\`\`\`graphql\n${signature}\n\`\`\`\n\nFind a user\n\nDeprecated: Use viewer`, `${format}: ${query}`);
       assert.deepEqual(hover.range, { start, end: start + 4 });
       if (query.includes("selected:")) assert.equal(await service.hover(snapshot, source.indexOf("selected") + 1), null);
     }
     const value = bundle("from graphql_desk import gql\nq=gql('{ viewer { name } }')", { schema: schemaText, schemaFormat: format });
-    const hover = await createLanguageFeatures(options(value)).hover(document(value), document(value).text.indexOf("viewer") + 1);
+    const hover = (await createLanguageFeatures(options(value)).hover(document(value), document(value).text.indexOf("viewer") + 1))!;
     assert.equal(hover.contents, "```graphql\nQuery.viewer: User\n```");
     const introspection = bundle('from graphql_desk import gql\nq=gql(\'{ __type(name: "User") { name } }\')', { schema: schemaText, schemaFormat: format });
-    const typeHover = await createLanguageFeatures(options(introspection)).hover(document(introspection), document(introspection).text.indexOf("__type") + 1);
-    assert.ok(typeHover.contents.startsWith("```graphql\n__type(name: String!): __Type\n```"));
+    const typeHover = (await createLanguageFeatures(options(introspection)).hover(document(introspection), document(introspection).text.indexOf("__type") + 1))!;
+    assert.ok((typeHover.contents as string).startsWith("```graphql\n__type(name: String!): __Type\n```"));
   }
   const value = bundle("from graphql_desk import gql\nq=gql('{ field }')", {
     schema: 'scalar JSON type Query { "Custom field" field(arg: JSON = {key: 1}): String }',
   });
-  const hover = await createLanguageFeatures(options(value)).hover(document(value), document(value).text.indexOf("field") + 1);
+  const hover = (await createLanguageFeatures(options(value)).hover(document(value), document(value).text.indexOf("field") + 1))!;
   assert.equal(hover.contents, "```graphql\nQuery.field: String\n```\n\nCustom field");
 });
 
@@ -457,7 +525,7 @@ test("fragment references and rename follow imported aliases and re-exports only
   const service = createLanguageFeatures(options(value));
   const main = document(value);
   const spread = source.indexOf("...Card") + 4;
-  const symbol = await service.prepareRename(main, spread);
+  const symbol = (await service.prepareRename(main, spread))!;
   assert.equal(symbol.placeholder, "Card");
   assert.equal(main.text.slice(symbol.range.start, symbol.range.end), "Card");
   const references = await service.references(main, spread, true);
@@ -465,13 +533,13 @@ test("fragment references and rename follow imported aliases and re-exports only
   assert.equal(references.some((item) => item.range.start === source.indexOf("Card")), false);
   const fragmentDocument = { uri: fragment.uri, version: fragment.version, text: fragment.source };
   const fragmentDefinition = fragment.source.indexOf("fragment Card") + "fragment ".length;
-  assert.equal((await service.prepareRename(fragmentDocument, fragmentDefinition)).placeholder, "Card");
+  assert.equal((await service.prepareRename(fragmentDocument, fragmentDefinition))!.placeholder, "Card");
   assert.equal((await service.references(fragmentDocument, fragmentDefinition, true)).length, 2);
-  assert.equal((await service.rename(fragmentDocument, fragmentDefinition, "HeaderCard")).length, 2);
-  const edits = await service.rename(main, spread, "UserCard");
+  assert.equal((await service.rename(fragmentDocument, fragmentDefinition, "HeaderCard"))!.length, 2);
+  const edits = (await service.rename(main, spread, "UserCard"))!;
   assert.equal(edits.length, 2);
   for (const item of edits) {
-    const owner = value.request.modules.find((module) => module.uri === item.module.uri);
+    const owner = value.request.modules.find((module) => module.uri === item.module.uri)!;
     assert.equal(owner.version, item.module.version);
     assert.equal(owner.source.slice(item.range.start, item.range.end), "Card");
     assert.equal(item.replacement, "UserCard");
@@ -490,7 +558,7 @@ test("fragment rename refuses ambiguous spreads and preserves escaped host text"
   const value = bundle(source, { modules: [fragment] });
   const service = createLanguageFeatures(options(value));
   const snapshot = document(value);
-  const edits = await service.rename(snapshot, source.indexOf("...Card") + 4, "UserCard");
+  const edits = (await service.rename(snapshot, source.indexOf("...Card") + 4, "UserCard"))!;
   assert.equal(edits.length, 2);
   const fragmentEdit = edits.find((item) => item.module.uri === fragment.uri);
   assert.ok(fragmentEdit);
@@ -537,11 +605,11 @@ test("same-named fragments from another schema are isolated from references and 
   const references = await service.references(snapshot, spread, true);
   assert.equal(references.length, 2);
   const usersName = source.indexOf("fragment Card", source.indexOf("fragment Card") + 1) + "fragment ".length;
-  assert.equal((await service.prepareRename(snapshot, usersName)).placeholder, "Card");
+  assert.equal((await service.prepareRename(snapshot, usersName))!.placeholder, "Card");
   const usersReferences = await service.references(snapshot, usersName, true);
   assert.equal(usersReferences.length, 1);
   assert.equal(usersReferences[0].range.start, usersName);
-  const edits = await service.rename(snapshot, spread, "ShopCard");
+  const edits = (await service.rename(snapshot, spread, "ShopCard"))!;
   assert.equal(edits.length, 2);
   assert.equal(edits.some((item) => item.range.start === usersName), false);
 });
@@ -551,32 +619,32 @@ test("registered fragment rename exposes fresh plans for the LSP bridge", async 
     source: "from graphql_desk import gql\ncard=gql('fragment Card on User { id }')", is_package: false };
   const source = "from graphql_desk import gql\nfrom fragments import card\nq=gql('{ user { ...Card } }',[card])";
   const value = bundle(source, { modules: [fragment] });
-  const providers = {};
-  const openDocuments = new Map();
+  const providers: FixtureProviders = {};
+  const openDocuments = new Map<string, FixtureDocument>();
   const noop = () => ({ dispose() {} });
   const vscode = {
-    Uri: { parse(value) { return { toString: () => value }; } },
+    Uri: { parse(value: string) { return { toString: () => value }; } },
     commands: { registerCommand() { return noop(); } },
-    Range: class { constructor(start, end) { Object.assign(this, { start, end }); } },
-    Location: class { constructor(uri, range) { Object.assign(this, { uri, range }); } },
+    Range: class { constructor(public start: FixturePoint, public end: FixturePoint) {} },
+    Location: class { constructor(public uri: FixtureUri, public range: FixtureRange) {} },
     Diagnostic: class {},
     CodeAction: class {},
     CodeActionKind: { QuickFix: 1 },
     languages: {
       createDiagnosticCollection: noop,
-      registerCompletionItemProvider(_selector, value) { providers.complete = value; return noop(); },
-      registerHoverProvider(_selector, value) { providers.hover = value; return noop(); },
-      registerDefinitionProvider(_selector, value) { providers.definition = value; return noop(); },
-      registerReferenceProvider(_selector, value) { providers.references = value; return noop(); },
-      registerDocumentSymbolProvider(_selector, value) { providers.symbols = value; return noop(); },
-      registerCodeActionsProvider(_selector, value) { providers.actions = value; return noop(); },
+      registerCompletionItemProvider(_selector: unknown, value: FixtureProviders["complete"]) { providers.complete = value; return noop(); },
+      registerHoverProvider(_selector: unknown, value: FixtureProviders["hover"]) { providers.hover = value; return noop(); },
+      registerDefinitionProvider(_selector: unknown, value: FixtureProviders["definition"]) { providers.definition = value; return noop(); },
+      registerReferenceProvider(_selector: unknown, value: FixtureProviders["references"]) { providers.references = value; return noop(); },
+      registerDocumentSymbolProvider(_selector: unknown, value: FixtureProviders["symbols"]) { providers.symbols = value; return noop(); },
+      registerCodeActionsProvider(_selector: unknown, value: FixtureProviders["actions"]) { providers.actions = value; return noop(); },
     },
-    workspace: { textDocuments: [], async openTextDocument(uri) { return openDocuments.get(uri.toString()); } },
+    workspace: { textDocuments: [] as FixtureDocument[], async openTextDocument(uri: FixtureUri) { return openDocuments.get(uri.toString()); } },
   };
   const registration = registerLanguageFeatures(vscode, options(value));
   const mainModule = value.request.modules[0];
-  const documentFor = (module) => ({ uri: { toString: () => module.uri }, version: module.version,
-    languageId: "python", getText: () => module.source, positionAt: (offset) => ({ offset }), offsetAt: (position) => position.offset });
+  const documentFor = (module: { uri: string; version: number; source: string }): FixtureDocument => ({ uri: { toString: () => module.uri }, version: module.version,
+    languageId: "python", getText: () => module.source, positionAt: (offset: number) => ({ offset }), offsetAt: (position: FixturePoint) => position.offset });
   const main = documentFor(mainModule);
   const fragmentDocument = documentFor(fragment);
   openDocuments.set(mainModule.uri, main);
@@ -584,10 +652,10 @@ test("registered fragment rename exposes fresh plans for the LSP bridge", async 
   vscode.workspace.textDocuments = [main, fragmentDocument];
   const spread = source.indexOf("...Card") + 4;
   const prepared = await registration.prepareRename(main, { offset: spread });
-  assert.equal(prepared.placeholder, "Card");
-  const references = await providers.references.provideReferences(main, { offset: spread }, { includeDeclaration: true });
+  assert.equal(prepared!.placeholder, "Card");
+  const references = await providers.references!.provideReferences(main, { offset: spread }, { includeDeclaration: true });
   assert.equal(references.length, 2);
-  const plan = await registration.rename(main, { offset: spread }, "UserCard");
+  const plan = (await registration.rename(main, { offset: spread }, "UserCard"))!;
   assert.equal(plan.length, 2);
   assert.deepEqual([...new Set(plan.map(item => item.module.uri))].sort(), [fragment.uri, mainModule.uri].sort());
   assert.ok(plan.every(item => item.replacement === "UserCard" && item.sourceText.length > 0));
@@ -665,7 +733,7 @@ test("fragment definitions reject ambiguous authored targets and recover after r
     const value = bundle(source, { modules });
     const definitions = await createLanguageFeatures(options(value)).definition(document(value), source.indexOf("...Card") + 4);
     assert.equal(definitions.length, 1);
-    const target = value.request.modules.find(item => item.uri === definitions[0].module.uri);
+    const target = value.request.modules.find(item => item.uri === definitions[0].module.uri)!;
     assert.equal(target.source.slice(definitions[0].range.start, definitions[0].range.end), "Card");
     assert.equal(target.uri, source.includes("from right") ? modules[1].uri : document(value).uri);
   }
@@ -737,7 +805,7 @@ test("extracting complete sibling fields creates a colocated fragment and compos
   const source = "from graphql_desk import gql\nq = gql('query Read { user { id name } }')\n";
   const value = bundle(source);
   const selection = { start: source.indexOf("id name"), end: source.indexOf("id name") + "id name".length };
-  const plan = await createLanguageFeatures(options(value)).extractFragment(document(value), selection);
+  const plan = (await createLanguageFeatures(options(value)).extractFragment(document(value), selection))!;
   assert.equal(plan.length, 3);
   const updated = [...plan].sort((a, b) => b.range.start - a.range.start)
     .reduce((text, item) => text.slice(0, item.range.start) + item.replacement + text.slice(item.range.end), source);
@@ -754,7 +822,7 @@ test("fragment extraction accepts complete field runs and rejects non-field rang
   const commentedValue = bundle(commented);
   const start = commented.indexOf("id,");
   const end = commented.indexOf("name") + "name".length;
-  const plan = await createLanguageFeatures(options(commentedValue)).extractFragment(document(commentedValue), { start, end });
+  const plan = (await createLanguageFeatures(options(commentedValue)).extractFragment(document(commentedValue), { start, end }))!;
   assert.equal(plan.length, 3);
   const updated = [...plan].sort((a, b) => b.range.start - a.range.start)
     .reduce((text, item) => text.slice(0, item.range.start) + item.replacement + text.slice(item.range.end), commented);
@@ -792,7 +860,7 @@ test("fragment extraction reuses opted-in custom and generated factory aliases",
   for (const { alias, source, factory } of cases) {
     const value = bundle(source, { factories: [factory] });
     const start = source.indexOf("id name");
-    const plan = await createLanguageFeatures(options(value)).extractFragment(document(value), { start, end: start + 7 });
+    const plan = (await createLanguageFeatures(options(value)).extractFragment(document(value), { start, end: start + 7 }))!;
     assert.equal(plan.length, 3, alias);
     const updated = [...plan].sort((a, b) => b.range.start - a.range.start)
       .reduce((text, item) => text.slice(0, item.range.start) + item.replacement + text.slice(item.range.end), source);
@@ -824,7 +892,7 @@ test("extraction preserves existing composition and avoids Python and GraphQL na
   const source = "from graphql_desk import gql\nuser_fields = 1\ncard = gql('fragment UserFields on User { id }')\nq = gql('query Read { user { name ...UserFields } }', [card])\n";
   const value = bundle(source);
   const selection = { start: source.indexOf("name ..."), end: source.indexOf("name ...") + 4 };
-  const plan = await createLanguageFeatures(options(value)).extractFragment(document(value), selection);
+  const plan = (await createLanguageFeatures(options(value)).extractFragment(document(value), selection))!;
   assert.equal(plan.length, 3);
   const updated = [...plan].sort((a, b) => b.range.start - a.range.start)
     .reduce((text, item) => text.slice(0, item.range.start) + item.replacement + text.slice(item.range.end), source);
@@ -836,9 +904,9 @@ test("extraction preserves existing composition and avoids Python and GraphQL na
 test("extraction avoids Python identifiers that normalize to the generated binding", async () => {
   const source = "from graphql_desk import gql\nｕｓｅｒ＿ｆｉｅｌｄｓ = 1\nq=gql('query { user { name } }')\n";
   const value = bundle(source), start = source.indexOf("name");
-  const plan = await createLanguageFeatures(options(value)).extractFragment(document(value), { start, end: start + 4 });
+  const plan = (await createLanguageFeatures(options(value)).extractFragment(document(value), { start, end: start + 4 }))!;
   assert.equal(plan.length, 3);
-  assert.match(plan.find(item => item.replacement.includes(" = gql"))?.replacement, /user_fields2 = gql/);
+  assert.match(plan.find(item => item.replacement.includes(" = gql"))?.replacement!, /user_fields2 = gql/);
 });
 
 test("extraction preserves referenced fragments inside selected fields", async () => {
@@ -846,7 +914,7 @@ test("extraction preserves referenced fragments inside selected fields", async (
   const value = bundle(source, { schema: schema.replace("id: ID!", "id: ID! friend: User") });
   const start = source.indexOf("friend { ...Card }");
   const selection = { start, end: start + "friend { ...Card }".length };
-  const plan = await createLanguageFeatures(options(value)).extractFragment(document(value), selection);
+  const plan = (await createLanguageFeatures(options(value)).extractFragment(document(value), selection))!;
   assert.equal(plan.length, 3);
   const updated = [...plan].sort((a, b) => b.range.start - a.range.start)
     .reduce((text, item) => text.slice(0, item.range.start) + item.replacement + text.slice(item.range.end), source);
@@ -859,9 +927,9 @@ test("extraction preserves nested local fragment dependencies and their identiti
   const source = "from graphql_desk import gql\nname = gql('fragment Name on User { name }')\ncard = gql('fragment Card on User { ...Name }', fragments=[name])\nquery = gql('query Read { user { friend { ...Name } } }', fragments=[card])\n";
   const value = bundle(source, { schema: schema.replace("id: ID!", "id: ID! friend: User") });
   const selected = "friend { ...Name }", start = source.indexOf(selected);
-  const plan = await createLanguageFeatures(options(value)).extractFragment(document(value), {
+  const plan = (await createLanguageFeatures(options(value)).extractFragment(document(value), {
     start, end: start + selected.length,
-  });
+  }))!;
   assert.equal(plan.length, 3);
   const updated = [...plan].sort((a, b) => b.range.start - a.range.start)
     .reduce((text, item) => text.slice(0, item.range.start) + item.replacement + text.slice(item.range.end), source);
@@ -889,9 +957,9 @@ test("extraction preserves nested local fragment dependencies and their identiti
     "query = gql('query Read { user { friend { ...Name } } }', fragments=[gql('fragment Card on User { ...Name }', fragments=[name])])");
   const inlineValue = bundle(inline, { schema: value.request.schemas[0].text });
   const inlineStart = inline.indexOf(selected);
-  const inlinePlan = await createLanguageFeatures(options(inlineValue)).extractFragment(document(inlineValue), {
+  const inlinePlan = (await createLanguageFeatures(options(inlineValue)).extractFragment(document(inlineValue), {
     start: inlineStart, end: inlineStart + selected.length,
-  });
+  }))!;
   assert.equal(inlinePlan.length, 3);
   const inlineUpdated = [...inlinePlan].sort((a, b) => b.range.start - a.range.start)
     .reduce((text, item) => text.slice(0, item.range.start) + item.replacement + text.slice(item.range.end), inline);
@@ -905,9 +973,9 @@ test("extraction binds inline fragment dependencies once and reuses their identi
   const source = "from graphql_desk import gql\nq = gql('query Read { user { friend { ...Card } name } }', [gql('fragment Card on User { id }')])\n";
   const value = bundle(source, { schema: schema.replace("id: ID!", "id: ID! friend: User") });
   const selected = "friend { ...Card }", start = source.indexOf(selected);
-  const plan = await createLanguageFeatures(options(value)).extractFragment(document(value), {
+  const plan = (await createLanguageFeatures(options(value)).extractFragment(document(value), {
     start, end: start + selected.length,
-  });
+  }))!;
   assert.equal(plan.length, 3);
   const updated = [...plan].sort((a, b) => b.range.start - a.range.start)
     .reduce((text, item) => text.slice(0, item.range.start) + item.replacement + text.slice(item.range.end), source);
@@ -924,9 +992,9 @@ test("extraction binds inline fragment dependencies once and reuses their identi
   const multiple = "from graphql_desk import gql\nq = gql('query Read { user { friend { ...Card ...Name } } }', [gql('fragment Card on User { id }'), gql('fragment Name on User { name }')])\n";
   const multipleValue = bundle(multiple, { schema: schema.replace("id: ID!", "id: ID! friend: User") });
   const multipleStart = multiple.indexOf("friend { ...Card ...Name }");
-  const multiplePlan = await createLanguageFeatures(options(multipleValue)).extractFragment(document(multipleValue), {
+  const multiplePlan = (await createLanguageFeatures(options(multipleValue)).extractFragment(document(multipleValue), {
     start: multipleStart, end: multipleStart + "friend { ...Card ...Name }".length,
-  });
+  }))!;
   assert.equal(multiplePlan.length, 4);
   const multipleUpdated = [...multiplePlan].sort((a, b) => b.range.start - a.range.start)
     .reduce((text, item) => text.slice(0, item.range.start) + item.replacement + text.slice(item.range.end), multiple);
@@ -940,7 +1008,7 @@ test("extraction preserves aliases, CRLF, keyword arguments and variables", asyn
   const source = "# 😀\r\nfrom graphql_desk import gql as make\r\nq = make(source='query Read($id: ID) { user(id: $id) { name } }', fragments=())\r\n";
   const value = bundle(source);
   const selected = "user(id: $id) { name }", start = source.indexOf(selected);
-  const plan = await createLanguageFeatures(options(value)).extractFragment(document(value), { start, end: start + selected.length });
+  const plan = (await createLanguageFeatures(options(value)).extractFragment(document(value), { start, end: start + selected.length }))!;
   assert.equal(plan.length, 3);
   const updated = [...plan].sort((a, b) => b.range.start - a.range.start)
     .reduce((text, item) => text.slice(0, item.range.start) + item.replacement + text.slice(item.range.end), source);
@@ -957,7 +1025,7 @@ test("extraction adds composition outside grouped sources and after trailing com
   ]) {
     const source = `from graphql_desk import gql\nq=${call}\n`;
     const value = bundle(source), start = source.indexOf("id name");
-    const plan = await createLanguageFeatures(options(value)).extractFragment(document(value), { start, end: start + 7 });
+    const plan = (await createLanguageFeatures(options(value)).extractFragment(document(value), { start, end: start + 7 }))!;
     assert.equal(plan.length, 3, source);
     const updated = [...plan].sort((a, b) => b.range.start - a.range.start)
       .reduce((text, item) => text.slice(0, item.range.start) + item.replacement + text.slice(item.range.end), source);
@@ -968,7 +1036,7 @@ test("extraction adds composition outside grouped sources and after trailing com
 test("extraction leaves leading Python comments attached to the original query", async () => {
   const source = "from graphql_desk import gql\n# Query note\nq=gql('query { user { name } }')\n";
   const value = bundle(source), start = source.indexOf("name");
-  const plan = await createLanguageFeatures(options(value)).extractFragment(document(value), { start, end: start + 4 });
+  const plan = (await createLanguageFeatures(options(value)).extractFragment(document(value), { start, end: start + 4 }))!;
   const updated = [...plan].sort((a, b) => b.range.start - a.range.start)
     .reduce((text, item) => text.slice(0, item.range.start) + item.replacement + text.slice(item.range.end), source);
   assert.match(updated, /user_fields = gql\(.*\)\n# Query note\nq=/);
@@ -978,8 +1046,8 @@ test("extraction leaves leading Python comments attached to the original query",
 test("extraction in a function suite preserves indentation, comments and CRLF", async () => {
   const source = "# 😀\r\nfrom graphql_desk import gql\r\ndef read():\r\n    # local query\r\n    query: object = gql('query Read { user { id name } }')\r\n";
   const value = bundle(source), start = source.indexOf("id name");
-  const plan = await createLanguageFeatures(options(value)).extractFragment(document(value),
-    { start, end: start + "id name".length });
+  const plan = (await createLanguageFeatures(options(value)).extractFragment(document(value),
+    { start, end: start + "id name".length }))!;
   assert.equal(plan.length, 2);
   const updated = [...plan].sort((a, b) => b.range.start - a.range.start)
     .reduce((text, item) => text.slice(0, item.range.start) + item.replacement + text.slice(item.range.end), source);
@@ -989,7 +1057,7 @@ test("extraction in a function suite preserves indentation, comments and CRLF", 
   assert.deepEqual(refreshed.response.diagnostics, []);
   assert.equal(refreshed.response.calls.length, 2);
   assert.equal(refreshed.response.calls[0].fragments.length, 1);
-  assert.equal(refreshed.response.calls[1].index.primary_fragment.name, "UserFields");
+  assert.equal(refreshed.response.calls[1].index!.primary_fragment!.name, "UserFields");
   assert.equal(updated.split("\n").filter(line => line && !line.endsWith("\r")).length, 0);
 });
 
@@ -1001,8 +1069,8 @@ test("extraction in a nested function remains inline and reanalyzes", async () =
     "        query = gql('query Read { user { id name } }')",
   ].join("\n") + "\n";
   const value = bundle(source), start = source.indexOf("id name");
-  const plan = await createLanguageFeatures(options(value)).extractFragment(document(value),
-    { start, end: start + "id name".length });
+  const plan = (await createLanguageFeatures(options(value)).extractFragment(document(value),
+    { start, end: start + "id name".length }))!;
   assert.equal(plan.length, 2);
   const updated = [...plan].sort((a, b) => b.range.start - a.range.start)
     .reduce((text, item) => text.slice(0, item.range.start) + item.replacement + text.slice(item.range.end), source);
@@ -1012,7 +1080,7 @@ test("extraction in a nested function remains inline and reanalyzes", async () =
   assert.deepEqual(refreshed.response.diagnostics, []);
   assert.equal(refreshed.response.calls.length, 2);
   assert.equal(refreshed.response.calls[0].fragments.length, 1);
-  assert.equal(refreshed.response.calls[1].index.primary_fragment.name, "UserFields");
+  assert.equal(refreshed.response.calls[1].index!.primary_fragment!.name, "UserFields");
 });
 
 test("extraction keeps a fragment captured from the enclosing function", async () => {
@@ -1028,9 +1096,9 @@ test("extraction keeps a fragment captured from the enclosing function", async (
   const schemaWithFriend = schema.replace("id: ID!", "id: ID! friend: User");
   const value = bundle(source, { schema: schemaWithFriend });
   const selected = "friend { ...Card }", start = source.indexOf(selected);
-  const plan = await createLanguageFeatures(options(value)).extractFragment(document(value), {
+  const plan = (await createLanguageFeatures(options(value)).extractFragment(document(value), {
     start, end: start + selected.length,
-  });
+  }))!;
   assert.equal(plan.length, 2);
   const updated = [...plan].sort((a, b) => b.range.start - a.range.start)
     .reduce((text, item) => text.slice(0, item.range.start) + item.replacement + text.slice(item.range.end), source);
@@ -1047,8 +1115,8 @@ test("extraction in a top-level class method remains inline and reanalyzes", asy
   const source = "from graphql_desk import gql\nclass Service:\n    def read(self):\n        query = gql('query Read { user { id name } }')\n";
   const value = bundle(source);
   const start = source.indexOf("id name");
-  const plan = await createLanguageFeatures(options(value)).extractFragment(document(value),
-    { start, end: start + "id name".length });
+  const plan = (await createLanguageFeatures(options(value)).extractFragment(document(value),
+    { start, end: start + "id name".length }))!;
   assert.equal(plan.length, 2);
   const updated = [...plan].sort((a, b) => b.range.start - a.range.start)
     .reduce((text, item) => text.slice(0, item.range.start) + item.replacement + text.slice(item.range.end), source);
@@ -1056,7 +1124,7 @@ test("extraction in a top-level class method remains inline and reanalyzes", asy
   const refreshed = bundle(updated);
   assert.deepEqual(refreshed.response.diagnostics, []);
   assert.equal(refreshed.response.calls.length, 2);
-  assert.equal(refreshed.response.calls[1].index.primary_fragment.name, "UserFields");
+  assert.equal(refreshed.response.calls[1].index!.primary_fragment!.name, "UserFields");
 });
 
 test("extraction in an if suite remains inline and reanalyzes", async () => {
@@ -1064,8 +1132,8 @@ test("extraction in an if suite remains inline and reanalyzes", async () => {
   const value = bundle(source);
   assert.equal(value.response.calls.length, 1);
   const start = source.indexOf("id name");
-  const plan = await createLanguageFeatures(options(value)).extractFragment(document(value),
-    { start, end: start + "id name".length });
+  const plan = (await createLanguageFeatures(options(value)).extractFragment(document(value),
+    { start, end: start + "id name".length }))!;
   assert.equal(plan.length, 2);
   const updated = [...plan].sort((a, b) => b.range.start - a.range.start)
     .reduce((text, item) => text.slice(0, item.range.start) + item.replacement + text.slice(item.range.end), source);
@@ -1076,15 +1144,15 @@ test("extraction in an if suite remains inline and reanalyzes", async () => {
   assert.deepEqual(refreshed.response.diagnostics, []);
   assert.equal(refreshed.response.calls.length, 2);
   assert.equal(refreshed.response.calls[0].fragments.length, 1);
-  assert.equal(refreshed.response.calls[1].index.primary_fragment.name, "UserFields");
+  assert.equal(refreshed.response.calls[1].index!.primary_fragment!.name, "UserFields");
 });
 
 test("module-level conditional extraction keeps the fragment inline in the same branch", async () => {
   const source = "from graphql_desk import gql\nif ENABLED:\n    query = gql('query Read { user { id name } }')\n";
   const value = bundle(source);
   const start = source.indexOf("id name");
-  const plan = await createLanguageFeatures(options(value)).extractFragment(document(value),
-    { start, end: start + 7 });
+  const plan = (await createLanguageFeatures(options(value)).extractFragment(document(value),
+    { start, end: start + 7 }))!;
   assert.equal(plan.length, 2);
   const updated = [...plan].sort((a, b) => b.range.start - a.range.start)
     .reduce((text, item) => text.slice(0, item.range.start) + item.replacement + text.slice(item.range.end), source);
@@ -1122,7 +1190,7 @@ test("extraction plans cover loop, try, with, and match suites", async () => {
   for (const name of ["Loop", "While", "Try", "Except", "TryElse", "Finally", "With", "Match", "MatchElse"]) {
     const queryStart = source.indexOf(`query ${name}`);
     const start = source.indexOf("id name", queryStart);
-    const plan = await service.extractFragment(document(value), { start, end: start + 7 });
+    const plan = (await service.extractFragment(document(value), { start, end: start + 7 }))!;
     assert.equal(plan.length, 2, name);
     assert.match(plan[0].replacement + plan[1].replacement, /fragments=\[gql\(source=/, name);
   }
@@ -1138,7 +1206,7 @@ test("extraction rejects partial, shared, escaped, invalid and stale selections"
   ];
   for (const [source, selected] of cases) {
     const value = bundle(source), start = source.indexOf(selected);
-    const plan = await createLanguageFeatures(options(value)).extractFragment(document(value), { start, end: start + selected.length });
+    const plan = (await createLanguageFeatures(options(value)).extractFragment(document(value), { start, end: start + selected.length }))!;
     assert.equal(plan, null, source);
   }
   const source = "from graphql_desk import gql\nq=gql('query { user { id name } }')";
@@ -1147,7 +1215,7 @@ test("extraction rejects partial, shared, escaped, invalid and stale selections"
   assert.equal(await createLanguageFeatures(options(value, { isCurrent: async () => false }))
     .extractFragment(document(value), selection), null);
   assert.equal(await createLanguageFeatures(options(value)).extractFragment(document(value), selection,
-    { isCancellationRequested: true }), null);
+    cancelledToken), null);
 });
 
 test("extraction rejects custom factories without a proven composition contract", async () => {
@@ -1168,7 +1236,7 @@ test("extraction rejects custom factories without a proven composition contract"
 test("extraction supports a known schema-bound initializer", async () => {
   const source = "from graphql_desk import init_graphql\ngql = init_graphql('default')\nq=gql('query { user { name } }')\n";
   const value = bundle(source), start = source.indexOf("name");
-  const plan = await createLanguageFeatures(options(value)).extractFragment(document(value), { start, end: start + 4 });
+  const plan = (await createLanguageFeatures(options(value)).extractFragment(document(value), { start, end: start + 4 }))!;
   assert.equal(plan.length, 3);
   const updated = [...plan].sort((a, b) => b.range.start - a.range.start)
     .reduce((text, item) => text.slice(0, item.range.start) + item.replacement + text.slice(item.range.end), source);
@@ -1211,7 +1279,7 @@ test("untrusted, cancelled, stale, wrong-schema and failed analysis yield no pre
   assert.deepEqual(await noTrust.definition(snapshot, 0), []);
   assert.deepEqual(await noTrust.symbols(snapshot), []);
   assert.equal(calls, 0);
-  const cancelled = { isCancellationRequested: true };
+  const cancelled = cancelledToken;
   assert.deepEqual(await createLanguageFeatures(options(value)).complete(snapshot, 0, cancelled), []);
   assert.deepEqual(await createLanguageFeatures(options(value, { isCurrent: async () => false })).diagnostics(snapshot), []);
   const mismatched = structuredClone(value);
@@ -1224,7 +1292,7 @@ test("untrusted, cancelled, stale, wrong-schema and failed analysis yield no pre
 
 test("cancellation during the final freshness await cannot publish", async () => {
   const value = bundle("from graphql_desk import gql\nq=gql('{ user { name } }')");
-  const token = { isCancellationRequested: false };
+  const token = { isCancellationRequested: false } as CancellationToken & { isCancellationRequested: boolean };
   let checks = 0;
   const service = createLanguageFeatures(options(value, { isCurrent: async () => {
     checks += 1;
@@ -1242,48 +1310,48 @@ test("cancellation during the final freshness await cannot publish", async () =>
 
 test("VS Code registration supplements Python services and ignores old diagnostic refreshes", async () => {
   const value = bundle(`from graphql_desk import gql\nq=gql('query Check {user{nam}}')\np=gql.persisted("sha256:${"0".repeat(64)}", q)`);
-  const publications = [];
-  const providers = {};
+  const publications: FixtureDiagnostic[][] = [];
+  const providers: FixtureProviders = {};
   let disposed = 0;
-  const registeredCommands = new Map();
+  const registeredCommands = new Map<string, GuardedCommand>();
   const handle = () => ({ dispose() { disposed += 1; } });
   const vscode = {
-    Uri: { parse(value) { return { toString: () => value }; } },
+    Uri: { parse(value: string) { return { toString: () => value }; } },
     commands: {
-      registerCommand(name, callback) { registeredCommands.set(name, callback); return handle(); },
+      registerCommand(name: string, callback: GuardedCommand) { registeredCommands.set(name, callback); return handle(); },
     },
-    workspace: { textDocuments: [] },
-    window: { visibleTextEditors: [] },
-    Range: class { constructor(start, end) { this.start = start; this.end = end; } },
-    Location: class { constructor(uri, range) { Object.assign(this, { uri, range }); } },
-    TextEdit: { replace(range, newText) { return { range, newText }; } },
-    CompletionItem: class { constructor(label) { this.label = label; } },
-    Diagnostic: class { constructor(range, message, severity) { Object.assign(this, { range, message, severity }); } },
-    CodeAction: class { constructor(title, kind) { Object.assign(this, { title, kind }); } },
+    workspace: { textDocuments: [] as FixtureDocument[] },
+    window: { visibleTextEditors: [] as FixtureTextEditor[] },
+    Range: class { constructor(public start: FixturePoint, public end: FixturePoint) {} },
+    Location: class { constructor(public uri: FixtureUri, public range: FixtureRange) {} },
+    TextEdit: { replace(range: FixtureRange, newText: string) { return { range, newText }; } },
+    CompletionItem: class { constructor(public label: string) {} },
+    Diagnostic: class { constructor(public range: FixtureRange, public message: string, public severity: number) {} },
+    CodeAction: class { constructor(public title: string, public kind: number) {} },
     CodeActionKind: { QuickFix: 1, RefactorExtract: 2 },
-    WorkspaceEdit: class { constructor() { this.changes = []; } replace(...change) { this.changes.push(change); } },
+    WorkspaceEdit: class { changes: FixtureEdit[] = []; replace(...change: FixtureEdit) { this.changes.push(change); } },
     languages: {
-      createDiagnosticCollection() { return { set(_uri, diagnostics) { publications.push(diagnostics); }, delete() {}, dispose() { disposed += 1; } }; },
-      registerCompletionItemProvider(selector, provider) { providers.complete = provider; assert.equal(selector[0].language, "python"); return handle(); },
-      registerHoverProvider(_selector, provider) { providers.hover = provider; return handle(); },
-      registerDefinitionProvider(_selector, provider) { providers.definition = provider; return handle(); },
-      registerReferenceProvider(_selector, provider) { providers.references = provider; return handle(); },
-      registerDocumentSymbolProvider(_selector, provider) { providers.symbols = provider; return handle(); },
-      registerCodeActionsProvider(_selector, provider) { providers.actions = provider; return handle(); },
+      createDiagnosticCollection() { return { set(_uri: FixtureUri, diagnostics: FixtureDiagnostic[]) { publications.push(diagnostics); }, delete() {}, dispose() { disposed += 1; } }; },
+      registerCompletionItemProvider(selector: { language: string }[], provider: FixtureProviders["complete"]) { providers.complete = provider; assert.equal(selector[0].language, "python"); return handle(); },
+      registerHoverProvider(_selector: unknown, provider: FixtureProviders["hover"]) { providers.hover = provider; return handle(); },
+      registerDefinitionProvider(_selector: unknown, provider: FixtureProviders["definition"]) { providers.definition = provider; return handle(); },
+      registerReferenceProvider(_selector: unknown, provider: FixtureProviders["references"]) { providers.references = provider; return handle(); },
+      registerDocumentSymbolProvider(_selector: unknown, provider: FixtureProviders["symbols"]) { providers.symbols = provider; return handle(); },
+      registerCodeActionsProvider(_selector: unknown, provider: FixtureProviders["actions"]) { providers.actions = provider; return handle(); },
     },
-    DocumentSymbol: class { constructor(name, detail, kind, range, selectionRange) { Object.assign(this, { name, detail, kind, range, selectionRange }); } },
+    DocumentSymbol: class { constructor(public name: string, public detail: string, public kind: number, public range: FixtureRange, public selectionRange: FixtureRange) {} },
     SymbolKind: { Function: 11, Struct: 22 },
   };
-  let release;
+  let release!: () => void;
   let invocation = 0;
   const registered = registerLanguageFeatures(vscode, options(value, { analyze: async () => {
     invocation += 1;
-    if (invocation === 1) await new Promise((resolve) => { release = resolve; });
+    if (invocation === 1) await new Promise<void>((resolve) => { release = resolve; });
     return value;
   } }));
   const item = value.request.modules[0];
   const doc = { uri: { toString: () => item.uri }, version: item.version,
-    getText: () => item.source, positionAt: (offset) => ({ offset }), offsetAt: (position) => position.offset };
+    getText: () => item.source, positionAt: (offset: number) => ({ offset }), offsetAt: (position: FixturePoint) => position.offset };
   const old = registered.refresh(doc);
   await registered.refresh(doc);
   release();
@@ -1293,25 +1361,25 @@ test("VS Code registration supplements Python services and ignores old diagnosti
   const persistedDiagnostic = publications[0].find(item => item.code === "graphql-desk.persisted-hash-mismatch");
   assert.ok(persistedDiagnostic);
   assert.deepEqual(Object.keys(providers).sort(), ["actions", "complete", "definition", "hover", "references", "symbols"]);
-  const codeActions = await providers.actions.provideCodeActions(doc, undefined,
+  const codeActions = await providers.actions!.provideCodeActions(doc, undefined,
     { diagnostics: [persistedDiagnostic] });
   assert.equal(codeActions.length, 1);
   assert.equal(codeActions[0].kind, vscode.CodeActionKind.QuickFix);
-  assert.equal(codeActions[0].edit.changes[0][0], doc.uri);
-  assert.equal(codeActions[0].edit.changes[0][1].start.offset, persistedDiagnostic.range.start.offset);
-  assert.match(codeActions[0].edit.changes[0][2], /^"sha256:[0-9a-f]{64}"$/);
+  assert.equal(codeActions[0].edit!.changes[0][0], doc.uri);
+  assert.equal(codeActions[0].edit!.changes[0][1].start.offset, persistedDiagnostic.range.start.offset);
+  assert.match(codeActions[0].edit!.changes[0][2], /^"sha256:[0-9a-f]{64}"$/);
   const validationDiagnostic = publications[0].find(item => item.code === "graphql.validation");
   assert.ok(validationDiagnostic);
-  const validationActions = await providers.actions.provideCodeActions(doc, undefined,
+  const validationActions = await providers.actions!.provideCodeActions(doc, undefined,
     { diagnostics: [validationDiagnostic] });
   assert.equal(validationActions.length, 1);
-  assert.equal(doc.getText().slice(validationActions[0].edit.changes[0][1].start.offset,
-    validationActions[0].edit.changes[0][1].end.offset), "nam");
-  assert.equal(validationActions[0].edit.changes[0][2], "name");
+  assert.equal(doc.getText().slice(validationActions[0].edit!.changes[0][1].start.offset,
+    validationActions[0].edit!.changes[0][1].end.offset), "nam");
+  assert.equal(validationActions[0].edit!.changes[0][2], "name");
   const guardedCommand = [...registeredCommands.values()][0];
   let guardedText = "old text";
   const guardedDocument = { uri: { toString: () => "file:///guarded.py" }, version: 4, isClosed: false,
-    getText: () => guardedText, positionAt: offset => ({ offset }) };
+    getText: () => guardedText, positionAt: (offset: number) => ({ offset }) };
   vscode.workspace.textDocuments = [guardedDocument];
   let editBuilderCalled = false;
   vscode.window.visibleTextEditors = [{ document: guardedDocument, async edit(build) {
@@ -1337,7 +1405,7 @@ test("VS Code registration supplements Python services and ignores old diagnosti
     range: { start: 0, end: 3 }, expected: "old", replacement: "" }), false);
   assert.equal(editBuilderCalled, true);
   assert.equal(guardedText, "user edit");
-  const documentSymbols = await providers.symbols.provideDocumentSymbols(doc);
+  const documentSymbols = await providers.symbols!.provideDocumentSymbols(doc);
   assert.deepEqual(documentSymbols.map(item => [item.name, item.detail, item.kind]), [["Check", "query", 11]]);
   registered.dispose();
   assert.equal(disposed, 8);
@@ -1345,44 +1413,44 @@ test("VS Code registration supplements Python services and ignores old diagnosti
   const extractRegistered = registerLanguageFeatures(vscode, options(extractValue));
   const extractItem = extractValue.request.modules[0];
   const extractDoc = { uri: { scheme: "file", toString: () => extractItem.uri }, version: extractItem.version,
-    getText: () => extractItem.source, positionAt: (offset) => ({ offset }), offsetAt: (position) => position.offset };
+    getText: () => extractItem.source, positionAt: (offset: number) => ({ offset }), offsetAt: (position: FixturePoint) => position.offset };
   const start = extractItem.source.indexOf("id name");
-  const extraction = await providers.actions.provideCodeActions(extractDoc,
+  const extraction = await providers.actions!.provideCodeActions(extractDoc,
     { start: { offset: start }, end: { offset: start + 7 } }, { diagnostics: [] });
   assert.equal(extraction.length, 1);
   assert.equal(extraction[0].kind, vscode.CodeActionKind.RefactorExtract);
-  assert.equal(extraction[0].command.command, "graphqlDesk.extractFragment");
-  assert.equal(extraction[0].command.arguments[0].version, extractDoc.version);
+  assert.equal(extraction[0].command!.command, "graphqlDesk.extractFragment");
+  assert.equal(extraction[0].command!.arguments[0].version, extractDoc.version);
   assert.equal(extraction[0].edit, undefined);
-  assert.deepEqual(await providers.actions.provideCodeActions(extractDoc,
+  assert.deepEqual(await providers.actions!.provideCodeActions(extractDoc,
     { start: { offset: start }, end: { offset: start + 7 } },
     { diagnostics: [], only: { contains: kind => kind === vscode.CodeActionKind.QuickFix } }), []);
   extractRegistered.dispose();
-  let resumeAction;
+  let resumeAction!: () => void;
   const delayed = registerLanguageFeatures(vscode, options(extractValue, {
-    analyze: async () => { await new Promise(resolve => { resumeAction = resolve; }); return extractValue; },
+    analyze: async () => { await new Promise<void>(resolve => { resumeAction = resolve; }); return extractValue; },
   }));
-  const pendingAction = providers.actions.provideCodeActions(extractDoc,
+  const pendingAction = providers.actions!.provideCodeActions(extractDoc,
     { start: { offset: start }, end: { offset: start + 7 } }, { diagnostics: [] });
   extractDoc.version += 1;
   resumeAction();
   assert.deepEqual(await pendingAction, []);
   delayed.dispose();
-  let releaseFinal;
-  let enteredFinal;
-  const reachedFinal = new Promise((resolve) => { enteredFinal = resolve; });
+  let releaseFinal!: () => void;
+  let enteredFinal!: () => void;
+  const reachedFinal = new Promise<void>((resolve) => { enteredFinal = resolve; });
   let checks = 0;
   const pendingRegistration = registerLanguageFeatures(vscode, options(value, {
     isCurrent: async () => {
       if (++checks === 2) {
         enteredFinal();
-        await new Promise((resolve) => { releaseFinal = resolve; });
+        await new Promise<void>((resolve) => { releaseFinal = resolve; });
       }
       return true;
     },
   }));
-  doc.offsetAt = (position) => position.offset;
-  const completion = providers.complete.provideCompletionItems(doc, { offset: item.source.indexOf("nam") + 2 });
+  doc.offsetAt = (position: FixturePoint) => position.offset;
+  const completion = providers.complete!.provideCompletionItems(doc, { offset: item.source.indexOf("nam") + 2 });
   await reachedFinal;
   pendingRegistration.dispose();
   releaseFinal();

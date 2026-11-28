@@ -1,18 +1,26 @@
-"use strict";
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const os = require("node:os");
-const path = require("node:path");
-const { createOwnedAnalysisStub } = require("../src/ownedAnalysisStub");
+import test = require("node:test");
+import assert = require("node:assert/strict");
+import fs = require("node:fs");
+import os = require("node:os");
+import path = require("node:path");
+import stub = require("../src/ownedAnalysisStub");
 
-function fixture(t) {
+type StubHost = Parameters<typeof stub.createOwnedAnalysisStub>[0];
+type StubUri = { fsPath: string; scheme?: string; toString(): string };
+type StubDocument = { uri: StubUri; isDirty: boolean; version?: number; getText?(): string };
+
+// Only the API exercised by the disk writer is present in this fixture.
+function createOwnedAnalysisStub(host: unknown, ...args: [string, string, string, string]) {
+  return stub.createOwnedAnalysisStub(host as StubHost, ...args);
+}
+
+function fixture(t: test.TestContext) {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "graphql-desk-owned-"));
   const root = path.join(workspace, "stubs");
   fs.mkdirSync(root);
   fs.writeFileSync(path.join(root, "foreign.txt"), "keep");
-  const vscode = { Uri: { file: file => ({ fsPath: file, toString: () => file }) }, workspace: {
-    isTrusted: true, textDocuments: [], getWorkspaceFolder: () => ({ uri: { fsPath: workspace } }),
+  const vscode = { Uri: { file: (file: string): StubUri => ({ fsPath: file, toString: () => file }) }, workspace: {
+    isTrusted: true, textDocuments: [] as StubDocument[], getWorkspaceFolder: () => ({ uri: { fsPath: workspace } }),
   } };
   t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
   return { workspace, root, vscode, create: (text = "selected: str\n") => createOwnedAnalysisStub(vscode, workspace, root, "generated", text) };
@@ -28,7 +36,8 @@ test("fresh owned stubs publish serially, reject stale work, and remove only the
   let checks = 0;
   assert.equal(await handle.publish("selected: None\n", () => ++checks === 1), false);
   assert.deepEqual(fs.readFileSync(handle.uri.fsPath), original);
-  assert.equal(await handle.publish("selected: None\n", async () => true), false);
+  const asynchronousGuard = (async () => true) as unknown as () => boolean;
+  assert.equal(await handle.publish("selected: None\n", asynchronousGuard), false);
   const first = handle.publish("selected: None\n", () => true);
   const second = handle.publish("selected: int\n", () => true);
   assert.deepEqual(await Promise.all([first, second]), [true, true]);
@@ -46,7 +55,8 @@ test("existing packages, restart leftovers, escapes and untrusted roots are neve
   const saved = fs.readFileSync(handle.uri.fsPath);
   assert.throws(() => f.create(), /EEXIST/);
   delete require.cache[require.resolve("../src/ownedAnalysisStub")];
-  assert.throws(() => require("../src/ownedAnalysisStub").createOwnedAnalysisStub(f.vscode, f.workspace, f.root, "generated", "restart"), /EEXIST/);
+  const reloaded = require("../src/ownedAnalysisStub") as typeof stub;
+  assert.throws(() => reloaded.createOwnedAnalysisStub(f.vscode as unknown as StubHost, f.workspace, f.root, "generated", "restart"), /EEXIST/);
   for (const name of ["../escape", "a/b", "a.b", "", "C:\\escape"]) {
     assert.throws(() => createOwnedAnalysisStub(f.vscode, f.workspace, f.root, name, "text"), /Invalid analysis location/);
   }
@@ -115,27 +125,33 @@ test("staging failures roll back and final callback mutations cannot overwrite f
   const other = tampered.create();
   const otherBefore = fs.readFileSync(other.uri.fsPath);
   let stagedChecks = 0;
-  let temporary;
+  let temporary: string | undefined;
   await assert.rejects(other.publish("new", () => {
     if (++stagedChecks === 2) {
-      temporary = path.join(path.dirname(other.uri.fsPath), fs.readdirSync(path.dirname(other.uri.fsPath)).find(name => name.endsWith(".tmp")));
+      const staged = fs.readdirSync(path.dirname(other.uri.fsPath)).find(name => name.endsWith(".tmp"));
+      assert.ok(staged);
+      temporary = path.join(path.dirname(other.uri.fsPath), staged);
       fs.writeFileSync(temporary, "foreign staged bytes");
     }
     return true;
   }), /Staged.*preserved/);
   assert.deepEqual(fs.readFileSync(other.uri.fsPath), otherBefore);
+  assert.ok(temporary);
   assert.equal(fs.readFileSync(temporary, "utf8"), "foreign staged bytes");
   const truncated = fixture(t);
   const truncatedHandle = truncated.create();
   let truncationChecks = 0;
-  let truncatedTemporary;
+  let truncatedTemporary: string | undefined;
   await assert.rejects(truncatedHandle.publish("new", () => {
     if (++truncationChecks === 2) {
-      truncatedTemporary = path.join(path.dirname(truncatedHandle.uri.fsPath), fs.readdirSync(path.dirname(truncatedHandle.uri.fsPath)).find(name => name.endsWith(".tmp")));
+      const staged = fs.readdirSync(path.dirname(truncatedHandle.uri.fsPath)).find(name => name.endsWith(".tmp"));
+      assert.ok(staged);
+      truncatedTemporary = path.join(path.dirname(truncatedHandle.uri.fsPath), staged);
       fs.truncateSync(truncatedTemporary, 3);
     }
     return true;
   }), /Staged.*preserved/);
+  assert.ok(truncatedTemporary);
   assert.equal(fs.readFileSync(truncatedTemporary, "utf8"), "# G");
 });
 
@@ -158,10 +174,12 @@ test("partial initialization rolls back and teardown invalidates already queued 
     const owned = stage === "publish" ? foreign.create() : null;
     const saved = owned && fs.readFileSync(owned.uri.fsPath);
     const sync = fs.fsyncSync;
-    let changed;
+    let changed: string | undefined;
     fs.fsyncSync = () => {
       const directory = path.join(foreign.root, "generated");
-      changed = path.join(directory, stage === "initial" ? "__init__.pyi" : fs.readdirSync(directory).find(name => name.endsWith(".tmp")));
+      const staged = stage === "initial" ? "__init__.pyi" : fs.readdirSync(directory).find(name => name.endsWith(".tmp"));
+      assert.ok(staged);
+      changed = path.join(directory, staged);
       fs.writeFileSync(changed, "FOREIGN EDIT AFTER OWN WRITE");
       throw new Error("injected sync failure after foreign edit");
     };
@@ -169,6 +187,7 @@ test("partial initialization rolls back and teardown invalidates already queued 
       if (owned) await assert.rejects(owned.publish("new", () => true), /injected sync/);
       else assert.throws(() => foreign.create(), /injected sync/);
     } finally { fs.fsyncSync = sync; }
+    assert.ok(changed);
     assert.equal(fs.readFileSync(changed, "utf8"), "FOREIGN EDIT AFTER OWN WRITE");
     if (owned) assert.deepEqual(fs.readFileSync(owned.uri.fsPath), saved);
   }

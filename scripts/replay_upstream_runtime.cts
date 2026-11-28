@@ -1,15 +1,33 @@
-"use strict";
+import assert = require("node:assert/strict");
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs = require("node:fs");
+import { createRequire } from "node:module";
+import path = require("node:path");
 
-const assert = require("node:assert/strict");
-const { execFileSync } = require("node:child_process");
-const { createHash } = require("node:crypto");
-const fs = require("node:fs");
-const { createRequire } = require("node:module");
-const path = require("node:path");
+type Document = { loc?: { start: number; end: number }; definitions: readonly unknown[] };
+type PersistedDocument = Document & { documentId: string };
+type Graphql = {
+  (source: string, fragments?: readonly Document[]): Document;
+  persisted(id: string, document?: Document): PersistedDocument;
+  scalar(name: string, value: unknown): unknown;
+};
+type Sdk = {
+  parse(source: string): Document;
+  graphql: Graphql;
+  initGraphQLTada(): Graphql;
+  readFragment(fragment: Document, value: unknown): unknown;
+  maskFragments(fragments: readonly Document[], value: unknown): unknown;
+};
+type Testing = Pick<Sdk, "maskFragments"> & {
+  readResult(document: Document, value: unknown, fragments: readonly Document[]): unknown;
+  unsafe_readResult(document: Document, value: unknown): unknown;
+};
+type RuntimeInput = { source: string; base: string; card: string; persistedId: string; payload: unknown };
 
 const repository = fs.realpathSync(path.join(__dirname, ".."));
 const fixture = path.join(repository, "tests", "fixtures", "upstream_runtime");
-const readJson = file => JSON.parse(fs.readFileSync(file, "utf8"));
+const readJson = (file: string): unknown => JSON.parse(fs.readFileSync(file, "utf8"));
 const pins = [
   {
     name: "gql.tada",
@@ -27,10 +45,10 @@ const pins = [
   },
 ];
 
-function measure(reference, input) {
-  const sdk = reference("gql.tada");
-  const testing = reference("gql.tada/testing");
-  const { print } = reference("@0no-co/graphql.web");
+function measure(reference: NodeJS.Require, input: RuntimeInput) {
+  const sdk = reference("gql.tada") as Sdk;
+  const testing = reference("gql.tada/testing") as Testing;
+  const { print } = reference("@0no-co/graphql.web") as { print(document: Document): string };
   const parsed = sdk.parse(input.source);
   const base = sdk.graphql(input.base);
   const card = sdk.graphql(input.card, [base]);
@@ -92,12 +110,12 @@ try {
     fs.mkdirSync(packageRoot, { recursive: true });
     // The digest identifies the published tarball. Extract only runtime inputs.
     execFileSync("tar", ["-xzf", "-", "-C", packageRoot, "--strip-components", "1", ...members], { input: bytes });
-    const manifest = readJson(path.join(packageRoot, "package.json"));
+    const manifest = readJson(path.join(packageRoot, "package.json")) as { name: string; version: string };
     assert.equal(manifest.name, name);
     assert.equal(manifest.version, version);
   }
   const reference = createRequire(path.join(task, "package.json"));
-  const observed = measure(reference, readJson(path.join(fixture, "input.json")));
+  const observed = measure(reference, readJson(path.join(fixture, "input.json")) as RuntimeInput);
   if (option === "--print") process.stdout.write(JSON.stringify(observed, null, 2) + "\n");
   else {
     assert.deepEqual(observed, readJson(path.join(fixture, "reference.json")));
