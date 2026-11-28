@@ -394,13 +394,40 @@ function presentDoctorReport(vscode: VscodeHost, report: Awaited<ReturnType<type
   return report;
 }
 
+function createPylanceRestartBatch(
+  workspace: Pick<VscodeHost["workspace"], "getWorkspaceFolder">,
+  trusted: Current,
+  restart: () => void,
+) {
+  const pending = new Map<WorkspaceFolder, Pick<ManagedRoot, "customSettingCurrent">>();
+  let timer: NodeJS.Timeout | undefined;
+  function cancel() {
+    clearTimeout(timer);
+    timer = undefined;
+    pending.clear();
+  }
+  return {
+    schedule(folder: WorkspaceFolder, managed: Pick<ManagedRoot, "customSettingCurrent">) {
+      pending.set(folder, managed);
+      clearTimeout(timer);
+      // This command returns before Pylance finishes restarting, so batch writes.
+      timer = setTimeout(() => {
+        const current = trusted() && [...pending].some(([requested, root]) =>
+          workspace.getWorkspaceFolder(requested.uri) === requested && root.customSettingCurrent());
+        cancel();
+        if (current) restart();
+      }, 250);
+    },
+    cancel,
+  };
+}
+
 let active: Lifecycle | undefined;
 function activate(context: ExtensionContext) {
   const vscode: VscodeHost = require("vscode");
   let language: ReturnType<typeof registerLanguageFeatures>;
   let highlighting: ReturnType<typeof registerHighlighting>;
   let timer: NodeJS.Timeout | undefined;
-  let pylanceRestartTimer: NodeJS.Timeout | undefined;
   let disposed = false;
   let disposing = false;
   let disposePromise: Promise<void> | undefined;
@@ -485,15 +512,11 @@ function activate(context: ExtensionContext) {
     for (const folderRoot of factoryDiagnosticsByWorkspace.keys()) clearFactoryDiagnostics(folderRoot);
   }
   const output = vscode.window.createOutputChannel("GraphQL Desk");
-  // This command returns before Pylance finishes restarting, so coalesce adjacent writes.
-  function schedulePylanceRestart() {
-    clearTimeout(pylanceRestartTimer);
-    pylanceRestartTimer = setTimeout(() => {
-      pylanceRestartTimer = undefined;
-      void (vscode.commands.executeCommand("python.analysis.restartLanguageServer") as Promise<unknown>)
-        .catch((error: unknown) => output.appendLine(`Pylance restart failed: ${String(error)}`));
-    }, 250);
-  }
+  const pylanceRestarts = createPylanceRestartBatch(vscode.workspace,
+    () => !disposing && !disposed && controller.isTrusted(), () => {
+    void (vscode.commands.executeCommand("python.analysis.restartLanguageServer") as Promise<unknown>)
+      .catch((error: unknown) => output.appendLine(`Pylance restart failed: ${String(error)}`));
+  });
   function traceSkip(reason: string) {
     if (reason === lastSkipReason) return;
     lastSkipReason = reason;
@@ -758,7 +781,7 @@ function activate(context: ExtensionContext) {
           const handle = outputs.get(key);
           if (handle) await handle.publish(files, isCurrent);
         }
-        if (!managed.projectConfig) schedulePylanceRestart();
+        if (!managed.projectConfig) pylanceRestarts.schedule(folder, managed);
       }
       if (isCurrent()) {
         latestArtifacts.set(folderRoot, { ...previous, selectedSetting: managed.selectedSetting,
@@ -893,7 +916,7 @@ function activate(context: ExtensionContext) {
         }
         if (!isCurrent()) { traceSkip("analysis-snapshot-stale-after-publish"); return; }
       }
-      if (changedArtifacts && !managed.ownsSetting && !managed.projectConfig && typingChanged) schedulePylanceRestart();
+      if (changedArtifacts && !managed.ownsSetting && !managed.projectConfig && typingChanged) pylanceRestarts.schedule(folder, managed);
       latestArtifacts.set(folderRoot, { managedRoot: managed.root, selectedSetting: managed.selectedSetting,
         operationManifest, projects: result.projects.map(({ project, generated_package, provenance, files }) =>
           ({ project, generated_package, provenance, files })),
@@ -1077,7 +1100,7 @@ function activate(context: ExtensionContext) {
     if (disposed) return Promise.resolve();
     disposing = true;
     disposePromise = (async () => {
-      clearTimeout(timer); clearTimeout(pylanceRestartTimer); command.dispose(); doctor.dispose(); recoverConfig.dispose(); extractFragment.dispose(); status.dispose(); visible.dispose(); foldersChanged.dispose(); configChanged.dispose();
+      clearTimeout(timer); pylanceRestarts.cancel(); command.dispose(); doctor.dispose(); recoverConfig.dispose(); extractFragment.dispose(); status.dispose(); visible.dispose(); foldersChanged.dispose(); configChanged.dispose();
       await renameStarted;
       await renameClient.stop();
       await drainPublications(publications, () => {
@@ -1108,5 +1131,5 @@ function activate(context: ExtensionContext) {
   refreshVisible(null, true);
 }
 async function deactivate() { await active?.dispose(); active = undefined; }
-export = { activate, deactivate, acquireManagedRoot, analysisRequestIsCurrent, artifactsWithRetry, dispatchConfigurationChange, drainPublications, operationDependencyImpact, planQuarantine, presentDoctorReport, readPublishedArtifacts, reconfigureWorkspaceRoots, serializeStubPathChange, typingFingerprint, verifyDoctorPublication, verifyInPlaceDoctorPublication, waitForRootReconfigurations };
+export = { activate, deactivate, acquireManagedRoot, analysisRequestIsCurrent, artifactsWithRetry, createPylanceRestartBatch, dispatchConfigurationChange, drainPublications, operationDependencyImpact, planQuarantine, presentDoctorReport, readPublishedArtifacts, reconfigureWorkspaceRoots, serializeStubPathChange, typingFingerprint, verifyDoctorPublication, verifyInPlaceDoctorPublication, waitForRootReconfigurations };
 
