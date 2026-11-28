@@ -739,8 +739,13 @@ exports.run = async () => {
             const operations = Object.fromEntries(manifest.operationManifest.flatMap(group => group.operations.map(item => [item.binding, item])));
             const declaration = operations.doc?.declaration_path;
             const stub = declaration ? await fs.readFile(path.join(selectedGeneration, ...declaration.split("/")), "utf8") : "";
+            const symbol = operations.doc?.declaration_symbol;
+            const lines = stub.split(/\r?\n/);
+            const target = typeof symbol === "string" ? lines.find(line => line.startsWith(`class ${symbol}(`)) : undefined;
+            const targetUsesUnavailableObject = Boolean(target?.includes("FixtureDocument[object, object, __graphql_desk_QuarantineMapping[str, object]]")
+              && lines.includes("from collections.abc import Mapping as __graphql_desk_QuarantineMapping"));
             observed = { selectedGeneration, analysisId: manifest.analysisId, targetStatus: operations.doc?.status,
-              siblingStatus: operations.other_doc?.status, targetUsesUnavailableObject: /FixtureDocument\[object, object, object\]/.test(stub) };
+              siblingStatus: operations.other_doc?.status, targetUsesUnavailableObject };
             if (observed.targetStatus === "unavailable" && observed.siblingStatus === "precise" && observed.targetUsesUnavailableObject) return observed;
           } catch { /* Wait for the complete selected quarantine generation. */ }
         }
