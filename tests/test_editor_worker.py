@@ -2414,6 +2414,131 @@ if TYPE_CHECKING:
                 )
             self.assertEqual(restored, raw)
 
+    def test_large_artifact_provenance_replays_in_the_original_wire_shape(self) -> None:
+        fragment = self.root / "fragment.py"
+        fragment.write_text(
+            "from graphql_desk_generated.default import graphql\n"
+            'card = graphql("fragment Card on Query { disk }")\n',
+            encoding="utf8",
+        )
+        self.source.write_text(
+            "from graphql_desk_generated.default import graphql\n"
+            "from fragment import card\n"
+            'résultat = graphql("query Q { ...Card }", (card,))\n'
+            'broken = graphql("query Broken { missing }")\n',
+            encoding="utf8",
+        )
+        capture = self.capture()
+        capture["candidates"] = [str(self.source), str(fragment)]
+        identifier = self.prepare(capture)
+        self.assertTrue(self.analyze(capture, identifier)["ok"])
+        result = self.worker.handle(
+            {"op": "artifacts", **capture, "id": identifier, "schema_buffers": []}
+        )
+        self.assertTrue(result["ok"], result)
+        projects = cast(list[dict[str, object]], result["projects"])
+        files = cast(list[dict[str, str]], projects[0]["files"])
+        files.append(
+            {
+                "relative_path": "graphql_desk_generated/extra.pyi",
+                "text": "# café 😀\r\n" * 400,
+            }
+        )
+        legacy = (json.dumps(result, separators=(",", ":")) + "\n").encode("ascii")
+
+        def reply() -> bytes:
+            writer = io.BytesIO()
+            with patch.object(EditorWorker, "handle", return_value=result):
+                serve(io.BytesIO(b'{"op":"artifacts"}\n'), writer)
+            return writer.getvalue()
+
+        self.assertEqual(reply(), legacy)
+        provenance = projects[0]["provenance"]
+        unescaped_bytes = len(
+            json.dumps(provenance, separators=(",", ":"), ensure_ascii=False).encode(
+                "utf-8"
+            )
+        )
+        self.assertGreater(
+            len(json.dumps(provenance, separators=(",", ":"))), unescaped_bytes
+        )
+        with patch.object(
+            editor_worker, "MAX_LEGACY_ARTIFACT_PROVENANCE_BYTES", unescaped_bytes
+        ):
+            self.assertEqual(reply(), legacy)
+        with patch.multiple(
+            editor_worker,
+            MAX_LEGACY_ARTIFACT_PROVENANCE_BYTES=100,
+            MAX_LINE_BYTES=8192,
+            REPLY_PAGE_BYTES=4096,
+        ):
+            compact = reply()
+        frames = compact.splitlines(keepends=True)
+        self.assertGreater(len(frames), 1)
+        restored = bytearray()
+        for index, frame in enumerate(frames):
+            tag, number, count, encoded = json.loads(frame)
+            self.assertLessEqual(len(frame), 8192)
+            self.assertEqual(
+                (tag, number, count), ("gzip-artifacts-page", index, len(frames))
+            )
+            restored.extend(gzip.decompress(base64.b64decode(encoded, validate=True)))
+
+        self.assertLess(len(restored), len(legacy))
+        with patch.multiple(
+            editor_worker,
+            REPLY_PAGE_BYTES=len(legacy) - 1,
+            MAX_REPLY_PAGES=1,
+        ):
+            self.assertEqual(reply(), restored)
+        with patch.multiple(
+            editor_worker,
+            REPLY_PAGE_BYTES=len(restored) - 1,
+            MAX_REPLY_PAGES=1,
+        ):
+            self.assertEqual(
+                json.loads(reply()), {"ok": False, "error": "editor-request-failed"}
+            )
+
+        received = cast(dict[str, object], json.loads(restored))
+        decoded_projects = cast(list[dict[str, object]], received["projects"])
+        encoded_provenance = cast(dict[str, object], decoded_projects[0]["provenance"])
+        self.assertEqual(
+            set(encoded_provenance), {"format", "coordinates", "modules", "rows"}
+        )
+        self.assertEqual(encoded_provenance["format"], 1)
+        modules = cast(list[object], encoded_provenance["modules"])
+        coordinates = cast(list[object], encoded_provenance["coordinates"])
+        rows = cast(list[dict[str, object]], encoded_provenance["rows"])
+        self.assertEqual(len(modules), 2)
+        self.assertEqual(cast(dict[str, object], rows[0]["owner"])["module"], 0)
+        self.assertTrue(coordinates)
+        self.assertTrue(any(row["schema_dependencies"] == "unknown" for row in rows))
+        self.assertTrue(any(row["direct_fragments"] for row in rows))
+
+        def expand(identity: object) -> None:
+            item = cast(dict[str, object], identity)
+            item["module"] = modules[cast(int, item["module"])]
+
+        for row in rows:
+            for field in ("owner", "canonical_owner"):
+                if row[field] is not None:
+                    expand(row[field])
+            for field in ("direct_fragments", "definition_owners"):
+                if row[field] is not None:
+                    for identity in cast(list[object], row[field]):
+                        expand(identity)
+            for field, table in (
+                ("dependencies", modules),
+                ("mapping_dependencies", modules),
+                ("schema_dependencies", coordinates),
+            ):
+                if row[field] != "unknown":
+                    row[field] = [table[index] for index in cast(list[int], row[field])]
+        decoded_projects[0]["provenance"] = rows
+        self.assertEqual(received, json.loads(legacy))
+        self.assertEqual(reply(), legacy)
+
     def test_private_capture_repr_hides_fallback_credentials(self) -> None:
         capture = self.capture()
         capture["editor_fallback"] = {
