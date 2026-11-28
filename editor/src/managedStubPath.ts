@@ -153,6 +153,7 @@ async function createManagedStubPath(
     await workspaceState?.update?.(stateKey, { base: baseSetting, current: setting, currentPresent: settingPresent });
   }
   if (ownsSetting && !inside(workspace, path.resolve(workspace, baseSetting))) throw new Error("Owned Pylance stubPath is outside the workspace; preserved");
+  let userSettingActive = !ownsSetting && Boolean(explicitlyConfigured);
   const root = path.resolve(workspace, ownsSetting ? baseSetting : setting);
   if (!inside(workspace, root)) throw new Error("Configured Pylance stubPath is outside the workspace; preserved");
   const created: [string, fs.Stats][] = [];
@@ -168,6 +169,7 @@ async function createManagedStubPath(
   };
   const revokeForRouting = async () => {
     ownsSetting = false;
+    userSettingActive = false;
     await serializeStateUpdate(workspaceState, generationStateKey, () => {});
     await serializeStateUpdate(workspaceState, stagingStateKey, () => {});
   };
@@ -193,7 +195,7 @@ async function createManagedStubPath(
       get selectedSetting() { return setting; },
       routingSettingsCurrent() { return settingsSnapshot() === expectedSettings; },
       customSettingCurrent() {
-        return !ownsSetting && Boolean(explicitlyConfigured) && settingsSnapshot() === expectedSettings && !dirtySettings();
+        return userSettingActive && settingsSnapshot() === expectedSettings && !dirtySettings();
       },
       revokeForRouting,
       waitForGenerationSelection() { return selectionQueue; },
@@ -374,6 +376,7 @@ async function createManagedStubPath(
         return serializeSelection(select);
       },
       cleanup() {
+        userSettingActive = false;
         for (const [directory, stat] of [...created].reverse()) {
           try {
             const currentStat = fs.lstatSync(directory);
@@ -394,6 +397,7 @@ async function createManagedStubPath(
       },
       releaseForRouting(isCurrent = () => true) {
         return serializeSelection(async () => {
+          userSettingActive = false;
           if (!ownsSetting) return;
           if (options.config) throw new Error("Project config routing requires its owned release adapter");
           const captured = settingsSnapshot();

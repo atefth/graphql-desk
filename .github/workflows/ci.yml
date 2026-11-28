@@ -346,6 +346,8 @@ jobs:
             suite: factoryArtifacts
           - version: "1.142.0"
             suite: malformedRecovery
+          - version: "1.142.0"
+            suite: workspaceRemoval
           - version: "1.141.0"
             suite: lifecycle
           - version: "1.142.0"

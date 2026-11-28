@@ -1,19 +1,11 @@
-"use strict";
-const assert = require("node:assert/strict");
-const fs = require("node:fs/promises");
-const path = require("node:path");
-const vscode = require("vscode");
+import assert = require("node:assert/strict");
+import fs = require("node:fs/promises");
+import path = require("node:path");
+import vscode = require("vscode");
 
-async function until(check, label) {
-  const deadline = Date.now() + 60000;
-  while (Date.now() < deadline) {
-    if (await check()) return true;
-    await new Promise(resolve => setTimeout(resolve, 100));
-  }
-  assert.fail(`${label} was not observed`);
-}
+import { type HostResult, hoverText, requiredEnv, until } from "./recoveryHost.cjs";
 
-async function replace(document, before, after) {
+async function replace(document: vscode.TextDocument, before: string, after: string) {
   const source = document.getText();
   const start = source.indexOf(before);
   assert.ok(start >= 0, `Expected source text ${before}`);
@@ -22,12 +14,9 @@ async function replace(document, before, after) {
   assert.equal(await vscode.workspace.applyEdit(edit), true);
 }
 
-function hoverText(items) {
-  return (items || []).flatMap(item => item.contents.map(content => typeof content === "string" ? content : content.value)).join("\n");
-}
 
-exports.run = async () => {
-  const results = { host: vscode.version, pylance: {}, lifecycle: {} };
+export async function run() {
+  const results: HostResult & { pylance: Record<string, string> } = { host: vscode.version, pylance: {}, lifecycle: {} };
   try {
     for (const [id, version] of [["ms-python.python", "2026.10.0"], ["ms-python.vscode-pylance", "2026.4.1"]]) {
       const extension = vscode.extensions.getExtension(id);
@@ -37,7 +26,7 @@ exports.run = async () => {
       results.pylance[id] = version;
     }
 
-    const workspace = process.env.GRAPHQL_DESK_TEST_WORKSPACE;
+    const workspace = requiredEnv("GRAPHQL_DESK_TEST_WORKSPACE");
     const sourcePath = path.join(workspace, "consumer.py");
     const uri = vscode.Uri.file(sourcePath);
     const graph = vscode.extensions.getExtension("graphql-desk.graphql-desk-editor");
@@ -48,15 +37,15 @@ exports.run = async () => {
     const original = document.getText();
     const diskOriginal = await fs.readFile(sourcePath, "utf8");
     assert.equal(original, diskOriginal);
-    const hover = async marker => {
+    const hover = async (marker: string) => {
       const offset = document.getText().indexOf(marker) + 2;
       assert.ok(offset > 1, `Expected source marker ${marker}`);
-      return hoverText(await vscode.commands.executeCommand("vscode.executeHoverProvider", uri, document.positionAt(offset)));
+      return hoverText(uri, document.positionAt(offset));
     };
     const selectedHover = () => hover("selected = ");
     const siblingHover = () => hover("other_id = ");
     await until(async () => /String/.test(await selectedHover()) && /\bID\b/.test(await siblingHover()),
-      "initial generated operation and sibling types");
+      "initial operation and sibling types did not appear", 60000);
 
     const selectedBefore = "{ selected count(limit: $limit) }";
     const malformed = "{ selected count(limit: $limit }";
@@ -71,7 +60,7 @@ exports.run = async () => {
       try {
         const settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8"));
         const generation = path.resolve(workspace, settings["python.analysis.stubPath"]);
-        const manifest = JSON.parse(await fs.readFile(path.join(generation, "complete.json"), "utf8"));
+        const manifest: { operationManifest: { operations: { binding: string; status: string }[] }[] } = JSON.parse(await fs.readFile(path.join(generation, "complete.json"), "utf8"));
         statuses = Object.fromEntries(manifest.operationManifest.flatMap(group => group.operations.map(item => [item.binding, item.status])));
       } catch { /* Wait for the selected complete generation. */ }
       const parseDiagnostic = current.find(item => item.source === "GraphQL Desk" && /syntax|parse|expected|end of file/i.test(item.message));
@@ -79,7 +68,7 @@ exports.run = async () => {
         dirty: document.isDirty };
       return /Never|NoReturn|Unknown/.test(selected) && /\bID\b/.test(sibling) &&
         statuses?.doc === "unavailable" && statuses?.other_doc === "precise" && Boolean(parseDiagnostic);
-    }, "malformed GraphQL suspends only its operation and reports a parse diagnostic");
+    }, "malformed GraphQL must suspend only its operation and report a parse diagnostic", 60000);
     results.lifecycle.dirtySourcePreserved = document.isDirty;
     assert.ok(document.isDirty, "The malformed edit must remain unsaved in the user's buffer");
     assert.equal(document.getText(), invalid, "GraphQL Desk must preserve the dirty source buffer");
@@ -92,18 +81,19 @@ exports.run = async () => {
       const parseDiagnostics = vscode.languages.getDiagnostics(uri).filter(item => item.source === "GraphQL Desk");
       results.lifecycle.repairProbe = { selected, sibling, parseDiagnostics: parseDiagnostics.map(item => item.message) };
       return /String/.test(selected) && /\bID\b/.test(sibling) && parseDiagnostics.length === 0;
-    }, "repair restores precise operation types and clears diagnostics");
+    }, "repair must restore precise operation types and clear diagnostics", 60000);
     assert.equal(document.getText(), original, "Repair must restore the original in-memory source");
     assert.equal(await fs.readFile(sourcePath, "utf8"), diskOriginal, "The on-disk source must remain unchanged");
     results.outcome = "malformed-graphql-recovery-observed";
-    results.lifecycle.configuredStubPath = vscode.workspace.getConfiguration("python", uri).get("analysis.stubPath");
-    results.lifecycle.activeStubRoot = path.resolve(workspace, results.lifecycle.configuredStubPath);
-    assert.ok(results.lifecycle.configuredStubPath, "Live typing must leave a selected managed generation");
+    const stubPath = vscode.workspace.getConfiguration("python", uri).get<string>("analysis.stubPath");
+    assert.ok(stubPath, "Live typing must leave a selected managed generation");
+    results.lifecycle.configuredStubPath = stubPath;
+    results.lifecycle.activeStubRoot = path.resolve(workspace, stubPath);
   } catch (error) {
-    results.error = String(error.stack || error);
+    results.error = String(error instanceof Error ? error.stack || error : error);
     results.outcome = "malformed-graphql-recovery-failed";
     throw error;
   } finally {
-    await fs.writeFile(process.env.GRAPHQL_DESK_RESULT_PATH, JSON.stringify(results, null, 2));
+    await fs.writeFile(requiredEnv("GRAPHQL_DESK_RESULT_PATH"), JSON.stringify(results, null, 2));
   }
-};
+}
