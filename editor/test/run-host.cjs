@@ -216,11 +216,15 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
   const python = process.env.GRAPHQL_DESK_PYTHON || path.resolve(__dirname, "..", "..", ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
   assert.ok(path.isAbsolute(python), "Choose an absolute trusted Python interpreter");
   const mappingFixture = suite === "externalMappings" ? await installMappingStub(python) : null;
-  await fs.mkdir(path.join(workspace, ".vscode"), { recursive: true });
-  await fs.writeFile(path.join(workspace, ".vscode", "settings.json"), JSON.stringify({
-    "extensions.autoUpdate": false,
+  const profileSettings = path.join(profile, "User");
+  await fs.mkdir(profileSettings, { recursive: true });
+  await fs.writeFile(path.join(profileSettings, "settings.json"), JSON.stringify({
+    "extensions.autoUpdate": "off",
     "extensions.autoCheckUpdates": false,
     "telemetry.telemetryLevel": "off",
+  }), { flag: "wx" });
+  await fs.mkdir(path.join(workspace, ".vscode"), { recursive: true });
+  await fs.writeFile(path.join(workspace, ".vscode", "settings.json"), JSON.stringify({
     "files.autoSave": "off",
     "python.defaultInterpreterPath": python,
     "graphqlDesk.pythonPath": factorySuite ? python : "",
