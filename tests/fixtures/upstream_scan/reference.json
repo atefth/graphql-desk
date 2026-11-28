@@ -1,0 +1,941 @@
+{
+  "sourceCommit": "cfe64f433bd29ff6f79e462596389b81c6e01aec",
+  "cliUtils": {
+    "version": "1.9.4",
+    "sha256": "b792297500a1ee66fd5b319d5120c791e424a5aa0b946a795763dcff485c2ce3"
+  },
+  "typescript": {
+    "version": "5.9.3",
+    "sha256": "10e108c9cf7d5f2879053dff18515fb405abf2ccef63eaaf017d9c571687a1d3"
+  },
+  "graphqlVersion": "16.12.0",
+  "report": {
+    "version": 1,
+    "overview": {
+      "operations": 5,
+      "fragments": 3,
+      "modules": 3,
+      "operationsByKind": {
+        "query": 4,
+        "mutation": 1,
+        "subscription": 0
+      },
+      "coverage": {
+        "usedFields": 6,
+        "totalFields": 6,
+        "percent": 100
+      }
+    },
+    "operations": [
+      {
+        "id": ":operation:Main",
+        "name": "Main",
+        "kind": "query",
+        "schemaName": null,
+        "module": "feature/queries.py",
+        "loc": {
+          "file": "feature/queries.py",
+          "line": 1,
+          "col": 1
+        },
+        "variables": [
+          {
+            "name": "filter",
+            "type": "Filter",
+            "defaultValue": "{sort: NEWEST, inner: {sort: OLDEST}}"
+          }
+        ],
+        "fragmentSpreads": [
+          "Card"
+        ],
+        "hash": "8b0d6b7781cd95ea"
+      },
+      {
+        "id": ":operation:Shallow",
+        "name": "Shallow",
+        "kind": "query",
+        "schemaName": null,
+        "module": "feature/queries.py",
+        "loc": {
+          "file": "feature/queries.py",
+          "line": 2,
+          "col": 1
+        },
+        "variables": [],
+        "fragmentSpreads": [],
+        "hash": "d32dccd9d3b1f230"
+      },
+      {
+        "id": ":operation:Change",
+        "name": "Change",
+        "kind": "mutation",
+        "schemaName": null,
+        "module": "feature/queries.py",
+        "loc": {
+          "file": "feature/queries.py",
+          "line": 3,
+          "col": 1
+        },
+        "variables": [],
+        "fragmentSpreads": [],
+        "hash": "4fe124bdf1f98f5f"
+      },
+      {
+        "id": ":operation:ClosedCycle",
+        "name": "ClosedCycle",
+        "kind": "query",
+        "schemaName": null,
+        "module": "cycle_a.py",
+        "loc": {
+          "file": "cycle_a.py",
+          "line": 1,
+          "col": 1
+        },
+        "variables": [],
+        "fragmentSpreads": [],
+        "hash": "b7cc7dd45a97cba0"
+      },
+      {
+        "id": ":operation:Printer",
+        "name": "Printer",
+        "kind": "query",
+        "schemaName": null,
+        "module": "cycle_a.py",
+        "loc": {
+          "file": "cycle_a.py",
+          "line": 2,
+          "col": 1
+        },
+        "variables": [
+          {
+            "name": "items",
+            "type": "[Int]",
+            "defaultValue": "[1000001, 1000002, 1000003, 1000004, 1000005, 1000006, 1000007, 1000008, 1000009, 1000010, 1000011]"
+          }
+        ],
+        "fragmentSpreads": [],
+        "hash": "3913ca928542c07a"
+      }
+    ],
+    "fragments": [
+      {
+        "id": ":fragment:Identity",
+        "name": "Identity",
+        "typeCondition": "User",
+        "schemaName": null,
+        "module": "shared/cards.py",
+        "loc": {
+          "file": "shared/cards.py",
+          "line": 1,
+          "col": 1
+        },
+        "fragmentSpreads": [],
+        "hash": "16f0fe1608fd88f5"
+      },
+      {
+        "id": ":fragment:Card",
+        "name": "Card",
+        "typeCondition": "User",
+        "schemaName": null,
+        "module": "shared/cards.py",
+        "loc": {
+          "file": "shared/cards.py",
+          "line": 2,
+          "col": 1
+        },
+        "fragmentSpreads": [
+          "Identity"
+        ],
+        "hash": "afcdeb29557428f2"
+      },
+      {
+        "id": ":fragment:Orphan",
+        "name": "Orphan",
+        "typeCondition": "User",
+        "schemaName": null,
+        "module": "shared/cards.py",
+        "loc": {
+          "file": "shared/cards.py",
+          "line": 3,
+          "col": 1
+        },
+        "fragmentSpreads": [],
+        "hash": "662365ac04f53568"
+      }
+    ],
+    "rules": {
+      "field-usage": [
+        {
+          "ref": {
+            "kind": "field",
+            "coordinate": "User.name"
+          },
+          "message": "User.name selected 4 time(s)",
+          "weight": 1,
+          "data": {
+            "typeName": "User",
+            "fieldName": "name",
+            "fieldType": "String!",
+            "deprecated": false,
+            "count": 4,
+            "directUsages": [
+              {
+                "defId": ":operation:Main",
+                "module": "feature/queries.py"
+              },
+              {
+                "defId": ":fragment:Identity",
+                "module": "shared/cards.py"
+              },
+              {
+                "defId": ":fragment:Card",
+                "module": "shared/cards.py"
+              },
+              {
+                "defId": ":fragment:Orphan",
+                "module": "shared/cards.py"
+              }
+            ],
+            "operations": [
+              ":operation:Main"
+            ],
+            "reach": {
+              "modules": 4,
+              "areas": [
+                "(root)",
+                "feature",
+                "shared"
+              ],
+              "entryPoints": 1
+            }
+          }
+        },
+        {
+          "ref": {
+            "kind": "field",
+            "coordinate": "Query.status"
+          },
+          "message": "Query.status selected 3 time(s)",
+          "weight": 1,
+          "data": {
+            "typeName": "Query",
+            "fieldName": "status",
+            "fieldType": "String",
+            "deprecated": false,
+            "count": 3,
+            "directUsages": [
+              {
+                "defId": ":operation:Shallow",
+                "module": "feature/queries.py"
+              },
+              {
+                "defId": ":operation:ClosedCycle",
+                "module": "cycle_a.py"
+              },
+              {
+                "defId": ":operation:Printer",
+                "module": "cycle_a.py"
+              }
+            ],
+            "operations": [
+              ":operation:Shallow",
+              ":operation:ClosedCycle",
+              ":operation:Printer"
+            ],
+            "reach": {
+              "modules": 5,
+              "areas": [
+                "(root)",
+                "feature"
+              ],
+              "entryPoints": 1
+            }
+          }
+        },
+        {
+          "ref": {
+            "kind": "field",
+            "coordinate": "User.legacy"
+          },
+          "message": "User.legacy selected 2 time(s)",
+          "weight": 1,
+          "data": {
+            "typeName": "User",
+            "fieldName": "legacy",
+            "fieldType": "String",
+            "deprecated": true,
+            "deprecationReason": "Use name",
+            "count": 2,
+            "directUsages": [
+              {
+                "defId": ":fragment:Card",
+                "module": "shared/cards.py"
+              },
+              {
+                "defId": ":fragment:Orphan",
+                "module": "shared/cards.py"
+              }
+            ],
+            "operations": [
+              ":operation:Main"
+            ],
+            "reach": {
+              "modules": 4,
+              "areas": [
+                "(root)",
+                "feature",
+                "shared"
+              ],
+              "entryPoints": 1
+            }
+          }
+        },
+        {
+          "ref": {
+            "kind": "field",
+            "coordinate": "Mutation.change"
+          },
+          "message": "Mutation.change selected 1 time(s)",
+          "weight": 1,
+          "data": {
+            "typeName": "Mutation",
+            "fieldName": "change",
+            "fieldType": "Boolean",
+            "deprecated": false,
+            "count": 1,
+            "directUsages": [
+              {
+                "defId": ":operation:Change",
+                "module": "feature/queries.py"
+              }
+            ],
+            "operations": [
+              ":operation:Change"
+            ],
+            "reach": {
+              "modules": 3,
+              "areas": [
+                "(root)",
+                "feature"
+              ],
+              "entryPoints": 1
+            }
+          }
+        },
+        {
+          "ref": {
+            "kind": "field",
+            "coordinate": "Query.users"
+          },
+          "message": "Query.users selected 1 time(s)",
+          "weight": 1,
+          "data": {
+            "typeName": "Query",
+            "fieldName": "users",
+            "fieldType": "[User!]!",
+            "deprecated": false,
+            "count": 1,
+            "directUsages": [
+              {
+                "defId": ":operation:Main",
+                "module": "feature/queries.py"
+              }
+            ],
+            "operations": [
+              ":operation:Main"
+            ],
+            "reach": {
+              "modules": 3,
+              "areas": [
+                "(root)",
+                "feature"
+              ],
+              "entryPoints": 1
+            }
+          }
+        },
+        {
+          "ref": {
+            "kind": "field",
+            "coordinate": "User.friend"
+          },
+          "message": "User.friend selected 1 time(s)",
+          "weight": 1,
+          "data": {
+            "typeName": "User",
+            "fieldName": "friend",
+            "fieldType": "User",
+            "deprecated": false,
+            "count": 1,
+            "directUsages": [
+              {
+                "defId": ":fragment:Card",
+                "module": "shared/cards.py"
+              }
+            ],
+            "operations": [
+              ":operation:Main"
+            ],
+            "reach": {
+              "modules": 4,
+              "areas": [
+                "(root)",
+                "feature",
+                "shared"
+              ],
+              "entryPoints": 1
+            }
+          }
+        }
+      ],
+      "input-usage": [
+        {
+          "ref": {
+            "kind": "field",
+            "coordinate": "Filter.sort"
+          },
+          "message": "Filter.sort (input-field) used 2 time(s)",
+          "weight": 2,
+          "data": {
+            "kind": "input-field",
+            "count": 2
+          }
+        },
+        {
+          "ref": {
+            "kind": "field",
+            "coordinate": "Filter.inner"
+          },
+          "message": "Filter.inner (input-field) used 1 time(s)",
+          "weight": 1,
+          "data": {
+            "kind": "input-field",
+            "count": 1
+          }
+        },
+        {
+          "ref": {
+            "kind": "field",
+            "coordinate": "Sort.NEWEST"
+          },
+          "message": "Sort.NEWEST (enum-value) used 1 time(s)",
+          "weight": 1,
+          "data": {
+            "kind": "enum-value",
+            "count": 1
+          }
+        },
+        {
+          "ref": {
+            "kind": "field",
+            "coordinate": "Sort.OLDEST"
+          },
+          "message": "Sort.OLDEST (enum-value) used 1 time(s)",
+          "weight": 1,
+          "data": {
+            "kind": "enum-value",
+            "count": 1
+          }
+        }
+      ],
+      "deprecated-usage": [
+        {
+          "ref": {
+            "kind": "field",
+            "coordinate": "User.legacy"
+          },
+          "message": "User.legacy is deprecated but used by 1 operation(s)",
+          "weight": 1,
+          "data": {
+            "reason": "Use name",
+            "count": 1,
+            "operations": [
+              ":operation:Main"
+            ]
+          }
+        }
+      ],
+      "orphan-fragments": [
+        {
+          "ref": {
+            "kind": "fragment",
+            "id": ":fragment:Orphan"
+          },
+          "message": "Fragment 'Orphan' is never spread",
+          "data": {
+            "typeCondition": "User",
+            "module": "shared/cards.py"
+          }
+        }
+      ],
+      "cross-feature-fragments": [
+        {
+          "ref": {
+            "kind": "fragment",
+            "id": ":fragment:Card"
+          },
+          "message": "Fragment 'Card' (shared) is consumed by 1 other area(s)",
+          "weight": 1,
+          "data": {
+            "definingArea": "shared",
+            "consumerAreas": [
+              "feature"
+            ],
+            "spreadCount": 1
+          }
+        }
+      ],
+      "operation-complexity": [
+        {
+          "ref": {
+            "kind": "operation",
+            "id": ":operation:Main"
+          },
+          "message": "Main: depth 3, 4 fields (1 list)",
+          "weight": 16,
+          "data": {
+            "depth": 3,
+            "fieldCount": 4,
+            "listFields": 1,
+            "fields": [
+              "Query.users",
+              "User.friend",
+              "User.legacy",
+              "User.name"
+            ],
+            "score": 16
+          }
+        },
+        {
+          "ref": {
+            "kind": "operation",
+            "id": ":operation:Shallow"
+          },
+          "message": "Shallow: depth 1, 1 fields (0 list)",
+          "weight": 2,
+          "data": {
+            "depth": 1,
+            "fieldCount": 1,
+            "listFields": 0,
+            "fields": [
+              "Query.status"
+            ],
+            "score": 2
+          }
+        },
+        {
+          "ref": {
+            "kind": "operation",
+            "id": ":operation:Change"
+          },
+          "message": "Change: depth 1, 1 fields (0 list)",
+          "weight": 2,
+          "data": {
+            "depth": 1,
+            "fieldCount": 1,
+            "listFields": 0,
+            "fields": [
+              "Mutation.change"
+            ],
+            "score": 2
+          }
+        },
+        {
+          "ref": {
+            "kind": "operation",
+            "id": ":operation:ClosedCycle"
+          },
+          "message": "ClosedCycle: depth 1, 1 fields (0 list)",
+          "weight": 2,
+          "data": {
+            "depth": 1,
+            "fieldCount": 1,
+            "listFields": 0,
+            "fields": [
+              "Query.status"
+            ],
+            "score": 2
+          }
+        },
+        {
+          "ref": {
+            "kind": "operation",
+            "id": ":operation:Printer"
+          },
+          "message": "Printer: depth 1, 1 fields (0 list)",
+          "weight": 2,
+          "data": {
+            "depth": 1,
+            "fieldCount": 1,
+            "listFields": 0,
+            "fields": [
+              "Query.status"
+            ],
+            "score": 2
+          }
+        }
+      ],
+      "fetch-depth": [
+        {
+          "ref": {
+            "kind": "operation",
+            "id": ":operation:Main"
+          },
+          "message": "Main is 2 hop(s) from an entry point",
+          "weight": 2,
+          "data": {
+            "depth": 2,
+            "area": "feature",
+            "module": "feature/queries.py"
+          }
+        },
+        {
+          "ref": {
+            "kind": "operation",
+            "id": ":operation:Shallow"
+          },
+          "message": "Shallow is 2 hop(s) from an entry point",
+          "weight": 2,
+          "data": {
+            "depth": 2,
+            "area": "feature",
+            "module": "feature/queries.py"
+          }
+        },
+        {
+          "ref": {
+            "kind": "operation",
+            "id": ":operation:ClosedCycle"
+          },
+          "message": "ClosedCycle is unreachable from any entry point",
+          "data": {
+            "depth": null,
+            "area": "(root)",
+            "module": "cycle_a.py"
+          }
+        },
+        {
+          "ref": {
+            "kind": "operation",
+            "id": ":operation:Printer"
+          },
+          "message": "Printer is unreachable from any entry point",
+          "data": {
+            "depth": null,
+            "area": "(root)",
+            "module": "cycle_a.py"
+          }
+        }
+      ],
+      "directive-usage": [
+        {
+          "ref": {
+            "kind": "directive",
+            "name": "audit"
+          },
+          "message": "@audit applied 2 time(s)",
+          "weight": 2,
+          "data": {
+            "count": 2
+          }
+        }
+      ]
+    }
+  },
+  "graph": {
+    "nodes": [
+      {
+        "id": "module:app.py",
+        "kind": "module",
+        "label": "app.py"
+      },
+      {
+        "id": "module:feature/bridge.py",
+        "kind": "module",
+        "label": "feature/bridge.py"
+      },
+      {
+        "id": "module:feature/__init__.py",
+        "kind": "module",
+        "label": "feature/__init__.py"
+      },
+      {
+        "id": "module:feature/queries.py",
+        "kind": "module",
+        "label": "feature/queries.py"
+      },
+      {
+        "id": "module:shared/cards.py",
+        "kind": "module",
+        "label": "shared/cards.py"
+      },
+      {
+        "id": "module:shared/__init__.py",
+        "kind": "module",
+        "label": "shared/__init__.py"
+      },
+      {
+        "id": "module:cycle_a.py",
+        "kind": "module",
+        "label": "cycle_a.py"
+      },
+      {
+        "id": "module:cycle_b.py",
+        "kind": "module",
+        "label": "cycle_b.py"
+      },
+      {
+        "id": "field:User.name",
+        "kind": "schemaField",
+        "label": "User.name"
+      },
+      {
+        "id": "type:User",
+        "kind": "schemaType",
+        "label": "User"
+      },
+      {
+        "id": "field:Query.status",
+        "kind": "schemaField",
+        "label": "Query.status"
+      },
+      {
+        "id": "type:Query",
+        "kind": "schemaType",
+        "label": "Query"
+      },
+      {
+        "id": "field:User.legacy",
+        "kind": "schemaField",
+        "label": "User.legacy"
+      },
+      {
+        "id": "field:Mutation.change",
+        "kind": "schemaField",
+        "label": "Mutation.change"
+      },
+      {
+        "id": "type:Mutation",
+        "kind": "schemaType",
+        "label": "Mutation"
+      },
+      {
+        "id": "field:Query.users",
+        "kind": "schemaField",
+        "label": "Query.users"
+      },
+      {
+        "id": "field:User.friend",
+        "kind": "schemaField",
+        "label": "User.friend"
+      },
+      {
+        "id": ":operation:Main",
+        "kind": "operation",
+        "label": "Main"
+      },
+      {
+        "id": ":operation:Shallow",
+        "kind": "operation",
+        "label": "Shallow"
+      },
+      {
+        "id": ":operation:Change",
+        "kind": "operation",
+        "label": "Change"
+      },
+      {
+        "id": ":operation:ClosedCycle",
+        "kind": "operation",
+        "label": "ClosedCycle"
+      },
+      {
+        "id": ":operation:Printer",
+        "kind": "operation",
+        "label": "Printer"
+      },
+      {
+        "id": ":fragment:Identity",
+        "kind": "fragment",
+        "label": "Identity"
+      },
+      {
+        "id": ":fragment:Card",
+        "kind": "fragment",
+        "label": "Card"
+      },
+      {
+        "id": ":fragment:Orphan",
+        "kind": "fragment",
+        "label": "Orphan"
+      }
+    ],
+    "edges": [
+      {
+        "from": "module:app.py",
+        "to": "module:feature/bridge.py",
+        "kind": "imports"
+      },
+      {
+        "from": "module:feature/bridge.py",
+        "to": "module:feature/queries.py",
+        "kind": "imports"
+      },
+      {
+        "from": "module:feature/queries.py",
+        "to": "module:shared/cards.py",
+        "kind": "imports"
+      },
+      {
+        "from": "module:cycle_a.py",
+        "to": "module:cycle_b.py",
+        "kind": "imports"
+      },
+      {
+        "from": "module:cycle_b.py",
+        "to": "module:cycle_a.py",
+        "kind": "imports"
+      },
+      {
+        "from": "field:User.name",
+        "to": "type:User",
+        "kind": "onType"
+      },
+      {
+        "from": ":operation:Main",
+        "to": "field:User.name",
+        "kind": "selects"
+      },
+      {
+        "from": ":fragment:Identity",
+        "to": "field:User.name",
+        "kind": "selects"
+      },
+      {
+        "from": ":fragment:Card",
+        "to": "field:User.name",
+        "kind": "selects"
+      },
+      {
+        "from": ":fragment:Orphan",
+        "to": "field:User.name",
+        "kind": "selects"
+      },
+      {
+        "from": "field:Query.status",
+        "to": "type:Query",
+        "kind": "onType"
+      },
+      {
+        "from": ":operation:Shallow",
+        "to": "field:Query.status",
+        "kind": "selects"
+      },
+      {
+        "from": ":operation:ClosedCycle",
+        "to": "field:Query.status",
+        "kind": "selects"
+      },
+      {
+        "from": ":operation:Printer",
+        "to": "field:Query.status",
+        "kind": "selects"
+      },
+      {
+        "from": "field:User.legacy",
+        "to": "type:User",
+        "kind": "onType"
+      },
+      {
+        "from": ":fragment:Card",
+        "to": "field:User.legacy",
+        "kind": "selects"
+      },
+      {
+        "from": ":fragment:Orphan",
+        "to": "field:User.legacy",
+        "kind": "selects"
+      },
+      {
+        "from": "field:Mutation.change",
+        "to": "type:Mutation",
+        "kind": "onType"
+      },
+      {
+        "from": ":operation:Change",
+        "to": "field:Mutation.change",
+        "kind": "selects"
+      },
+      {
+        "from": "field:Query.users",
+        "to": "type:Query",
+        "kind": "onType"
+      },
+      {
+        "from": ":operation:Main",
+        "to": "field:Query.users",
+        "kind": "selects"
+      },
+      {
+        "from": "field:User.friend",
+        "to": "type:User",
+        "kind": "onType"
+      },
+      {
+        "from": ":fragment:Card",
+        "to": "field:User.friend",
+        "kind": "selects"
+      },
+      {
+        "from": "module:feature/queries.py",
+        "to": ":operation:Main",
+        "kind": "defines"
+      },
+      {
+        "from": ":operation:Main",
+        "to": ":fragment:Card",
+        "kind": "spreads"
+      },
+      {
+        "from": "module:feature/queries.py",
+        "to": ":operation:Shallow",
+        "kind": "defines"
+      },
+      {
+        "from": "module:feature/queries.py",
+        "to": ":operation:Change",
+        "kind": "defines"
+      },
+      {
+        "from": "module:cycle_a.py",
+        "to": ":operation:ClosedCycle",
+        "kind": "defines"
+      },
+      {
+        "from": "module:cycle_a.py",
+        "to": ":operation:Printer",
+        "kind": "defines"
+      },
+      {
+        "from": "module:shared/cards.py",
+        "to": ":fragment:Identity",
+        "kind": "defines"
+      },
+      {
+        "from": "module:shared/cards.py",
+        "to": ":fragment:Card",
+        "kind": "defines"
+      },
+      {
+        "from": ":fragment:Card",
+        "to": ":fragment:Identity",
+        "kind": "spreads"
+      },
+      {
+        "from": "module:shared/cards.py",
+        "to": ":fragment:Orphan",
+        "kind": "defines"
+      }
+    ]
+  }
+}

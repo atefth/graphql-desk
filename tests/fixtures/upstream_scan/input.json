@@ -1,0 +1,78 @@
+{
+  "schema": "directive @audit on FIELD | FRAGMENT_SPREAD\nenum Sort { NEWEST OLDEST }\ninput Filter { sort: Sort inner: Filter }\ntype Query { users(where: Filter): [User!]! status(text: String, items: [Int]): String }\ntype Mutation { change: Boolean }\ntype User { name: String! legacy: String @deprecated(reason: \"Use name\") friend: User }\n",
+  "files": {
+    "app.py": {
+      "imports": [
+        "feature/bridge.py"
+      ]
+    },
+    "feature/__init__.py": {},
+    "feature/bridge.py": {
+      "imports": [
+        "feature/queries.py"
+      ]
+    },
+    "feature/queries.py": {
+      "imports": [
+        "shared/cards.py"
+      ],
+      "documents": [
+        {
+          "name": "main",
+          "source": "query Main($filter: Filter = {sort: NEWEST, inner: {sort: OLDEST}}) { users(where: $filter) { name alias: name ...Card @audit } }",
+          "fragments": [
+            "shared/cards.py:card"
+          ]
+        },
+        {
+          "name": "shallow",
+          "source": "query Shallow { status }"
+        },
+        {
+          "name": "change",
+          "source": "mutation Change { change }"
+        }
+      ]
+    },
+    "shared/__init__.py": {},
+    "shared/cards.py": {
+      "documents": [
+        {
+          "name": "identity",
+          "source": "fragment Identity on User { name }"
+        },
+        {
+          "name": "card",
+          "source": "fragment Card on User { name legacy friend { ...Identity } }",
+          "fragments": [
+            "shared/cards.py:identity"
+          ]
+        },
+        {
+          "name": "orphan",
+          "source": "fragment Orphan on User { legacy name @audit }"
+        }
+      ]
+    },
+    "cycle_a.py": {
+      "imports": [
+        "cycle_b.py"
+      ],
+      "documents": [
+        {
+          "name": "closed_cycle",
+          "source": "query ClosedCycle { status }"
+        },
+        {
+          "name": "printer",
+          "source": "query Printer($items: [Int] = [1000001, 1000002, 1000003, 1000004, 1000005, 1000006, 1000007, 1000008, 1000009, 1000010, 1000011]) { status(items: $items, text: \"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\") block: status(text: \"\"\"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\"\"\") }"
+        }
+      ]
+    },
+    "cycle_b.py": {
+      "imports": [
+        "cycle_a.py"
+      ]
+    }
+  }
+}
