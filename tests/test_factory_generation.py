@@ -20,6 +20,7 @@ from graphql_desk.factory_generation import (
     generate_project_factory_artifacts,
 )
 from graphql_desk.fragments import FragmentIndex, SchemaContext, index_fragments
+from graphql_desk.operation_types import EditorTypedDicts
 from graphql_desk.project import project_bindings
 from graphql_desk.source_graph import (
     FactoryBinding,
@@ -321,7 +322,12 @@ print(json.dumps({
     def test_editor_leaf_pool_preserves_resolved_runtime_types(self) -> None:
         config, contexts, _, _ = self.multi_schema()
         config = replace(config, schemas=(config.schemas[0],))
-        context = contexts[0]
+        context = replace(
+            contexts[0],
+            schema=extend_schema(
+                contexts[0].schema, parse("extend type Item { tags: [Token!]! }")
+            ),
+        )
         modules = tuple(
             ModuleSnapshot(
                 "p",
@@ -329,11 +335,11 @@ print(json.dumps({
                 f"file:///{module}.py",
                 1,
                 "from generated.alpha import graphql\n"
-                f"query = graphql('query {module} {{ item {{ id value }} }}')\n"
+                f"query = graphql('query {module} {{ item {{ id value tags }} }}')\n"
                 f"conditional = graphql('query {module}Maybe($show: Boolean!) "
                 "{ item { id ... @include(if: $show) { value } } }')\n",
             )
-            for module in ("first", "second", "third")
+            for module in ("first", "second", "third", "zlast1", "zlast2", "zlast3")
         )
         index = index_fragments(
             resolve_project(
@@ -367,36 +373,63 @@ assert QueryFixtureInput.__readonly_keys__ == {'item'}
 print(json.dumps([facts(m) for m in (d0, d1, d2, d3, d4, d5)], sort_keys=True))
 """
         observed: list[str] = []
-        for limit in (None, 128 * 1024):
+        shared = "generated/_documents/alpha/__init__"
+        original: str | None = None
+        pooled: str | None = None
+        editor_paths: set[str] | None = None
+        for mode in ("saved", "editor", "partial-initializer", "full-initializer"):
+            editor = mode != "saved"
+            cap = None
+            if mode == "partial-initializer":
+                assert pooled is not None
+                cap = len(pooled.encode()) - 1
+            elif mode == "full-initializer":
+                assert original is not None
+                cap = len(original.encode())
             artifacts = generate_project_factory_artifacts(
                 config,
                 (context,),
                 index,
                 modules=modules,
                 project_id="p",
-                editor_ast_module_bytes=limit,
+                editor_stub_bytes=cap,
+                editor_ast_module_bytes=128 * 1024 if editor else None,
             )
             self.assertEqual(artifacts.diagnostics, ())
             files = {item.relative_path: item.text for item in artifacts.files}
-            shards = [path for path in files if re.search(r"/d\d+_shapes\.pyi?$", path)]
-            if limit is None:
-                self.assertEqual(shards, [])
-            else:
-                self.assertEqual(len(shards), 2)
-                self.assertTrue(
-                    all(len(files[path].encode()) <= limit for path in shards)
-                )
-                owner = "generated/_documents/alpha/d2"
+            self.assertEqual(files[shared + ".py"], files[shared + ".pyi"])
+            owner = "generated/_documents/alpha/d2"
+            if mode == "saved":
+                original = files[shared + ".py"]
+                self.assertNotIn("\nLeaf0 = TypedDict", original)
+            elif mode == "editor":
+                editor_paths = set(files)
+                assert original is not None
+                pooled = files[shared + ".py"]
+                self.assertTrue(pooled.startswith(original))
+                self.assertIn("\nLeaf0 = TypedDict", pooled)
                 self.assertIn(
-                    "class GraphqlDeskResult_item(d0_shapes.Leaf",
+                    "class GraphqlDeskResult_item(_gd_leaves.Leaf",
                     files[owner + ".pyi"],
                 )
                 self.assertIn(
-                    "class GraphqlDeskResult_item(d0_shapes.Leaf", files[owner + ".py"]
+                    "class GraphqlDeskResult_item(_gd_leaves.Leaf", files[owner + ".py"]
                 )
                 self.assertRegex(
                     files["generated/_documents/alpha/d3.pyi"],
-                    r"class \w+\(d0_shapes\.Leaf\d+, closed=True\)",
+                    r"class \w+\(_gd_leaves\.Leaf\d+, closed=True\)",
+                )
+            elif mode == "partial-initializer":
+                assert cap is not None
+                self.assertEqual(set(files), editor_paths)
+                self.assertLessEqual(len(files[shared + ".py"].encode()), cap)
+                self.assertIn("\nLeaf0 = TypedDict", files[shared + ".py"])
+            else:
+                self.assertEqual(set(files), editor_paths)
+                self.assertEqual(files[shared + ".py"], original)
+                self.assertNotIn("_gd_leaves", files[owner + ".py"])
+                self.assertIn(
+                    "GraphqlDeskResult_item = TypedDict", files[owner + ".py"]
                 )
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -406,17 +439,67 @@ print(json.dumps([facts(m) for m in (d0, d1, d2, d3, d4, d5)], sort_keys=True))
                         [sys.executable, "-B", "-c", runtime], cwd=root, text=True
                     )
                 )
-                if limit is not None:
+                if editor:
                     (root / "consumer.py").write_text(
                         "from generated.sources.second import QueryResult\n"
                         "from typing_extensions import assert_type\n"
                         "def check(result: QueryResult) -> None:\n"
                         "    assert_type(result['item']['id'], str)\n"
-                        "    assert_type(result['item']['value'], int)\n",
+                        "    assert_type(result['item']['value'], int)\n"
+                        "    assert_type(result['item']['tags'], list[int])\n",
                         encoding="utf8",
                     )
                     self.check(root)
         self.assertEqual(observed[0], observed[1])
+        self.assertEqual(observed[0], observed[2])
+        self.assertEqual(observed[0], observed[3])
+
+        sparse = tuple(
+            replace(module, source=module.source.split("conditional =")[0])
+            for module in modules[:2]
+        )
+        sparse_index = index_fragments(
+            resolve_project(
+                sparse, bindings=(project_bindings(config, project_id="p"),)
+            ),
+            schemas={("p", "alpha"): context},
+        )
+        deltas: list[bool] = []
+        grows_output = EditorTypedDicts.grows_output
+
+        def observe(pool: EditorTypedDicts) -> bool:
+            grows = grows_output(pool)
+            deltas.append(grows)
+            return grows
+
+        with patch.object(
+            EditorTypedDicts, "grows_output", autospec=True, side_effect=observe
+        ):
+            result = generate_project_factory_artifacts(
+                config,
+                (context,),
+                sparse_index,
+                modules=sparse,
+                project_id="p",
+                editor_ast_module_bytes=128 * 1024,
+            )
+        self.assertEqual(deltas, [True])
+        self.assertEqual(result.diagnostics, ())
+        self.assertFalse(any("_gd_leaves" in item.text for item in result.files))
+        self.assertEqual(
+            {item.relative_path: item.text for item in result.files}[shared + ".py"],
+            original,
+        )
+        with patch.object(EditorTypedDicts, "share", return_value=None):
+            unpooled = generate_project_factory_artifacts(
+                config,
+                (context,),
+                sparse_index,
+                modules=sparse,
+                project_id="p",
+                editor_ast_module_bytes=128 * 1024,
+            )
+        self.assertEqual(result, unpooled)
 
     def test_documents_share_private_schema_input_and_enum_declarations(self) -> None:
         context = SchemaContext(

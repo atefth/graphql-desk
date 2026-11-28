@@ -776,6 +776,7 @@ def _generate_factory_artifacts(
     disable_masking: bool = False,
     editor_stub_bytes: int | None = None,
     editor_asts: EditorAstStubs | None = None,
+    _share_editor_leaves: bool = True,
 ) -> _SchemaArtifacts:
     """Generate one schema's retained runtime/stub files without writing them.
 
@@ -996,6 +997,7 @@ def _generate_factory_artifacts(
                 or representatives != previous_representatives
             )
         shared_schema = False
+        shared_path = f"{base}/_documents/{context.schema_name}/__init__"
         typed_dicts = None
         # Opaque owners can be imported even when a configured runtime type is missing.
         if len(documents) - len(rejected) > 1 and not (rejected and (scalars or enums)):
@@ -1009,17 +1011,24 @@ def _generate_factory_artifacts(
                 re.fullmatch(r"d[0-9]+(?:_ast)?", name) for name in exports_list
             ):
                 shared_schema = True
-                shared_path = f"{base}/_documents/{context.schema_name}/__init__"
                 put(shared_path + ".py", shared_text)
                 put(shared_path + ".pyi", shared_text)
-                if editor_asts is not None and not any(
-                    re.fullmatch(r"(?:d[0-9]+_shapes|Leaf[0-9]+)", name)
-                    for name in exports_list
+                if (
+                    _share_editor_leaves
+                    and editor_asts is not None
+                    and not any(
+                        name == "_gd_leaves" or re.fullmatch(r"Leaf[0-9]+", name)
+                        for name in exports_list
+                    )
                 ):
-                    limit = editor_asts.max_bytes
-                    if editor_stub_bytes is not None:
-                        limit = min(limit, editor_stub_bytes)
-                    typed_dicts = EditorTypedDicts(limit)
+                    limit = (
+                        editor_asts.max_bytes
+                        if editor_stub_bytes is None
+                        else editor_stub_bytes
+                    )
+                    typed_dicts = EditorTypedDicts(
+                        context.schema_name, shared_text, limit
+                    )
         for number, document in enumerate(documents):
             call = document.call
             error_call = call
@@ -1273,15 +1282,32 @@ def _generate_factory_artifacts(
                         )
                     )
 
+        if typed_dicts is not None:
+            if typed_dicts.grows_output():
+                # Rarely, too few owners reuse the layouts to pay for the pool.
+                assert editor_asts is not None
+                files.clear()
+                return _generate_factory_artifacts(
+                    context,
+                    index,
+                    modules=modules,
+                    project_id=project_id,
+                    generated_package=generated_package,
+                    scalars=scalars,
+                    enums=enums,
+                    client_directives=client_directives,
+                    disable_masking=disable_masking,
+                    editor_stub_bytes=editor_stub_bytes,
+                    editor_asts=EditorAstStubs(editor_asts.max_bytes),
+                    _share_editor_leaves=False,
+                )
+            files[shared_path + ".py"] = files[shared_path + ".pyi"] = (
+                typed_dicts.initializer()
+            )
         if editor_asts is not None:
             for ast_number, ast_text in editor_asts.finish().items():
                 ast_path = f"{base}/_documents/{context.schema_name}/d{ast_number}_ast"
                 put(ast_path + ".pyi", ast_text)
-        if typed_dicts is not None:
-            for shard, shard_text in typed_dicts.files():
-                shard_path = f"{base}/_documents/{context.schema_name}/{shard}"
-                put(shard_path + ".py", shard_text)
-                put(shard_path + ".pyi", shard_text)
 
         def document_alias(identity: DocumentIdentity) -> str:
             module, name, _ = declarations[identity]

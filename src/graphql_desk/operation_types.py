@@ -50,56 +50,55 @@ _TypedDictShape = tuple[bool, tuple[tuple[str, str], ...]]
 
 
 class EditorTypedDicts:
-    """Pack shared leaf layouts for a single editor schema generation."""
+    """Share leaf layouts within the existing private schema module."""
 
-    _imports = (
-        (
-            "__graphql_desk_Sequence",
-            "from collections.abc import Sequence as __graphql_desk_Sequence\n",
-        ),
-        (
-            "__graphql_desk_ReadOnly",
-            "from typing_extensions import ReadOnly as __graphql_desk_ReadOnly\n",
-        ),
-    )
-    _header_bytes = len("from . import *\n") + sum(len(line) for _, line in _imports)
+    _read_only = "from typing_extensions import ReadOnly as __graphql_desk_ReadOnly\n"
 
-    def __init__(self, max_bytes: int) -> None:
+    def __init__(self, schema: str, initializer: str, max_bytes: int) -> None:
+        self.module_import = f"from .. import {schema} as _gd_leaves\n"
         self.max_bytes = max_bytes
         self._seen: dict[_TypedDictShape, object] = {}
-        self._shared: dict[_TypedDictShape, tuple[str, str]] = {}
-        self._shards: list[list[str]] = []
-        self._bytes = self._header_bytes
+        self._shared: dict[_TypedDictShape, str] = {}
+        self._parts = [initializer]
+        self._added_read_only = False
+        self._initial_bytes = self._bytes = len(initializer.encode())
+        self._saved_bytes = 0
 
     def share(
-        self, shape: _TypedDictShape, owner: object, body: str
-    ) -> tuple[str, str] | None:
-        if shape in self._shared:
-            return self._shared[shape]
+        self, shape: _TypedDictShape, owner: object, body: str, reference_budget: int
+    ) -> str | None:
+        previous = self._shared.get(shape)
+        if previous is not None:
+            if len(previous) > reference_budget:
+                return None
+            self._saved_bytes += reference_budget - len(previous)
+            return previous
         if self._seen.setdefault(shape, owner) is owner:
             return None
         name = f"Leaf{len(self._shared)}"
+        reference = f"_gd_leaves.{name}"
+        if len(reference) > reference_budget:
+            return None
         ending = ", closed=True" if shape[0] else ""
         text = f"\n{name} = TypedDict({name!r}, {{\n{body}\n}}{ending})\n"
-        size = len(text.encode())
-        if self._header_bytes + size > self.max_bytes:
+        add_read_only = not self._added_read_only and "__graphql_desk_ReadOnly[" in body
+        size = len(text.encode()) + (len(self._read_only) if add_read_only else 0)
+        if self._bytes + size > self.max_bytes:
             return None
-        if not self._shards or self._bytes + size > self.max_bytes:
-            self._shards.append([])
-            self._bytes = self._header_bytes
-        self._shards[-1].append(text)
+        if add_read_only:
+            self._parts.append(self._read_only)
+            self._added_read_only = True
+        self._parts.append(text)
         self._bytes += size
-        binding = (f"d{len(self._shards) - 1}_shapes", name)
-        self._shared[shape] = binding
-        return binding
+        self._saved_bytes += reference_budget - len(reference)
+        self._shared[shape] = reference
+        return reference
 
-    def files(self) -> Iterable[tuple[str, str]]:
-        for index, pieces in enumerate(self._shards):
-            body = "".join(pieces)
-            imports = "".join(
-                line for alias, line in self._imports if f"{alias}[" in body
-            )
-            yield f"d{index}_shapes", "from . import *\n" + imports + body
+    def initializer(self) -> str:
+        return "".join(self._parts)
+
+    def grows_output(self) -> bool:
+        return self._bytes - self._initial_bytes > self._saved_bytes
 
 
 @dataclass(frozen=True)
@@ -283,7 +282,7 @@ def _render_operation_types(
     reserved = set(schema.type_map) | set(inputs.values()) | set(outputs.values())
     declarations: list[str] = []
     shapes: dict[_TypedDictShape, str] = {}
-    pool_imports: set[str] = set()
+    imports_pool = False
     owner = object()
 
     def declare(
@@ -293,6 +292,7 @@ def _render_operation_types(
         closed: bool = False,
         share_leaf: bool = False,
     ) -> None:
+        nonlocal imports_pool
         if class_name in reserved:
             raise ValueError(f"Colliding generated declaration name: {class_name!r}")
         reserved.add(class_name)
@@ -309,12 +309,26 @@ def _render_operation_types(
                 subclass = f"class {class_name}({first}{ending}): ..."
                 if len(subclass.encode()) < len(declaration.encode()):
                     declaration = subclass
-            elif _editor_types is not None and share_leaf and fields:
-                shared = _editor_types.share(shape, owner, body)
+            elif (
+                _editor_types is not None
+                and share_leaf
+                and fields
+                # Readonly list forward references also need Sequence in the owner.
+                and "__graphql_desk_Sequence[" not in body
+            ):
+                start = f"class {class_name}("
+                end = f"{ending}): ..."
+                import_bytes = 0 if imports_pool else len(_editor_types.module_import)
+                reference_budget = (
+                    len(declaration.encode())
+                    - len(start.encode())
+                    - len(end)
+                    - import_bytes
+                )
+                shared = _editor_types.share(shape, owner, body, reference_budget)
                 if shared is not None:
-                    module, base = shared
-                    pool_imports.add(module)
-                    declaration = f"class {class_name}({module}.{base}{ending}): ..."
+                    imports_pool = True
+                    declaration = start + shared + end
         declarations.append(declaration)
 
     variables: list[tuple[str, str]] = []
@@ -913,7 +927,10 @@ def _render_operation_types(
             output += (
                 "\nfrom collections.abc import Sequence as __graphql_desk_Sequence\n"
             )
-        if needs_reader_readonly:
+        if needs_reader_readonly and (
+            not imports_pool
+            or any("__graphql_desk_ReadOnly[" in line for line in declarations)
+        ):
             output += (
                 "from typing_extensions import ReadOnly as __graphql_desk_ReadOnly\n"
             )
@@ -926,8 +943,8 @@ def _render_operation_types(
         )
     if needs_never:
         output += "\nfrom typing_extensions import Never as __graphql_desk_Never\n"
-    if pool_imports:
-        output += "from . import " + ", ".join(sorted(pool_imports)) + "\n"
+    if imports_pool and _editor_types is not None:
+        output += _editor_types.module_import
     return output + "\n" + "\n\n".join(declarations) + "\n"
 
 
