@@ -394,12 +394,15 @@ function presentDoctorReport(vscode: VscodeHost, report: Awaited<ReturnType<type
   return report;
 }
 
+type RestartRoute = Pick<ManagedRoot, "routingSettingsCurrent">;
+
 function createPylanceRestartBatch(
   workspace: Pick<VscodeHost["workspace"], "getWorkspaceFolder">,
+  roots: ReadonlyMap<string, Promise<RestartRoute>>,
   trusted: Current,
   restart: () => void,
 ) {
-  const pending = new Map<WorkspaceFolder, Pick<ManagedRoot, "customSettingCurrent">>();
+  const pending = new Map<WorkspaceFolder, Current>();
   let timer: NodeJS.Timeout | undefined;
   function cancel() {
     clearTimeout(timer);
@@ -407,13 +410,18 @@ function createPylanceRestartBatch(
     pending.clear();
   }
   return {
-    schedule(folder: WorkspaceFolder, managed: Pick<ManagedRoot, "customSettingCurrent">) {
-      pending.set(folder, managed);
+    async schedule(folder: WorkspaceFolder, managed: RestartRoute) {
+      const folderRoot = path.resolve(folder.uri.fsPath);
+      const entry = roots.get(folderRoot);
+      if (!entry || await entry.catch(() => undefined) !== managed ||
+          roots.get(folderRoot) !== entry || !trusted()) return;
+      pending.set(folder, () =>
+        roots.get(folderRoot) === entry && managed.routingSettingsCurrent());
       clearTimeout(timer);
       // This command returns before Pylance finishes restarting, so batch writes.
       timer = setTimeout(() => {
-        const current = trusted() && [...pending].some(([requested, root]) =>
-          workspace.getWorkspaceFolder(requested.uri) === requested && root.customSettingCurrent());
+        const current = trusted() && [...pending].some(([requested, routeCurrent]) =>
+          workspace.getWorkspaceFolder(requested.uri) === requested && routeCurrent());
         cancel();
         if (current) restart();
       }, 250);
@@ -512,7 +520,7 @@ function activate(context: ExtensionContext) {
     for (const folderRoot of factoryDiagnosticsByWorkspace.keys()) clearFactoryDiagnostics(folderRoot);
   }
   const output = vscode.window.createOutputChannel("GraphQL Desk");
-  const pylanceRestarts = createPylanceRestartBatch(vscode.workspace,
+  const pylanceRestarts = createPylanceRestartBatch(vscode.workspace, roots,
     () => !disposing && !disposed && controller.isTrusted(), () => {
     void (vscode.commands.executeCommand("python.analysis.restartLanguageServer") as Promise<unknown>)
       .catch((error: unknown) => output.appendLine(`Pylance restart failed: ${String(error)}`));
@@ -781,7 +789,7 @@ function activate(context: ExtensionContext) {
           const handle = outputs.get(key);
           if (handle) await handle.publish(files, isCurrent);
         }
-        if (!managed.projectConfig) pylanceRestarts.schedule(folder, managed);
+        if (!managed.projectConfig) void pylanceRestarts.schedule(folder, managed);
       }
       if (isCurrent()) {
         latestArtifacts.set(folderRoot, { ...previous, selectedSetting: managed.selectedSetting,
@@ -916,7 +924,7 @@ function activate(context: ExtensionContext) {
         }
         if (!isCurrent()) { traceSkip("analysis-snapshot-stale-after-publish"); return; }
       }
-      if (changedArtifacts && !managed.ownsSetting && !managed.projectConfig && typingChanged) pylanceRestarts.schedule(folder, managed);
+      if (changedArtifacts && !managed.ownsSetting && !managed.projectConfig && typingChanged) void pylanceRestarts.schedule(folder, managed);
       latestArtifacts.set(folderRoot, { managedRoot: managed.root, selectedSetting: managed.selectedSetting,
         operationManifest, projects: result.projects.map(({ project, generated_package, provenance, files }) =>
           ({ project, generated_package, provenance, files })),
