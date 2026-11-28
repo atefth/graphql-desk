@@ -5,9 +5,93 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
-const { acquireManagedRoot, analysisRequestIsCurrent, artifactsWithRetry, dispatchConfigurationChange, operationDependencyImpact, planQuarantine, presentDoctorReport, readPublishedArtifacts, reconfigureWorkspaceRoots, serializeStubPathChange, typingFingerprint, verifyDoctorPublication, verifyInPlaceDoctorPublication, waitForRootReconfigurations } = require("../src/extension");
-const { renderOwnedAnalysisArtifact } = require("../src/ownedAnalysisArtifacts");
+const { acquireManagedRoot, analysisRequestIsCurrent, artifactsWithRetry, createPylanceRestartBatch, dispatchConfigurationChange, operationDependencyImpact, planQuarantine, presentDoctorReport, readPublishedArtifacts, reconfigureWorkspaceRoots, serializeStubPathChange, typingFingerprint, verifyDoctorPublication, verifyInPlaceDoctorPublication, waitForRootReconfigurations } = require("../src/extension");
+const { createOwnedAnalysisArtifacts, renderOwnedAnalysisArtifact } = require("../src/ownedAnalysisArtifacts");
 const { createManagedStubPath } = require("../src/managedStubPath");
+
+test("coalesced Pylance restarts keep active requests and discard obsolete fixed paths", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => t.mock.timers.reset());
+  const folder = name => ({ uri: { fsPath: path.resolve(name) } });
+  const remaining = folder("remaining");
+  const rerouted = folder("rerouted");
+  const removed = folder("removed");
+  const folders = new Map([remaining, rerouted, removed].map(folder => [folder.uri, folder]));
+  let trusted = true;
+  let capturedRouteCurrent = true;
+  let restarts = 0;
+  const valid = { routingSettingsCurrent: () => true };
+  const oldRoute = { routingSettingsCurrent: () => capturedRouteCurrent };
+  const roots = new Map([remaining, rerouted, removed].map(folder =>
+    [folder.uri.fsPath, Promise.resolve(folder === rerouted ? oldRoute : valid)]));
+  const batch = createPylanceRestartBatch(
+    { getWorkspaceFolder: uri => folders.get(uri) },
+    roots,
+    () => trusted,
+    () => { restarts += 1; },
+  );
+
+  await batch.schedule(remaining, valid);
+  await batch.schedule(rerouted, oldRoute);
+  await batch.schedule(removed, valid);
+  capturedRouteCurrent = false;
+  folders.delete(removed.uri);
+  t.mock.timers.tick(250);
+  assert.equal(restarts, 1, "later stale requests cannot replace an active sibling");
+
+  await batch.schedule(rerouted, oldRoute);
+  await batch.schedule(removed, valid);
+  t.mock.timers.tick(250);
+  assert.equal(restarts, 1, "a changed path and removed folder need no restart");
+
+  await batch.schedule(remaining, valid);
+  const replacement = { routingSettingsCurrent: () => true };
+  roots.set(remaining.uri.fsPath, Promise.resolve(replacement));
+  await batch.schedule(remaining, valid);
+  t.mock.timers.tick(250);
+  assert.equal(restarts, 1, "old requests expire when their manager is replaced");
+
+  await batch.schedule(remaining, replacement);
+  trusted = false;
+  t.mock.timers.tick(250);
+  assert.equal(restarts, 1, "loss of trust drops pending requests");
+
+  trusted = true;
+  await batch.schedule(remaining, replacement);
+  batch.cancel();
+  t.mock.timers.tick(250);
+  assert.equal(restarts, 1, "disposal cancels the restart batch");
+});
+
+test("an unrelated dirty settings buffer does not suppress a valid fixed-path restart", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => t.mock.timers.reset());
+  const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fixed-restart-route-"));
+  t.after(() => fs.rmSync(workspaceRoot, { recursive: true, force: true }));
+  const file = fsPath => ({ scheme: "file", fsPath, toString: () => fsPath });
+  const folder = { uri: file(workspaceRoot) };
+  const configuration = { get: () => "typings", inspect: () => ({ workspaceFolderValue: "typings" }) };
+  const workspace = { isTrusted: true, textDocuments: [], getConfiguration: () => configuration,
+    getWorkspaceFolder: () => folder };
+  const vscode = { Uri: { file }, workspace };
+  const managed = await createManagedStubPath(vscode, folder);
+  const filename = "generated/t.pyi";
+  const artifacts = createOwnedAnalysisArtifacts(vscode, workspaceRoot, managed.root, "generated", [
+    { relative_path: filename, text: "selected: str\n" },
+  ]);
+  let restarts = 0;
+  const roots = new Map([[workspaceRoot, Promise.resolve(managed)]]);
+  const batch = createPylanceRestartBatch(workspace, roots, () => true, () => { restarts += 1; });
+  const settings = file(path.join(workspaceRoot, ".vscode", "settings.json"));
+  const settingsText = '{"python.analysis.stubPath": "typings", "editor.wordWrap": "on"}';
+  workspace.textDocuments.push({ uri: settings, isDirty: true, getText: () => settingsText });
+  assert.equal(managed.customSettingCurrent(), false, "the buffer blocks configuration writes");
+  assert.equal(managed.routingSettingsCurrent(), true, "the effective stub route still matches");
+  assert.equal(await artifacts.publish([{ relative_path: filename, text: "selected: int\n" }], () => true), true);
+  await batch.schedule(folder, managed);
+  t.mock.timers.tick(250);
+  assert.equal(restarts, 1, "published typing still requires reanalysis");
+});
 
 for (const workspaceScheme of [null, "file", "untitled", "becomes-untitled"]) {
   test(`owned alias events ${workspaceScheme ? `retain independent ${workspaceScheme} workspace layers` : "do not reroute a standalone folder"}`, async t => {
