@@ -18,7 +18,11 @@ from graphql import (
 )
 
 from graphql_desk import gql
-from graphql_desk.literal_ast import render_document_ast_types, render_literal_ast_types
+from graphql_desk.literal_ast import (
+    EditorAstStubs,
+    render_document_ast_types,
+    render_literal_ast_types,
+)
 
 _SOURCE = """query Read(
   $v:[Int!]=[1,2] @var(flag:{nested:[true,null]})
@@ -32,6 +36,80 @@ fragment F on User { label }
 
 
 class LiteralAstTests(unittest.TestCase):
+    def test_dense_editor_ast_modules_remain_analyzable(self) -> None:
+        stubs = EditorAstStubs(1024 * 1024)
+        roots: dict[int, tuple[str, str]] = {}
+        for number in range(2100):
+            name = f"Q{number}"
+            module, symbol = stubs.add(number, parse(f"query {name} {{ field }}"))
+            roots[module] = symbol, name
+        modules = stubs.finish()
+        self.assertGreater(len(modules), 1)
+        largest = max(modules, key=lambda module: len(modules[module]))
+        symbol, name = roots[largest]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "generated.pyi").write_text(modules[largest], encoding="utf-8")
+            (root / "generated.py").write_text("", encoding="utf-8")
+            (root / "consumer.py").write_text(
+                "from typing import Literal, cast\n"
+                "from typing_extensions import assert_type\n"
+                f"from generated import {symbol}\n"
+                f"value = cast({symbol}, None)\n"
+                f"assert_type(value.definitions[0].name.value, Literal[{name!r}])\n",
+                encoding="utf-8",
+            )
+            (root / "pyrightconfig.json").write_text(
+                '{"include":["."],"typeCheckingMode":"strict","pythonVersion":"3.10"}',
+                encoding="utf-8",
+            )
+            self.checkers(root, success=True)
+
+    def test_packed_duplicate_documents_keep_distinct_roots_and_location_types(
+        self,
+    ) -> None:
+        stubs = EditorAstStubs(1024 * 1024)
+        located = parse("{ field }")
+        refs = [
+            stubs.add(0, located),
+            stubs.add(1, located),
+            stubs.add(2, parse("{ field }", no_location=True)),
+        ]
+        self.assertEqual(refs, [(0, "D0"), (0, "D1"), (0, "D2")])
+        text = stubs.finish()[0]
+        self.assertEqual(text.count("(_ast.DocumentNode):"), 3)
+        self.assertEqual(text.count("(_ast.FieldNode):"), 2)
+        self.assertIn("loc: _ast.Location", text)
+        self.assertIn("loc: None", text)
+
+    def test_editor_ast_module_byte_boundary_and_rollover(self) -> None:
+        docs = [
+            parse(f'query {name} {{ field(label: "café 😀") }}')
+            for name in ("A", "B", "C")
+        ]
+
+        def render(limit: int) -> tuple[list[tuple[int, str]], dict[int, str]]:
+            stubs = EditorAstStubs(limit)
+            refs = [stubs.add(number, document) for number, document in enumerate(docs)]
+            return refs, stubs.finish()
+
+        refs, complete = render(1024 * 1024)
+        self.assertEqual(refs, [(0, "D0"), (0, "D1"), (0, "D2")])
+        self.assertEqual(complete[0].count("(_ast.FieldNode):"), 1)
+        limit = len(complete[0].encode())
+        self.assertEqual(render(limit), (refs, complete))
+        refs, split = render(limit - 1)
+        self.assertEqual(refs, [(0, "D0"), (0, "D1"), (2, "D2")])
+        self.assertNotIn("class D2(", split[0])
+        self.assertIn("class D2(", split[2])
+        self.assertTrue(all(len(text.encode()) < limit for text in split.values()))
+        refs, singletons = render(1)
+        for number, doc in enumerate(docs):
+            self.assertEqual(refs[number], (number, "ExactDocument"))
+            self.assertEqual(
+                singletons[number], render_document_ast_types(doc, name="Exact")
+            )
+
     def test_identical_private_node_projections_share_declarations(self) -> None:
         document = parse("{ left { id name } right { id name } }")
         original = document.definitions

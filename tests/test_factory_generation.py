@@ -177,6 +177,39 @@ if TYPE_CHECKING:
         self.assertIn("generated/sources/first/shared.pyi", paths)
         self.assertIn("generated/sources/second/shared.pyi", paths)
 
+    def test_editor_packs_exact_ast_types_within_each_schema(self) -> None:
+        config, contexts, modules, index = self.multi_schema()
+        artifacts = generate_project_factory_artifacts(
+            config,
+            contexts,
+            index,
+            modules=modules,
+            project_id="p",
+            editor_stub_bytes=1024 * 1024,
+            editor_ast_module_bytes=1024 * 1024,
+        )
+        self.assertEqual(artifacts.diagnostics, ())
+        files = {item.relative_path for item in artifacts.files}
+        self.assertEqual(
+            {path for path in files if path.endswith("_ast.pyi")},
+            {
+                "generated/_documents/alpha/d0_ast.pyi",
+                "generated/_documents/beta/d0_ast.pyi",
+            },
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write(root, artifacts, modules)
+            with (root / "main.py").open("a", encoding="utf-8") as stream:
+                stream.write(
+                    "\nif TYPE_CHECKING:\n"
+                    " a, b = alpha_query.ast.definitions, beta_query.ast.definitions\n"
+                    " assert_type(a[0].name.value, Literal['A'])\n"
+                    " assert_type(b[0].name.value, Literal['B'])\n"
+                    " assert_type(a[1].name.value, Literal['Fields'])\n"
+                )
+            self.check(root)
+
     def test_schema_alias_named_like_an_owner_keeps_its_local_definition(self) -> None:
         config, contexts, modules, index = self.multi_schema()
         alpha, beta = contexts

@@ -16,6 +16,15 @@ from graphql import (
 )
 from graphql.language.ast import Location
 
+_HEADER = (
+    '"""Checker-only literal AST declarations; no runtime class identity."""\n\n'
+    "from typing import ClassVar as _ClassVar, Literal as _Literal\n"
+    "from graphql.language import ast as _ast\n\n"
+)
+_Projection = tuple[str, tuple[str, ...]]
+# Pyright rejects dense 1 MiB AST modules as too complex to analyze.
+_EDITOR_AST_TARGET_BYTES = 128 * 1024
+
 
 def render_literal_ast_types(
     source: str, *, name: str, no_location: bool = False
@@ -46,14 +55,24 @@ def render_document_ast_types(document: DocumentNode, *, name: str) -> str:
         or unicodedata.normalize("NFKC", name) != name
     ):
         raise ValueError(f"Unsafe Python declaration name: {name!r}")
+    declarations: list[str] = []
+    _append_document(document, name + "Document", "_" + name + "Node", declarations, {})
+    return _HEADER + "\n\n".join(declarations) + "\n"
+
+
+def _append_document(
+    document: DocumentNode,
+    root_name: str,
+    node_prefix: str,
+    declarations: list[str],
+    projections: dict[_Projection, str],
+) -> str:
     if any(
         not isinstance(definition, (OperationDefinitionNode, FragmentDefinitionNode))
         for definition in document.definitions
     ):
         raise ValueError("Only executable GraphQL definitions are supported")
-    declarations: list[str] = []
     names: dict[tuple[int, bool], str] = {}
-    projections: dict[tuple[str, tuple[str, ...]], str] = {}
 
     def annotation(value: object, *, constant: bool = False) -> str:
         if isinstance(value, Node):
@@ -82,9 +101,9 @@ def render_document_ast_types(document: DocumentNode, *, name: str) -> str:
         if identity in names:
             return names[identity]
         class_name = (
-            f"{name}Document"
+            root_name
             if isinstance(node, DocumentNode)
-            else f"_{name}Node{len(names)}"
+            else f"{node_prefix}{len(names)}"
         )
         names[identity] = class_name
         attributes = [f"    kind: _ClassVar[_Literal[{node.kind!r}]]"]
@@ -108,23 +127,67 @@ def render_document_ast_types(document: DocumentNode, *, name: str) -> str:
         }:
             base = f"Const{base}"
         projection = (base, tuple(attributes))
-        if projection in projections:
-            names[identity] = projections[projection]
-            return names[identity]
-        projections[projection] = class_name
+        if not isinstance(node, DocumentNode):
+            if projection in projections:
+                names[identity] = projections[projection]
+                return names[identity]
+            projections[projection] = class_name
         declarations.append(
             f"class {class_name}(_ast.{base}):\n" + "\n".join(attributes)
         )
         return class_name
 
     try:
-        declaration(document)
+        return declaration(document)
     except RecursionError:
         raise ValueError("Literal AST exceeds declaration nesting limits") from None
-    return (
-        '"""Checker-only literal AST declarations; no runtime class identity."""\n\n'
-        "from typing import ClassVar as _ClassVar, Literal as _Literal\n"
-        "from graphql.language import ast as _ast\n\n"
-        + "\n\n".join(declarations)
-        + "\n"
-    )
+
+
+class EditorAstStubs:
+    """Pack exact AST declarations into size-bounded modules for one editor schema."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self.max_bytes = min(max_bytes, _EDITOR_AST_TARGET_BYTES)
+        self._modules: dict[int, str] = {}
+        self._first: int | None = None
+        self._declarations: list[str] = []
+        self._projections: dict[_Projection, str] = {}
+        self._bytes = len(_HEADER) - 1
+
+    def _finish_module(self) -> None:
+        if self._first is not None:
+            self._modules[self._first] = (
+                _HEADER + "\n\n".join(self._declarations) + "\n"
+            )
+        self._first = None
+        self._declarations.clear()
+        self._projections.clear()
+        self._bytes = len(_HEADER) - 1
+
+    def add(self, number: int, document: DocumentNode) -> tuple[int, str]:
+        start = len(self._declarations)
+        root = _append_document(
+            document,
+            f"D{number}",
+            f"_N{number}_",
+            self._declarations,
+            self._projections,
+        )
+        size = sum(len(line.encode("utf-8")) + 2 for line in self._declarations[start:])
+        if self._bytes + size > self.max_bytes:
+            if self._first is not None:
+                del self._declarations[start:]
+                self._finish_module()
+                return self.add(number, document)
+            # Preserve the standalone representation at its exact size boundary.
+            self._finish_module()
+            self._modules[number] = render_document_ast_types(document, name="Exact")
+            return number, "ExactDocument"
+        if self._first is None:
+            self._first = number
+        self._bytes += size
+        return self._first, root
+
+    def finish(self) -> dict[int, str]:
+        self._finish_module()
+        return self._modules

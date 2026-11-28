@@ -1362,6 +1362,7 @@ class EditorWorker:
                         modules=(*project_modules, *mapping_modules),
                         project_id=project,
                         editor_stub_bytes=MAX_EDITOR_STUB_BYTES,
+                        editor_ast_module_bytes=MAX_EDITOR_STUB_BYTES,
                     )
                 )
                 generated_files = {

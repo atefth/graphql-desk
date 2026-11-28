@@ -44,7 +44,7 @@ from .document_validation import registered_document_validator
 from .fragment_helpers import render_fragment_helpers
 from .fragment_refs import fragment_identity_key
 from .fragments import DefinitionKind, FragmentIndex, IndexedDocument, SchemaContext
-from .literal_ast import render_document_ast_types
+from .literal_ast import EditorAstStubs, render_document_ast_types
 from .operation_types import (
     render_indexed_fragment_reader_types,
     render_indexed_operation_types,
@@ -771,6 +771,7 @@ def _generate_factory_artifacts(
     client_directives: tuple[str, ...] = (),
     disable_masking: bool = False,
     editor_stub_bytes: int | None = None,
+    editor_asts: EditorAstStubs | None = None,
 ) -> _SchemaArtifacts:
     """Generate one schema's retained runtime/stub files without writing them.
 
@@ -816,6 +817,7 @@ def _generate_factory_artifacts(
     document_aliases: dict[tuple[str, str], str] = {}
     exports: list[_SourceExport] = []
     public_names: dict[str, set[str]] = {}
+    ast_runtime = '"""Literal AST views exist only in the matching stub."""\n'
 
     def put(path: str, text: str) -> None:
         if path in files and files[path] != text:
@@ -1154,17 +1156,20 @@ def _generate_factory_artifacts(
                         f"{name}FragmentRef = __graphql_desk_Ref[{name}Identity]\n"
                     )
                 runtime = carrier(document)
-                ast_text = render_document_ast_types(runtime.ast, name="Exact")
+                if editor_asts is None:
+                    ast_number, ast_name = number, "ExactDocument"
+                    put(path + "_ast.py", ast_runtime)
+                    put(
+                        path + "_ast.pyi",
+                        render_document_ast_types(runtime.ast, name="Exact"),
+                    )
+                else:
+                    ast_number, ast_name = editor_asts.add(number, runtime.ast)
                 packages(path + ".py")
                 put(
                     path + ".py",
                     text + (helpers.runtime if helpers else "") + unsafe_helper.runtime,
                 )
-                put(
-                    path + "_ast.py",
-                    '"""Literal AST views exist only in the matching stub."""\n',
-                )
-                put(path + "_ast.pyi", ast_text)
                 fixture_base = (
                     f"__graphql_desk_FixtureDocument[{name}Result, "
                     f"{name}Variables, {fixture_name}]"
@@ -1191,8 +1196,8 @@ def _generate_factory_artifacts(
                     + "\n"
                     + superclass_import
                     + (
-                        f"from .d{number}_ast import "
-                        "ExactDocument as __graphql_desk_Ast\n"
+                        f"from .d{ast_number}_ast import {ast_name} "
+                        "as __graphql_desk_Ast\n"
                         f"\nclass {name}Document({base_type}):\n"
                         "    ast: __graphql_desk_Ast\n"
                         f"    operation_name: Literal[{runtime.operation_name!r}]\n"
@@ -1250,6 +1255,12 @@ def _generate_factory_artifacts(
                             label + suffix,
                         )
                     )
+
+        if editor_asts is not None:
+            for ast_number, ast_text in editor_asts.finish().items():
+                ast_path = f"{base}/_documents/{context.schema_name}/d{ast_number}_ast"
+                put(ast_path + ".py", ast_runtime)
+                put(ast_path + ".pyi", ast_text)
 
         def document_alias(identity: DocumentIdentity) -> str:
             module, name, _ = declarations[identity]
@@ -2107,6 +2118,7 @@ def generate_project_factory_artifacts(
     modules: tuple[ModuleSnapshot, ...],
     project_id: str,
     editor_stub_bytes: int | None = None,
+    editor_ast_module_bytes: int | None = None,
 ) -> FactoryArtifacts:
     """Assemble all configured schemas atomically from trusted captured facts.
 
@@ -2172,6 +2184,9 @@ def generate_project_factory_artifacts(
             client_directives=config.client_directives,
             disable_masking=settings[name].disable_masking,
             editor_stub_bytes=editor_stub_bytes,
+            editor_asts=EditorAstStubs(editor_ast_module_bytes)
+            if editor_ast_module_bytes is not None
+            else None,
         )
         for name in sorted(settings)
     )
