@@ -46,6 +46,60 @@ from .validation import validate_document
 _CONDITIONAL = frozenset({"include", "skip", "defer"})
 # True marks a conditional occurrence chosen present in a correlated alternative.
 _Field = tuple[GraphQLCompositeType, FieldNode, bool]
+_TypedDictShape = tuple[bool, tuple[tuple[str, str], ...]]
+
+
+class EditorTypedDicts:
+    """Pack shared leaf layouts for a single editor schema generation."""
+
+    _imports = (
+        (
+            "__graphql_desk_Sequence",
+            "from collections.abc import Sequence as __graphql_desk_Sequence\n",
+        ),
+        (
+            "__graphql_desk_ReadOnly",
+            "from typing_extensions import ReadOnly as __graphql_desk_ReadOnly\n",
+        ),
+    )
+    _header_bytes = len("from . import *\n") + sum(len(line) for _, line in _imports)
+
+    def __init__(self, max_bytes: int) -> None:
+        self.max_bytes = max_bytes
+        self._seen: dict[_TypedDictShape, object] = {}
+        self._shared: dict[_TypedDictShape, tuple[str, str]] = {}
+        self._shards: list[list[str]] = []
+        self._bytes = self._header_bytes
+
+    def share(
+        self, shape: _TypedDictShape, owner: object, body: str
+    ) -> tuple[str, str] | None:
+        if shape in self._shared:
+            return self._shared[shape]
+        if self._seen.setdefault(shape, owner) is owner:
+            return None
+        name = f"Leaf{len(self._shared)}"
+        ending = ", closed=True" if shape[0] else ""
+        text = f"\n{name} = TypedDict({name!r}, {{\n{body}\n}}{ending})\n"
+        size = len(text.encode())
+        if self._header_bytes + size > self.max_bytes:
+            return None
+        if not self._shards or self._bytes + size > self.max_bytes:
+            self._shards.append([])
+            self._bytes = self._header_bytes
+        self._shards[-1].append(text)
+        self._bytes += size
+        binding = (f"d{len(self._shards) - 1}_shapes", name)
+        self._shared[shape] = binding
+        return binding
+
+    def files(self) -> Iterable[tuple[str, str]]:
+        for index, pieces in enumerate(self._shards):
+            body = "".join(pieces)
+            imports = "".join(
+                line for alias, line in self._imports if f"{alias}[" in body
+            )
+            yield f"d{index}_shapes", "from . import *\n" + imports + body
 
 
 @dataclass(frozen=True)
@@ -148,6 +202,7 @@ def _render_operation_types(
     fixture_input: bool = False,
     _shared_schema: bool = False,
     _share_result_shapes: bool = False,
+    _editor_types: EditorTypedDicts | None = None,
     _validated: bool = False,
 ) -> str:
     """Render validated operation declarations, rejecting unsupported semantics.
@@ -227,10 +282,16 @@ def _render_operation_types(
         selected = matches[0]
     reserved = set(schema.type_map) | set(inputs.values()) | set(outputs.values())
     declarations: list[str] = []
-    shapes: dict[tuple[bool, tuple[tuple[str, str], ...]], str] = {}
+    shapes: dict[_TypedDictShape, str] = {}
+    pool_imports: set[str] = set()
+    owner = object()
 
     def declare(
-        class_name: str, fields: list[tuple[str, str]], *, closed: bool = False
+        class_name: str,
+        fields: list[tuple[str, str]],
+        *,
+        closed: bool = False,
+        share_leaf: bool = False,
     ) -> None:
         if class_name in reserved:
             raise ValueError(f"Colliding generated declaration name: {class_name!r}")
@@ -248,6 +309,12 @@ def _render_operation_types(
                 subclass = f"class {class_name}({first}{ending}): ..."
                 if len(subclass.encode()) < len(declaration.encode()):
                     declaration = subclass
+            elif _editor_types is not None and share_leaf and fields:
+                shared = _editor_types.share(shape, owner, body)
+                if shared is not None:
+                    module, base = shared
+                    pool_imports.add(module)
+                    declaration = f"class {class_name}({module}.{base}{ending}): ..."
         declarations.append(declaration)
 
     variables: list[tuple[str, str]] = []
@@ -545,6 +612,7 @@ def _render_operation_types(
                 typename: str | None = None
                 typename_required = False
                 required = bool(capabilities)
+                share_leaf = not capabilities
                 if capabilities:
                     needs_capabilities = True
                     identity = " | ".join(sorted(capabilities))
@@ -631,6 +699,7 @@ def _render_operation_types(
                         named,
                         (GraphQLObjectType, GraphQLInterfaceType, GraphQLUnionType),
                     ):
+                        share_leaf = False
                         child_name = f"{branch}_{key}"
                         child_parents, children = child_selections(group)
                         authored_children = None
@@ -649,6 +718,8 @@ def _render_operation_types(
                         input_leaf = child_name + "Input"
                         fixture_leaf = child_name + "FixtureInput"
                     elif isinstance(named, (GraphQLScalarType, GraphQLEnumType)):
+                        if named.name.startswith("__"):
+                            share_leaf = False
                         leaf = outputs.get(named.name, named.name)
                         input_leaf = leaf
                         fixture_leaf = (
@@ -689,7 +760,9 @@ def _render_operation_types(
                                 ),
                             )
                         )
-                declare(branch, fields, closed=closed or correlated)
+                declare(
+                    branch, fields, closed=closed or correlated, share_leaf=share_leaf
+                )
                 if reader_branches is not None:
                     needs_reader_readonly = needs_reader_readonly or bool(input_fields)
                     input_name = branch + "Input"
@@ -698,13 +771,14 @@ def _render_operation_types(
                         input_name,
                         input_fields,
                         closed=(closed or correlated) and not input_fields,
+                        share_leaf=share_leaf,
                     )
                     narrow_name = None
                     if typename is not None:
                         narrow_name = input_name
                         if not typename_required:
                             narrow_name = input_name + "Narrow"
-                            declare(narrow_name, narrow_fields)
+                            declare(narrow_name, narrow_fields, share_leaf=share_leaf)
                     if class_name == f"{name}Result":
                         reader_branches.append(
                             FragmentReaderBranch(
@@ -753,7 +827,7 @@ def _render_operation_types(
                             for key in sorted(ignored - checked)
                         )
                         needs_reader_readonly = True
-                        declare(fixture_name, fixture_fields)
+                        declare(fixture_name, fixture_fields, share_leaf=share_leaf)
                     else:
                         if fixture_name in reserved:
                             raise ValueError(
@@ -852,6 +926,8 @@ def _render_operation_types(
         )
     if needs_never:
         output += "\nfrom typing_extensions import Never as __graphql_desk_Never\n"
+    if pool_imports:
+        output += "from . import " + ", ".join(sorted(pool_imports)) + "\n"
     return output + "\n" + "\n\n".join(declarations) + "\n"
 
 
@@ -924,6 +1000,7 @@ def render_indexed_operation_types(
     fixture_input: bool = False,
     _shared_schema: bool = False,
     _share_result_shapes: bool = False,
+    _editor_types: EditorTypedDicts | None = None,
     unmasked_fragments: frozenset[str] = frozenset(),
     _validation: RegisteredDocumentValidator | None = None,
 ) -> str:
@@ -962,6 +1039,7 @@ def render_indexed_operation_types(
         fixture_input=fixture_input,
         _shared_schema=_shared_schema,
         _share_result_shapes=_share_result_shapes,
+        _editor_types=_editor_types,
         _validated=_validation is not None
         and _validation.covers(context, document, client_directives),
     )
@@ -1023,6 +1101,7 @@ def render_indexed_fragment_reader_types(
     fixture_input: bool = False,
     _shared_schema: bool = False,
     _share_result_shapes: bool = False,
+    _editor_types: EditorTypedDicts | None = None,
     _validation: RegisteredDocumentValidator | None = None,
 ) -> FragmentReaderTypes:
     """Render mutable fragment results and readonly reader input projections."""
@@ -1054,6 +1133,7 @@ def render_indexed_fragment_reader_types(
         fixture_input=fixture_input,
         _shared_schema=_shared_schema,
         _share_result_shapes=_share_result_shapes,
+        _editor_types=_editor_types,
         _validated=_validation is not None
         and _validation.covers(context, document, client_directives),
     )

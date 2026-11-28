@@ -318,6 +318,106 @@ print(json.dumps({
                 self.check(root, errors={"consumer.py": {6}})
         self.assertEqual(observed[0], observed[1])
 
+    def test_editor_leaf_pool_preserves_resolved_runtime_types(self) -> None:
+        config, contexts, _, _ = self.multi_schema()
+        config = replace(config, schemas=(config.schemas[0],))
+        context = contexts[0]
+        modules = tuple(
+            ModuleSnapshot(
+                "p",
+                module,
+                f"file:///{module}.py",
+                1,
+                "from generated.alpha import graphql\n"
+                f"query = graphql('query {module} {{ item {{ id value }} }}')\n"
+                f"conditional = graphql('query {module}Maybe($show: Boolean!) "
+                "{ item { id ... @include(if: $show) { value } } }')\n",
+            )
+            for module in ("first", "second", "third")
+        )
+        index = index_fragments(
+            resolve_project(
+                modules, bindings=(project_bindings(config, project_id="p"),)
+            ),
+            schemas={("p", "alpha"): context},
+        )
+        runtime = """
+import json
+from typing import get_type_hints
+from typing_extensions import is_typeddict
+from generated._documents.alpha import d0, d1, d2, d3, d4, d5
+from generated.sources.first import QueryResult as First
+from generated.sources.second import QueryResult as Second, QueryFixtureInput
+from generated.sources.third import QueryResult as Third
+from third import query
+assert query.ast.definitions[0].name.value == 'third'
+assert First is not Second and Second is not Third and First is not Third
+assert get_type_hints(Second)['item'].__module__ == Second.__module__
+assert get_type_hints(Second)['item'] is not get_type_hints(First)['item']
+def facts(module):
+    return {
+        name: [value.__name__, value.__module__, value.__closed__,
+               sorted(value.__required_keys__), sorted(value.__optional_keys__),
+               sorted(value.__readonly_keys__), sorted(value.__mutable_keys__),
+               {key: repr(hint) for key, hint in
+                get_type_hints(value, include_extras=True).items()}]
+        for name, value in vars(module).items() if is_typeddict(value)
+    }
+assert QueryFixtureInput.__readonly_keys__ == {'item'}
+print(json.dumps([facts(m) for m in (d0, d1, d2, d3, d4, d5)], sort_keys=True))
+"""
+        observed: list[str] = []
+        for limit in (None, 128 * 1024):
+            artifacts = generate_project_factory_artifacts(
+                config,
+                (context,),
+                index,
+                modules=modules,
+                project_id="p",
+                editor_ast_module_bytes=limit,
+            )
+            self.assertEqual(artifacts.diagnostics, ())
+            files = {item.relative_path: item.text for item in artifacts.files}
+            shards = [path for path in files if re.search(r"/d\d+_shapes\.pyi?$", path)]
+            if limit is None:
+                self.assertEqual(shards, [])
+            else:
+                self.assertEqual(len(shards), 2)
+                self.assertTrue(
+                    all(len(files[path].encode()) <= limit for path in shards)
+                )
+                owner = "generated/_documents/alpha/d2"
+                self.assertIn(
+                    "class GraphqlDeskResult_item(d0_shapes.Leaf",
+                    files[owner + ".pyi"],
+                )
+                self.assertIn(
+                    "class GraphqlDeskResult_item(d0_shapes.Leaf", files[owner + ".py"]
+                )
+                self.assertRegex(
+                    files["generated/_documents/alpha/d3.pyi"],
+                    r"class \w+\(d0_shapes\.Leaf\d+, closed=True\)",
+                )
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.write(root, artifacts, modules)
+                observed.append(
+                    subprocess.check_output(
+                        [sys.executable, "-B", "-c", runtime], cwd=root, text=True
+                    )
+                )
+                if limit is not None:
+                    (root / "consumer.py").write_text(
+                        "from generated.sources.second import QueryResult\n"
+                        "from typing_extensions import assert_type\n"
+                        "def check(result: QueryResult) -> None:\n"
+                        "    assert_type(result['item']['id'], str)\n"
+                        "    assert_type(result['item']['value'], int)\n",
+                        encoding="utf8",
+                    )
+                    self.check(root)
+        self.assertEqual(observed[0], observed[1])
+
     def test_documents_share_private_schema_input_and_enum_declarations(self) -> None:
         context = SchemaContext(
             "main",

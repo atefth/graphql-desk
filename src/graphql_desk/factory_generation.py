@@ -49,6 +49,7 @@ from .fragment_refs import fragment_identity_key
 from .fragments import DefinitionKind, FragmentIndex, IndexedDocument, SchemaContext
 from .literal_ast import EditorAstStubs, render_document_ast_types
 from .operation_types import (
+    EditorTypedDicts,
     render_indexed_fragment_reader_types,
     render_indexed_operation_types,
 )
@@ -995,6 +996,7 @@ def _generate_factory_artifacts(
                 or representatives != previous_representatives
             )
         shared_schema = False
+        typed_dicts = None
         # Opaque owners can be imported even when a configured runtime type is missing.
         if len(documents) - len(rejected) > 1 and not (rejected and (scalars or enums)):
             exports_list = schema_type_exports(context.schema, scalars, enums)
@@ -1010,6 +1012,14 @@ def _generate_factory_artifacts(
                 shared_path = f"{base}/_documents/{context.schema_name}/__init__"
                 put(shared_path + ".py", shared_text)
                 put(shared_path + ".pyi", shared_text)
+                if editor_asts is not None and not any(
+                    re.fullmatch(r"(?:d[0-9]+_shapes|Leaf[0-9]+)", name)
+                    for name in exports_list
+                ):
+                    limit = editor_asts.max_bytes
+                    if editor_stub_bytes is not None:
+                        limit = min(limit, editor_stub_bytes)
+                    typed_dicts = EditorTypedDicts(limit)
         for number, document in enumerate(documents):
             call = document.call
             error_call = call
@@ -1091,6 +1101,7 @@ def _generate_factory_artifacts(
                         fixture_input=True,
                         _shared_schema=shared_schema,
                         _share_result_shapes=editor_asts is not None,
+                        _editor_types=typed_dicts,
                         _validation=validate_originals,
                     )
                     helpers = render_fragment_helpers(
@@ -1141,6 +1152,7 @@ def _generate_factory_artifacts(
                         fixture_input=True,
                         _shared_schema=shared_schema,
                         _share_result_shapes=editor_asts is not None,
+                        _editor_types=typed_dicts,
                         _validation=validate_originals,
                     )
                 fixture_name = name + "ResultFixtureInput"
@@ -1265,6 +1277,11 @@ def _generate_factory_artifacts(
             for ast_number, ast_text in editor_asts.finish().items():
                 ast_path = f"{base}/_documents/{context.schema_name}/d{ast_number}_ast"
                 put(ast_path + ".pyi", ast_text)
+        if typed_dicts is not None:
+            for shard, shard_text in typed_dicts.files():
+                shard_path = f"{base}/_documents/{context.schema_name}/{shard}"
+                put(shard_path + ".py", shard_text)
+                put(shard_path + ".pyi", shard_text)
 
         def document_alias(identity: DocumentIdentity) -> str:
             module, name, _ = declarations[identity]
