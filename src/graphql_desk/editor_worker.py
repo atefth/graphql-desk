@@ -1451,6 +1451,7 @@ class EditorWorker:
                 overload_imports
                 + "from typing import TypeVar as _graphql_desk_TypeVar\n"
                 "from collections.abc import Mapping as _graphql_desk_Mapping\n"
+                "from graphql_desk import mask_fragments as mask_fragments\n"
                 "from graphql_desk.fragment_refs import FixtureDocument as "
                 "_GraphqlDeskFixtureDocument\n"
                 "_GraphqlDeskResult = _graphql_desk_TypeVar('_GraphqlDeskResult')\n"
