@@ -225,6 +225,16 @@ class RuntimeTests(unittest.TestCase):
             with self.subTest(source=source), self.assertRaises(ValueError):
                 graphql(source)
 
+    def test_long_fragment_chain_and_cycle(self) -> None:
+        chain = "query Read { ...F0 }\n" + "\n".join(
+            f"fragment F{i} on Query {{ ...F{i + 1} }}" for i in range(1500)
+        )
+        document = graphql(chain + "\nfragment F1500 on Query { id }")
+        self.assertEqual(document.operation_name, "Read")
+        self.assertEqual(len(document.ast.definitions), 1502)
+        with self.assertRaisesRegex(ValueError, "Fragment cycle includes 'F1500'"):
+            graphql(chain + "\nfragment F1500 on Query { ...F1500 }")
+
     def test_schema_metadata_is_frozen_and_preserved_through_unbound_composition(
         self,
     ) -> None:
