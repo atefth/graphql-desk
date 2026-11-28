@@ -1406,7 +1406,7 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
       const updated = await updateProjectConfig(vscode, folder, rollbackToBase ? "restore_stub_path" : "set_stub_path", worker,
         { expectedStubPathPresent: true, expectedStubPath: previous,
           ...(rollbackToBase ? { restoreStubPathPresent: true, restoreStubPath: target } : {}) },
-        target, onOwnedWrite, configFile, checkOwner);
+        target, onOwnedWrite, configFile, checkOwner, latest.file);
       latest = { ...latest, ...updated };
       checkOwner();
     }
