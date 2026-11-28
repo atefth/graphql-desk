@@ -235,7 +235,12 @@ class FragmentHelperDeclarations:
 
 
 def render_fragment_helpers(
-    reader_types: FragmentReaderTypes, *, name: str, identity_name: str
+    reader_types: FragmentReaderTypes,
+    *,
+    name: str,
+    identity_name: str,
+    _stub_headers: dict[str, None] | None = None,
+    _runtime_import: bool = True,
 ) -> FragmentHelperDeclarations:
     """Format trusted renderer branch facts; no schema traversal or execution."""
     identifiers = [
@@ -303,11 +308,14 @@ def render_fragment_helpers(
             "from typing_extensions import ReadOnly as __graphql_desk_ReadOnly, "
             "TypedDict as __graphql_desk_TypedDict\n"
         )
+    extra_definition = ""
     if absence:
         imports += (
             "from graphql_desk.fragment_helpers import "
             "FragmentAbsent as __graphql_desk_FragmentAbsent\n"
             "from typing import TypeVar as __graphql_desk_TypeVar\n"
+        )
+        extra_definition = (
             "__graphql_desk_FragmentExtra = __graphql_desk_TypeVar("
             "'__graphql_desk_FragmentExtra', "
             "bound=__graphql_desk_FragmentAbsent | None)\n"
@@ -385,13 +393,21 @@ def render_fragment_helpers(
         + "\n"
         for input_, output in signatures
     )
+    if _stub_headers is not None:
+        _stub_headers.update(
+            dict.fromkeys(imports.lstrip("\n").splitlines(keepends=True))
+        )
+        imports = ""
+    runtime_import = (
+        "\nfrom graphql_desk.fragment_helpers import "
+        "identity_fragment as __graphql_desk_identity_fragment\n"
+        if _runtime_import
+        else "\n"
+    )
     return FragmentHelperDeclarations(
-        runtime=(
-            "\nfrom graphql_desk.fragment_helpers import "
-            "identity_fragment as __graphql_desk_identity_fragment\n"
-            f"{function_name} = __graphql_desk_identity_fragment\n"
-        ),
-        stub=imports + definitions + protocol + functions,
+        runtime=runtime_import
+        + f"{function_name} = __graphql_desk_identity_fragment\n",
+        stub=imports + extra_definition + definitions + protocol + functions,
         reader_name=reader_name,
         function_name=function_name,
     )

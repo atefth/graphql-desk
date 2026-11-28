@@ -234,6 +234,13 @@ exports.run = async () => {
       line.startsWith("class GraphqlDeskDocument(") && line.includes("FixtureDocument[") && !line.includes("FixtureDocument[object,")));
   const hasUnavailable = (generation, operationName) => generation.manifest?.operationManifest
     ?.some(group => group.operations.some(operation => operation.operation_name === operationName && operation.status === "unavailable")) ?? false;
+  const assertRootTypedDocumentExport = generation => {
+    const rootStub = generation.files.find(([file]) =>
+      file.endsWith(path.join("graphql_desk-stubs", "__init__.pyi")))?.[1] ?? "";
+    const explicit = /^from \.typed_document import TypedDocument as TypedDocument$/m.test(rootStub);
+    const listed = /__all__ = \[[^\]]*['"]TypedDocument['"]/.test(rootStub);
+    assert.ok(explicit || listed, "The SDK overlay must publicly export TypedDocument from its root");
+  };
   const hasExtra = generation => generation.files.some(([, text]) => text.includes("query Extra { user { id } }"));
   const selectedHover = async () => {
     const items = await vscode.commands.executeCommand("vscode.executeHoverProvider", sourceUri, new vscode.Position(8, 2)) || [];
@@ -275,6 +282,7 @@ exports.run = async () => {
     await until(async () => hasSelected(await readGeneration()), "initial saved operation is published");
     await until(async () => /selected:\s*(?:str|String)\b/.test(await selectedHover()), "Pylance sees the saved result field type");
     const savedGeneration = await readGeneration();
+    assertRootTypedDocumentExport(savedGeneration);
     results.lifecycle.savedBaselinePublished = true;
 
     const schemaUri = vscode.Uri.file(path.join(workspace, "schema.graphql"));
@@ -326,6 +334,7 @@ exports.run = async () => {
       "The active generation either marks Pick unavailable or publishes no stubs");
     assert.equal(hasUnavailable(failedQuarantineGeneration, "Pick"), true,
       "A complete quarantine generation marks the failed Pick operation unavailable");
+    assertRootTypedDocumentExport(failedQuarantineGeneration);
     assert.equal(hasSelected(failedQuarantineGeneration), false,
       "The quarantine generation does not retain the stale selected-field type");
     assert.equal(hasSelected(failedGeneration), false,

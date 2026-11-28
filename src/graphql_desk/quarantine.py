@@ -7,6 +7,9 @@ from typing import cast
 from .factory_generation import GeneratedFile
 from .source_graph import DocumentIdentity
 
+_MAPPING = "__graphql_desk_QuarantineMapping"
+_MAPPING_IMPORT = f"from collections.abc import Mapping as {_MAPPING}\n"
+
 
 def _identity_key(value: object) -> tuple[str, str, str, int, int, int]:
     if isinstance(value, DocumentIdentity):
@@ -109,26 +112,37 @@ def _quarantine_class(source: str, tree: ast.Module, symbol: str) -> str:
     fixture_args = _generic_arguments(fixture[0], 3)
     fragment_args = _generic_arguments(fragment[0], 4) if fragment else []
     replacements: list[tuple[int, int, str]] = []
-    for argument in fixture_args:
-        if not isinstance(argument, ast.Name) or argument.id != "object":
-            replacements.append(
-                (
-                    _offset(source, argument),
-                    _offset(source, argument, end=True),
-                    "object",
+    unknown = ("object", "object", f"{_MAPPING}[str, object]")
+    for arguments in (fixture_args, fragment_args[1:]):
+        for argument, annotation in zip(arguments, unknown):
+            if ast.unparse(argument) != annotation:
+                replacements.append(
+                    (
+                        _offset(source, argument),
+                        _offset(source, argument, end=True),
+                        annotation,
+                    )
                 )
-            )
-    for argument in fragment_args[1:]:
-        if not isinstance(argument, ast.Name) or argument.id != "object":
-            replacements.append(
-                (
-                    _offset(source, argument),
-                    _offset(source, argument, end=True),
-                    "object",
-                )
-            )
     if not replacements:
         return source
+    if _MAPPING_IMPORT not in source.splitlines(keepends=True):
+        anchor = next(
+            (
+                node
+                for node in tree.body
+                if isinstance(node, ast.ImportFrom)
+                and node.module == "graphql_desk.fragment_refs"
+                and any(
+                    alias.asname == "__graphql_desk_FixtureDocument"
+                    for alias in node.names
+                )
+            ),
+            None,
+        )
+        if anchor is None:
+            raise ValueError("Generated fixture declaration has no import")
+        start = _offset(source, anchor)
+        replacements.append((start, start, _MAPPING_IMPORT))
     for start, end, replacement in sorted(replacements, reverse=True):
         source = source[:start] + replacement + source[end:]
     return source
@@ -139,7 +153,7 @@ def quarantine_generated_stubs(
     operations: tuple[dict[str, object], ...],
     invalidated_owners: tuple[object, ...],
 ) -> tuple[GeneratedFile, ...]:
-    """Replace selected generated document type arguments with ``object``.
+    """Erase selected result and variable types while preserving input bounds.
 
     Coalesced constructor declarations are quarantined together through their
     canonical owner. Runtime companions and document identity arguments are
