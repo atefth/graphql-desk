@@ -47,7 +47,7 @@ declare const Number: Omit<NumberConstructor, "isSafeInteger"> & { (value?: unkn
 
 import fs = require("node:fs");
 import path = require("node:path");
-import { MAX_PROVENANCE_REFERENCES, packOperationRows, unpackOperationRows, type PackedOperationRows } from "./operationProvenance";
+import { MAX_OPERATION_ROWS, operationProvenanceBudget, packOperationRows, unpackOperationRows, type PackedOperationRows } from "./operationProvenance";
 const { createHash, randomUUID }: typeof import("node:crypto") = require("node:crypto");
 const { createOwnedAnalysisArtifacts, renderOwnedAnalysisArtifact }: typeof import("./ownedAnalysisArtifacts") = require("./ownedAnalysisArtifacts");
 
@@ -59,7 +59,6 @@ const STAGING_FORMAT = 1;
 const MAX_FILES = 4096;
 const MAX_FILE_BYTES = 1024 * 1024;
 const MAX_TOTAL_BYTES = 32 * 1024 * 1024;
-const MAX_OPERATIONS = 8192;
 const MAX_OPERATION_MANIFEST_BYTES = 16 * 1024 * 1024;
 const MAX_GENERATION_MANIFEST_BYTES = 18 * 1024 * 1024;
 const GENERATIONS_TO_KEEP = 2;
@@ -137,7 +136,7 @@ function validOperationManifestShape(value: unknown): value is OperationManifest
         "declaration_path", "declaration_symbol", "source_exports", "dependencies", "direct_fragments", "definition_owners",
         "canonical_owner", "selector_known", "source_dependencies_known", "mapping_dependencies", "schema_dependencies", "config_dependencies"];
       const owner = operation?.owner;
-      if (operations > MAX_OPERATIONS || !exactKeys(operation, expected) || !validIdentity(owner) || owner.module.project !== group.project ||
+      if (operations > MAX_OPERATION_ROWS || !exactKeys(operation, expected) || !validIdentity(owner) || owner.module.project !== group.project ||
           !(operation.selector === null || typeof operation.selector === "string" && operation.selector.length <= 512) ||
           !(operation.operation_name === null || typeof operation.operation_name === "string" && operation.operation_name.length <= 512) ||
           !(operation.operation_kind === null || ["query", "mutation", "subscription", "fragment"].includes(operation.operation_kind as string)) ||
@@ -205,7 +204,7 @@ const isGenerationManifestFormat = (format: unknown) => format === FORMAT || for
 function storeOperations(value: unknown): StoredOperations | null {
   if (!validOperationManifestShape(value)) return null;
   if (legacyOperationsFit(value)) return { format: FORMAT, value, fingerprint: digest(operationsBytes(value)) };
-  const budget = { remainingReferences: MAX_PROVENANCE_REFERENCES };
+  const budget = operationProvenanceBudget();
   try {
     const compact = value.map(group => ({ ...group, operations: packOperationRows(group.operations, budget) }));
     const bytes = operationsBytes(compact);
@@ -218,7 +217,7 @@ function readOperations(format: number, value: unknown, bytes: Buffer): Operatio
   if (bytes.length > MAX_OPERATION_MANIFEST_BYTES) return null;
   if (format === FORMAT) return validOperationManifestShape(value) ? value : null;
   if (format !== COMPACT_FORMAT || !Array.isArray(value) || value.length > MAX_FILES) return null;
-  const budget = { remainingReferences: MAX_PROVENANCE_REFERENCES };
+  const budget = operationProvenanceBudget();
   const groups = [];
   for (const group of value) {
     if (!exactKeys(group, ["project", "generated_package", "operations"])) return null;

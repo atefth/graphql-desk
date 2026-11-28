@@ -69,7 +69,7 @@ test("compact provenance restores exact facts, source positions, and canonical t
 test("compact provenance rejects malformed, duplicate, and unused table entries without altering the budget", () => {
   const subject = row({ schema_dependencies: [fact("Query.title")] });
   const packed = packOperationRows([subject]);
-  const budget = { remainingReferences: 4 };
+  const budget = { remainingReferences: 4, remainingReferenceBytes: 1000 };
   for (const invalid of [
     { ...packed, format: "1" },
     { ...packed, extra: true },
@@ -92,6 +92,7 @@ test("compact provenance rejects malformed, duplicate, and unused table entries 
   ]) {
     assert.equal(unpackOperationRows(invalid, budget), null);
     assert.equal(budget.remainingReferences, 4);
+    assert.equal(budget.remainingReferenceBytes, 1000);
   }
   const { project, module, uri, version } = packed.modules[0];
   const repeated = { version, uri, module, project };
@@ -107,6 +108,9 @@ test("compact provenance rejects malformed, duplicate, and unused table entries 
   assert.equal(unpackOperationRows({ ...packed,
     coordinates: [...packed.coordinates, fact("Query.unused")], rows: [{ ...packed.rows[0], schema_dependencies: [0, 0] }],
   }), null);
+  assert.equal(unpackOperationRows({ ...packed,
+    coordinates: [fact("Query.other"), ...packed.coordinates], rows: [{ ...packed.rows[0], schema_dependencies: [1, 0] }],
+  }), null, "first-use order keeps disk fingerprints canonical");
   assert.throws(() => packOperationRows([row({ canonical_owner: { ...subject.owner, extra: true } })]), /Invalid compact operation provenance/);
   assert.throws(() => packOperationRows([row({ owner: { ...subject.owner, module: { ...subject.owner.module, extra: true } } })]),
     /Invalid compact operation provenance/);
@@ -115,7 +119,7 @@ test("compact provenance rejects malformed, duplicate, and unused table entries 
 test("compact provenance budgets reject excess references before expanding any row", () => {
   const original = [row({ schema_dependencies: [fact("Query.title")] })];
   const packed = packOperationRows(original);
-  const shared = { remainingReferences: 2 };
+  const shared = { remainingReferences: 2, remainingReferenceBytes: 1000 };
   assert.deepEqual(unpackOperationRows(packed, shared), original);
   assert.equal(shared.remainingReferences, 0);
   assert.equal(unpackOperationRows(packed, shared), null);
@@ -131,4 +135,16 @@ test("compact provenance budgets reject excess references before expanding any r
   const rows = Array(Math.ceil(MAX_PROVENANCE_REFERENCES / tooMany.dependencies.length)).fill(tooMany);
   assert.equal(unpackOperationRows({ ...packed, rows }), null);
   assert.equal(expanded, false);
+});
+
+test("repeated long identities cannot multiply validation past the shared byte budget", () => {
+  const entry = moduleAt("unicode");
+  entry.uri = "é".repeat(4096);
+  const source = row({ owner: identity(entry), dependencies: [] });
+  const packed = packOperationRows([source]);
+  const forged = { ...packed, rows: [{ ...packed.rows[0], dependencies: Array(16_384).fill(0) }] };
+  assert.ok(Buffer.byteLength(JSON.stringify(forged), "utf8") < 64 * 1024);
+  assert.equal(unpackOperationRows(forged), null);
+  assert.throws(() => packOperationRows([{ ...source, dependencies: Array(16_384).fill(entry) }]),
+    /Invalid compact operation provenance/);
 });
