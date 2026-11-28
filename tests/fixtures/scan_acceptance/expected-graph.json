@@ -401,6 +401,46 @@
       "from": "operation:project:default:query:Users",
       "to": "schemaField:default:User.name",
       "kind": "selects"
+    },
+    {
+      "from": "schemaField:admin:Query.users",
+      "to": "schemaType:admin:Query",
+      "kind": "onType"
+    },
+    {
+      "from": "schemaField:admin:User.id",
+      "to": "schemaType:admin:User",
+      "kind": "onType"
+    },
+    {
+      "from": "schemaField:default:Query.user",
+      "to": "schemaType:default:Query",
+      "kind": "onType"
+    },
+    {
+      "from": "schemaField:default:Query.users",
+      "to": "schemaType:default:Query",
+      "kind": "onType"
+    },
+    {
+      "from": "schemaField:default:User.deprecatedOnly",
+      "to": "schemaType:default:User",
+      "kind": "onType"
+    },
+    {
+      "from": "schemaField:default:User.id",
+      "to": "schemaType:default:User",
+      "kind": "onType"
+    },
+    {
+      "from": "schemaField:default:User.legacy",
+      "to": "schemaType:default:User",
+      "kind": "onType"
+    },
+    {
+      "from": "schemaField:default:User.name",
+      "to": "schemaType:default:User",
+      "kind": "onType"
     }
   ]
 }

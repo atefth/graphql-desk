@@ -8,6 +8,7 @@ from collections import defaultdict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 from graphql import (
     FragmentDefinitionNode,
@@ -17,6 +18,14 @@ from graphql import (
     print_ast,
 )
 from graphql.language import FragmentSpreadNode, Node, Visitor, visit
+from graphql.language.printer import (
+    MAX_LINE_LENGTH,
+    PrintAstVisitor,
+    PrintedNode,
+    indent,
+    join,
+    wrap,
+)
 
 from .fragments import FragmentIndex, IndexedDocument
 from .source import Span
@@ -28,7 +37,49 @@ from .source_graph import (
     ProjectSources,
     resolve_module_imports,
 )
-from .source_maps import SourceMap, build_source_map
+from .source_maps import SourceMap, build_source_map, convert_offset
+
+
+class _ScanPrinter(PrintAstVisitor):
+    """Keep scan fingerprints compatible with the pinned GraphQL.js printer."""
+
+    @staticmethod
+    def leave_field(node: PrintedNode, *_args: object) -> str:
+        prefix = wrap("", node.alias, ": ") + node.name
+        line = prefix + wrap("(", join(node.arguments, ", "), ")")
+        if convert_offset(line, len(line)) > MAX_LINE_LENGTH:
+            line = prefix + wrap("(\n", indent(join(node.arguments, "\n")), "\n)")
+        return join((line, join(node.directives, " "), node.selection_set), " ")
+
+    @staticmethod
+    def leave_list_value(node: PrintedNode, *_args: object) -> str:
+        return "[" + join(node.values, ", ") + "]"
+
+    @staticmethod
+    def leave_object_value(node: PrintedNode, *_args: object) -> str:
+        return "{" + join(node.fields, ", ") + "}"
+
+    @staticmethod
+    def leave_string_value(node: PrintedNode, *_args: object) -> str:
+        if not node.block:
+            return PrintAstVisitor.leave_string_value(node, *_args)
+        value = node.value
+        escaped = value.replace('"""', '\\"""')
+        single_line = "\r" not in value and "\n" not in value
+        multiline = (
+            not single_line
+            or convert_offset(value, len(value)) > 70
+            or value.endswith(('"', "\\"))
+        )
+        if multiline:
+            if not single_line or not value.startswith((" ", "\t")):
+                escaped = "\n" + escaped
+            escaped += "\n"
+        return f'"""{escaped}"""'
+
+
+def _print_scan(node: Node) -> str:
+    return cast(str, visit(node, _ScanPrinter()))
 
 
 @dataclass(frozen=True)
@@ -145,14 +196,14 @@ def _variables(
     values: list[tuple[str, str, str | None]] = []
     for definition in node.variable_definitions or ():
         default = (
-            print_ast(definition.default_value)
+            _print_scan(definition.default_value)
             if definition.default_value is not None
             else None
         )
         values.append(
             (
                 definition.variable.name.value,
-                print_ast(definition.type),
+                _print_scan(definition.type),
                 default,
             )
         )
@@ -433,6 +484,7 @@ def build_scan_graph(
             definition_span = Span(node.loc.start, node.loc.end)
             locations = _source_locations(source_map, definition_span, snapshots)
             host_ranges = source_map.to_host(definition_span)
+            scan_text = _print_scan(node)
             definition = ScanDefinition(
                 id="",
                 kind=kind,
@@ -445,7 +497,7 @@ def build_scan_graph(
                 if isinstance(node, OperationDefinitionNode)
                 else (),
                 fragment_spreads=_direct_spreads(node),
-                hash=hashlib.sha256(print_ast(node).encode("utf-8")).hexdigest()[:16],
+                hash=hashlib.sha256(scan_text.encode("utf-8")).hexdigest()[:16],
                 type_condition=(
                     node.type_condition.name.value
                     if isinstance(node, FragmentDefinitionNode)
@@ -461,14 +513,18 @@ def build_scan_graph(
             )
             definitions.append(definition)
             definition_contexts[id(definition)] = indexed_document
-            definition_printed[id(definition)] = print_ast(node)
+            if not isinstance(node, FragmentDefinitionNode):
+                continue
+            # Fragment targets use the same AST spelling as the index facts.
+            printed = print_ast(node)
+            definition_printed[id(definition)] = printed
             if host_ranges:
                 origins.append(
                     (
                         definition,
                         host_ranges[0].module,
                         host_ranges[0].range,
-                        print_ast(node),
+                        printed,
                     )
                 )
     fragments: dict[tuple[str, str, str], list[tuple[ModuleDependency, Span, str]]] = (

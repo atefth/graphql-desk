@@ -1548,6 +1548,10 @@ if TYPE_CHECKING:
             "class FixtureDocument(TypedDocument[_Result, _Variables],",
             overlay["graphql_desk-stubs/fragment_refs.pyi"],
         )
+        self.assertIn(
+            "from graphql_desk import mask_fragments as mask_fragments\n",
+            overlay["graphql_desk-stubs/testing.pyi"],
+        )
         self.assertEqual(overlay["graphql_desk-stubs/py.typed"], "partial\n")
         project = cast(list[dict[str, object]], result["projects"])[0]
         self.assertEqual(project["diagnostics"], [])

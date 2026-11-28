@@ -216,6 +216,7 @@ def build_scan_report(
             "kind": "schemaField",
             "label": f"{type_name}.{field_name}: {point.data['fieldType']}",
         }
+        edges.add((field_id, type_id, "onType"))
         for usage in point.data["directUsages"]:
             source = def_node_ids.get(usage["defId"])
             if source is not None:

@@ -726,7 +726,7 @@ function activate(context: ExtensionContext) {
     { relative_path: "graphql_desk-stubs/__init__.pyi",
       text: "from graphql import DocumentNode as _DocumentNode, Source as _Source\nfrom .typed_document import TypedDocument\ndef parse(source: str | _Source, no_location: bool = False, max_tokens: int | None = None, experimental_fragment_arguments: bool = False) -> _DocumentNode: ...\n" },
     { relative_path: "graphql_desk-stubs/testing.pyi",
-      text: "from collections.abc import Sequence as _Sequence\ndef read_result(document: object, data: object, fragments: _Sequence[object]) -> object: ...\n" },
+      text: "from collections.abc import Sequence as _Sequence\nfrom graphql_desk.fragment_helpers import mask_fragments as mask_fragments\ndef read_result(document: object, data: object, fragments: _Sequence[object]) -> object: ...\n" },
     { relative_path: "graphql_desk-stubs/py.typed", text: "partial\n" }]);
     let nextProjects;
     if (reply?.ok) {

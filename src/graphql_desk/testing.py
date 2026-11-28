@@ -8,6 +8,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeVar, cast
 
+from .fragment_helpers import mask_fragments as mask_fragments
+
 if TYPE_CHECKING:
     from .fragment_refs import FixtureDocument
 
