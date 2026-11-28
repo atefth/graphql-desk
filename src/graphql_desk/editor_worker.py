@@ -9,7 +9,7 @@ import os
 import re
 import sys
 import traceback
-from collections.abc import MutableMapping, MutableSequence
+from collections.abc import Iterator, MutableMapping, MutableSequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import BinaryIO, cast
@@ -61,8 +61,9 @@ from .source_graph import (
 from .testing_helpers import render_testing_helper_artifacts
 
 MAX_LINE_BYTES = 8 * 1024 * 1024
-ANALYSIS_PAGE_BYTES = 4 * 1024 * 1024
-MAX_ANALYSIS_PAGES = 16
+MAX_EDITOR_STUB_BYTES = 1024 * 1024
+REPLY_PAGE_BYTES = 4 * 1024 * 1024
+MAX_REPLY_PAGES = 16
 MAX_PYRIGHT_CONFIG_BYTES = 1024 * 1024
 LIVE_STUB_ROOT = ".graphql-desk/live-typings"
 LIVE_GENERATION_STUB_PATH = re.compile(
@@ -1360,6 +1361,8 @@ class EditorWorker:
                         index,
                         modules=(*project_modules, *mapping_modules),
                         project_id=project,
+                        editor_stub_bytes=MAX_EDITOR_STUB_BYTES,
+                        editor_ast_module_bytes=MAX_EDITOR_STUB_BYTES,
                     )
                 )
                 generated_files = {
@@ -1779,7 +1782,7 @@ def _encode_analysis_pages(result: dict[str, object]) -> tuple[bytes, ...]:
             return {**call, "map": indexed}
 
         compact = bytearray()
-        limit = ANALYSIS_PAGE_BYTES * MAX_ANALYSIS_PAGES
+        limit = REPLY_PAGE_BYTES * MAX_REPLY_PAGES
         encoder = json.JSONEncoder(ensure_ascii=True, separators=(",", ":"))
 
         def add(data: bytes) -> None:
@@ -1811,9 +1814,56 @@ def _encode_analysis_pages(result: dict[str, object]) -> tuple[bytes, ...]:
         return ()
 
     compact.append(10)
-    size = ANALYSIS_PAGE_BYTES
-    count = (len(compact) + size - 1) // size
-    content = memoryview(compact)
+    return _reply_pages(compact, "gzip-analysis-page")
+
+
+def _artifact_frames(result: dict[str, object]) -> tuple[bytes, ...]:
+    encoder = json.JSONEncoder(separators=(",", ":"))
+
+    def parts(value: object, depth: int = 0) -> Iterator[str]:
+        if depth == 3 and isinstance(value, list):
+            # Batch files and provenance to bound temporary serialization buffers.
+            records = cast(list[object], value)
+            yield "["
+            for start in range(0, len(records), 8):
+                if start:
+                    yield ","
+                yield encoder.encode(records[start : start + 8])[1:-1]
+            yield "]"
+        elif depth < 3 and isinstance(value, list):
+            yield "["
+            for index, item in enumerate(cast(list[object], value)):
+                if index:
+                    yield ","
+                yield from parts(item, depth + 1)
+            yield "]"
+        elif depth < 3 and isinstance(value, dict):
+            yield "{"
+            for index, (key, item) in enumerate(cast(dict[str, object], value).items()):
+                if index:
+                    yield ","
+                yield encoder.encode(key) + ":"
+                yield from parts(item, depth + 1)
+            yield "}"
+        else:
+            yield encoder.encode(value)
+
+    content = bytearray()
+    limit = REPLY_PAGE_BYTES * MAX_REPLY_PAGES
+    for token in parts(result):
+        if len(content) + len(token) >= limit:
+            return ()
+        content.extend(token.encode("ascii"))
+    content.append(10)
+    if len(content) <= MAX_LINE_BYTES:
+        return (bytes(content),)
+    return _reply_pages(content, "gzip-artifacts-page")
+
+
+def _reply_pages(content_bytes: bytearray, tag: str) -> tuple[bytes, ...]:
+    size = REPLY_PAGE_BYTES
+    count = (len(content_bytes) + size - 1) // size
+    content = memoryview(content_bytes)
     frames: list[bytes] = []
     for index in range(count):
         payload = base64.b64encode(
@@ -1821,15 +1871,23 @@ def _encode_analysis_pages(result: dict[str, object]) -> tuple[bytes, ...]:
                 content[index * size : (index + 1) * size], compresslevel=1, mtime=0
             )
         )
-        frame = (
-            f'["gzip-analysis-page",{index},{count},"'.encode("ascii")
-            + payload
-            + b'"]\n'
-        )
+        frame = f'["{tag}",{index},{count},"'.encode("ascii") + payload + b'"]\n'
         if len(frame) > MAX_LINE_BYTES:
             return ()
         frames.append(frame)
     return tuple(frames)
+
+
+def _worker_frames(op: object, result: dict[str, object]) -> tuple[bytes, ...]:
+    if op == "artifacts" and result.get("ok") is True and "projects" in result:
+        return _artifact_frames(result)
+    encoded = (json.dumps(result, ensure_ascii=True) + "\n").encode("utf-8")
+    if len(encoded) <= MAX_LINE_BYTES:
+        return (encoded,)
+    del encoded
+    if op == "analyze" and result.get("ok") is True:
+        return _encode_analysis_pages(result)
+    return ()
 
 
 def serve(
@@ -1859,25 +1917,19 @@ def serve(
                 traceback.print_exc(file=sys.stderr)
             worker.invalidate()
             result = {"ok": False, "error": "editor-request-failed"}
-        encoded = (json.dumps(result, ensure_ascii=True) + "\n").encode("utf-8")
-        frames: tuple[bytes, ...]
-        if len(encoded) <= MAX_LINE_BYTES:
-            frames = (encoded,)
-        else:
-            del encoded
-            frames = (
-                _encode_analysis_pages(result)
-                if isinstance(value, dict)
-                and cast(dict[str, object], value).get("op") == "analyze"
-                and result.get("ok") is True
-                else ()
-            )
+        op = (
+            cast(dict[str, object], value).get("op")
+            if isinstance(value, dict)
+            else None
+        )
+        frames = _worker_frames(op, result)
+        del result
         if not frames:
             worker.invalidate()
             frames = (b'{"ok": false, "error": "editor-request-failed"}\n',)
-        for frame in frames:
-            writer.write(frame)
+        writer.writelines(frames)
         writer.flush()
+        del frames
 
 
 if __name__ == "__main__":

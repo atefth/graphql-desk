@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
-from graphql import build_schema
+from graphql import build_schema, extend_schema, parse
 
 from graphql_desk.config import ProjectConfig, ScalarMapping, parse_project_config
 from graphql_desk.factory_generation import (
@@ -27,6 +27,7 @@ from graphql_desk.source_graph import (
     ProjectBindings,
     resolve_project,
 )
+from graphql_desk.validation import validate_document
 
 
 class FactoryGenerationTests(unittest.TestCase):
@@ -135,6 +136,33 @@ if TYPE_CHECKING:
         self.assertEqual(index.diagnostics, ())
         return config, contexts, modules, index
 
+    def test_schema_validation_runs_once_per_factory_document(self) -> None:
+        config, contexts, modules, index = self.multi_schema()
+        with (
+            patch(
+                "graphql_desk.document_validation.validate_document",
+                wraps=validate_document,
+            ) as check_original,
+            patch(
+                "graphql_desk.operation_types.validate_document",
+                wraps=validate_document,
+            ) as check_render,
+        ):
+            actual = generate_project_factory_artifacts(
+                config, contexts, index, modules=modules, project_id="p"
+            )
+        self.assertEqual(actual.diagnostics, ())
+        self.assertEqual(check_original.call_count, len(index.documents))
+        check_render.assert_not_called()
+        with patch(
+            "graphql_desk.document_validation.RegisteredDocumentValidator.covers",
+            return_value=False,
+        ):
+            revalidated = generate_project_factory_artifacts(
+                config, contexts, index, modules=modules, project_id="p"
+            )
+        self.assertEqual(actual, revalidated)
+
     def test_project_assembly_merges_source_aliases_and_isolates_schema_files(
         self,
     ) -> None:
@@ -148,6 +176,279 @@ if TYPE_CHECKING:
         self.assertIn("generated/_documents/beta/d0.pyi", paths)
         self.assertIn("generated/sources/first/shared.pyi", paths)
         self.assertIn("generated/sources/second/shared.pyi", paths)
+
+    def test_editor_packs_exact_ast_types_within_each_schema(self) -> None:
+        config, contexts, modules, index = self.multi_schema()
+        artifacts = generate_project_factory_artifacts(
+            config,
+            contexts,
+            index,
+            modules=modules,
+            project_id="p",
+            editor_stub_bytes=1024 * 1024,
+            editor_ast_module_bytes=1024 * 1024,
+        )
+        self.assertEqual(artifacts.diagnostics, ())
+        files = {item.relative_path for item in artifacts.files}
+        self.assertEqual(
+            {path for path in files if path.endswith("_ast.pyi")},
+            {
+                "generated/_documents/alpha/d0_ast.pyi",
+                "generated/_documents/beta/d0_ast.pyi",
+            },
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write(root, artifacts, modules)
+            with (root / "main.py").open("a", encoding="utf-8") as stream:
+                stream.write(
+                    "\nif TYPE_CHECKING:\n"
+                    " a, b = alpha_query.ast.definitions, beta_query.ast.definitions\n"
+                    " assert_type(a[0].name.value, Literal['A'])\n"
+                    " assert_type(b[0].name.value, Literal['B'])\n"
+                    " assert_type(a[1].name.value, Literal['Fields'])\n"
+                )
+            self.check(root)
+
+    def test_schema_alias_named_like_an_owner_keeps_its_local_definition(self) -> None:
+        config, contexts, modules, index = self.multi_schema()
+        alpha, beta = contexts
+        alpha = replace(
+            alpha, schema=extend_schema(alpha.schema, parse("enum d0 { VALUE }"))
+        )
+        artifacts = generate_project_factory_artifacts(
+            config, (alpha, beta), index, modules=modules, project_id="p"
+        )
+        self.assertEqual(artifacts.diagnostics, ())
+        files = {f.relative_path: f.text for f in artifacts.files}
+        self.assertIn("d0 = Literal", files["generated/_documents/alpha/d1.py"])
+        self.assertIn("from . import *", files["generated/_documents/beta/d1.py"])
+
+    def test_editor_reuses_shapes_with_distinct_names_and_closed_keys(self) -> None:
+        config, _, _, _ = self.multi_schema()
+        config = replace(config, schemas=(replace(config.schemas[0], scalars=()),))
+        context = SchemaContext(
+            "alpha",
+            build_schema(
+                "type Item { id: ID! label: String! title: String! } "
+                "type Query { item: Item! }"
+            ),
+            "v1",
+        )
+        selections = "id ... @include(if:$flag) { label title }"
+        query = (
+            "query Q($flag:Boolean!) {"
+            + " ".join(f"{name}:item {{ {selections} }}" for name in ("left", "right"))
+            + "}"
+        )
+        source = f"from generated.alpha import graphql\nquery = graphql({query!r})\n"
+        modules = (ModuleSnapshot("p", "app", "file:///app.py", 1, source),)
+        index = index_fragments(
+            resolve_project(
+                modules, bindings=(project_bindings(config, project_id="p"),)
+            ),
+            schemas={("p", "alpha"): context},
+        )
+        metadata = """
+import json
+from generated._documents.alpha import d0
+from typing_extensions import is_typeddict
+types = {name: value for name, value in vars(d0).items() if is_typeddict(value)}
+assert len(types) == len({id(value) for value in types.values()})
+print(json.dumps({
+    name: [value.__name__, value.__module__, getattr(value, "__closed__", None),
+           sorted(value.__required_keys__), sorted(value.__optional_keys__),
+           sorted(value.__readonly_keys__), sorted(value.__mutable_keys__),
+           {key: repr(item) for key, item in value.__annotations__.items()}]
+    for name, value in types.items()
+}, sort_keys=True))
+"""
+        observed: list[str] = []
+        for limit in (None, 128 * 1024):
+            artifacts = generate_project_factory_artifacts(
+                config,
+                (context,),
+                index,
+                modules=modules,
+                project_id="p",
+                editor_ast_module_bytes=limit,
+            )
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.write(root, artifacts, modules)
+                observed.append(
+                    subprocess.check_output(
+                        [sys.executable, "-c", metadata], cwd=root, text=True
+                    )
+                )
+                if limit is None:
+                    continue
+                stub = (root / "generated/_documents/alpha/d0.pyi").read_text("utf8")
+                self.assertRegex(stub, r"class \w+\(\w+, closed=True\):")
+                (root / "consumer.py").write_text(
+                    "from generated.sources.app import QueryResult\n"
+                    "from typing_extensions import assert_type\n"
+                    "def check(value: QueryResult) -> None:\n"
+                    "    assert_type(value['right']['id'], str)\n"
+                    "    assert_type(value['left']['id'], str)\n"
+                    "    value['left']['unknown'] = 1\n",
+                    encoding="utf8",
+                )
+                self.check(root, errors={"consumer.py": {6}})
+        self.assertEqual(observed[0], observed[1])
+
+    def test_documents_share_private_schema_input_and_enum_declarations(self) -> None:
+        context = SchemaContext(
+            "main",
+            build_schema(
+                "enum _Mode { ON OFF } input _Filter { mode: _Mode! } "
+                "type Query { search(filter: _Filter!): _Mode! }"
+            ),
+            "v1",
+        )
+        source = """from typing import TYPE_CHECKING, Literal
+from typing_extensions import assert_type
+from generated.main import graphql
+from generated.sources.main import FirstResult, FirstVariables, SecondResult
+first = graphql('query A($f: _Filter!) { search(filter: $f) }')
+second = graphql('query B { __schema { types { kind } } }')
+if TYPE_CHECKING:
+ def check(v: FirstVariables, r: FirstResult, introspection: SecondResult) -> None:
+  assert_type(v['f']['mode'], Literal['OFF', 'ON'])
+  assert_type(r['search'], Literal['OFF', 'ON'])
+  assert_type(introspection['__schema']['types'][0]['kind'], str)
+"""
+        module = ModuleSnapshot("p", "main", "file:///main.py", 1, source)
+        resolved = resolve_project(
+            (module,),
+            bindings=(
+                ProjectBindings(
+                    "p",
+                    ("main",),
+                    factories=(FactoryBinding("generated.main", "graphql", "main"),),
+                ),
+            ),
+        )
+        artifacts = generate_factory_artifacts(
+            context,
+            index_fragments(resolved, schemas={("p", "main"): context}),
+            modules=(module,),
+            project_id="p",
+            generated_package="generated",
+            enums=(("__TypeKind", "builtins.str"),),
+        )
+        self.assertEqual(artifacts.diagnostics, ())
+        files = {f.relative_path: f.text for f in artifacts.files}
+        for suffix in ("py", "pyi"):
+            base = "generated/_documents/main"
+            self.assertIn("_Filter = TypedDict", files[f"{base}/__init__.{suffix}"])
+            for number in (0, 1):
+                owner = files[f"{base}/d{number}.{suffix}"]
+                self.assertNotIn("_Filter = TypedDict", owner)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write(root, artifacts, (module,))
+            self.check(root)
+            subprocess.run([sys.executable, "main.py"], cwd=root, check=True)
+
+    def test_oversized_editor_factory_keeps_exact_source_and_fragment_types(
+        self,
+    ) -> None:
+        config, contexts, modules, _ = self.multi_schema()
+        alpha, beta = contexts
+        contexts = (
+            replace(
+                alpha,
+                schema=extend_schema(
+                    alpha.schema, parse("enum GraphqlDeskSourceLiteral { ORIGINAL }")
+                ),
+            ),
+            beta,
+        )
+        # Only alpha crosses the editor budget, including UTF-8 query comments.
+        long_query = "# " + "π" * 1800 + r"\nquery A"
+        main = replace(
+            modules[0], source=modules[0].source.replace("query A", long_query)
+        )
+        modules = (main, *modules[1:])
+        resolved = resolve_project(
+            modules, bindings=(project_bindings(config, project_id="p"),)
+        )
+        index = index_fragments(
+            resolved, schemas={("p", item.schema_name): item for item in contexts}
+        )
+        saved = generate_project_factory_artifacts(
+            config, contexts, index, modules=modules, project_id="p"
+        )
+        before = {item.relative_path: item.text for item in saved.files}
+        shared_path = "generated/_documents/alpha/__init__.pyi"
+        tight = generate_project_factory_artifacts(
+            config,
+            contexts,
+            index,
+            modules=modules,
+            project_id="p",
+            editor_stub_bytes=len(before[shared_path].encode()) - 1,
+        )
+        tight_files = {item.relative_path: item.text for item in tight.files}
+        self.assertEqual(tight_files[shared_path], "")
+        self.assertIn(
+            "Filter = TypedDict", tight_files["generated/_documents/alpha/d0.pyi"]
+        )
+        budget = len(before["generated/alpha.pyi"].encode()) - 1
+        self.assertEqual(
+            generate_project_factory_artifacts(
+                config,
+                contexts,
+                index,
+                modules=modules,
+                project_id="p",
+                editor_stub_bytes=1,
+            ),
+            saved,
+        )
+        self.assertEqual(
+            generate_project_factory_artifacts(
+                config,
+                contexts,
+                index,
+                modules=modules,
+                project_id="p",
+                editor_stub_bytes=budget + 1,
+            ),
+            saved,
+        )
+        edited = generate_project_factory_artifacts(
+            config,
+            contexts,
+            index,
+            modules=modules,
+            project_id="p",
+            editor_stub_bytes=budget,
+        )
+        self.assertEqual(edited.diagnostics, ())
+        self.assertEqual(edited.provenance, saved.provenance)
+        after = {item.relative_path: item.text for item in edited.files}
+        self.assertEqual(before.keys(), after.keys())
+        self.assertLessEqual(len(after["generated/alpha.pyi"].encode()), budget)
+        self.assertEqual(before["generated/beta.pyi"], after["generated/beta.pyi"])
+        self.assertEqual(
+            {path: text for path, text in before.items() if path.endswith(".py")},
+            {path: text for path, text in after.items() if path.endswith(".py")},
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write(root, edited, modules)
+            invalid = (
+                "from generated.alpha import graphql as alpha\n"
+                "from main import beta_fields, execute\n"
+                "from generated.sources.main import AlphaQueryVariables\n"
+                f"doc=alpha('{long_query} {{item {{id ...Fields @local}}}}',"
+                "(beta_fields,))\n"
+                "execute(doc,AlphaQueryVariables())\n"
+            )
+            (root / "invalid.py").write_text(invalid, encoding="utf8")
+            self.check(root, {"invalid.py": {5}})
 
     def test_unmask_transitive_conditional_abstract_results_per_schema(self) -> None:
         config, _, _, _ = self.multi_schema()
@@ -699,6 +1000,13 @@ BadResult() # error
         )
         self.assertTrue(result.files)
         self.assertTrue(result.diagnostics)
+        initializers = {item.relative_path: item.text for item in result.files}
+        self.assertNotIn(
+            "TokenInput", initializers["generated/_documents/alpha/__init__.py"]
+        )
+        self.assertIn(
+            "TokenInput", initializers["generated/_documents/beta/__init__.py"]
+        )
         permuted = generate_project_factory_artifacts(
             replace(config, schemas=tuple(reversed(config.schemas))),
             tuple(reversed(contexts)),
@@ -2710,6 +3018,87 @@ search=graphql('query Search($filter:Filter!){search(filter:$filter)}')
                     diagnostic["range"]["start"]["line"] + 1
                 )
             self.assertEqual(observed, errors, pyright.stdout + pyright.stderr)
+
+    def test_factory_checks_map_snapshots_only_when_it_reaches_a_call(self) -> None:
+        from graphql_desk import source_maps
+
+        context = self.context()
+        module = ModuleSnapshot(
+            "p",
+            "main",
+            "file:///main.py",
+            1,
+            "from generated.main import graphql\nq=graphql('query Q{greeting}')",
+        )
+        with patch.object(
+            source_maps,
+            "_snapshot_index",
+            side_effect=ValueError("early map verification"),
+        ):
+            empty = generate_factory_artifacts(
+                context,
+                FragmentIndex((), ()),
+                modules=(module,),
+                project_id="p",
+                generated_package="generated",
+            )
+        self.assertEqual(empty, self.generate(()))
+        sources = resolve_project(
+            (module,),
+            bindings=(
+                ProjectBindings(
+                    "p",
+                    ("main",),
+                    factories=(FactoryBinding("generated.main", "graphql", "main"),),
+                ),
+            ),
+        )
+        index = index_fragments(sources, schemas={("p", "main"): context})
+        (document,) = index.documents
+        with patch.object(
+            source_maps,
+            "_snapshot_index",
+            side_effect=ValueError("early map verification"),
+        ):
+            invalid = generate_factory_artifacts(
+                context,
+                replace(index, documents=(replace(document, context_token="stale"),)),
+                modules=(module,),
+                project_id="p",
+                generated_package="generated",
+            )
+        self.assertEqual(invalid.files, ())
+        self.assertEqual(len(invalid.diagnostics), 1)
+        self.assertIn(
+            "Indexed document/source/schema identities differ",
+            invalid.diagnostics[0].message,
+        )
+        self.assertEqual(invalid.diagnostics[0].module, document.call.module)
+        self.assertEqual(invalid.diagnostics[0].range, document.call.range)
+
+    def test_factory_shares_one_module_token_stream_across_document_checks(
+        self,
+    ) -> None:
+        from graphql_desk import source_maps
+
+        module = ModuleSnapshot(
+            "p",
+            "main",
+            "file:///main.py",
+            1,
+            "from generated.main import graphql\n"
+            + "".join(
+                f"q{index}=graphql('query Q{index}{{greeting}}')\n"
+                for index in range(12)
+            ),
+        )
+        with patch.object(
+            source_maps, "_tokens", wraps=getattr(source_maps, "_tokens")
+        ) as tokens:
+            artifacts = self.generate((module,))
+        self.assertTrue(artifacts.files)
+        self.assertEqual(artifacts.diagnostics, ())
+        self.assertEqual(tokens.call_count, 1)
 
     def test_same_original_source_infers_fragment_operation_and_literal_ast(
         self,

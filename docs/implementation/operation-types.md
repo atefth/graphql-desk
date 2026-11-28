@@ -1,5 +1,11 @@
 # Operation declaration renderer
 
+Managed editor generations can represent a repeated `TypedDict` field layout as
+an empty subclass of the first matching declaration in the same document.
+Each result keeps its own name, class identity, annotations, and key rules.
+Runtime tools that inspect `get_original_bases()` on these editor artifacts can
+see the earlier generated type. Saved package generation uses direct declarations.
+
 `graphql_desk.operation_types.render_operation_types(schema, source, *, name, operation=None, scalars=(), enums=(), client_directives=(), disable_masking=False)` returns a complete Python declaration module containing the schema aliases, `<name>Variables` and `<name>Result`. It validates the document before rendering; select an operation explicitly when the document contains several.
 
 The initial subset supports query/mutation/subscription roots, nested object selections, aliases, merged compatible repeated fields, built-in scalars, enum literals and literal `__typename`. Query-root `__schema` and `__type` selections use graphql-core's field definitions, including nested introspection objects and finite type-kind/directive-location enums. Null/list wrappers, aliases and configured enum mappings follow the ordinary selection rules; invalid meta-field locations or arguments remain GraphQL errors. List and null wrappers are preserved. Nullable variables and variables with defaults may be omitted; a non-null variable with a default still rejects an explicit null. Generated declaration names must be safe, normalized Python identifiers and must not collide with schema or other generated declarations.
