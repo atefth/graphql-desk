@@ -573,7 +573,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     const existing = currentGenerations(managed);
     const groups = [...packages].filter(([, files]) => files.length).sort(([a], [b]) => a.localeCompare(b));
     if (groups.reduce((count, [, files]) => count + files.length, 0) > MAX_FILES) throw new Error("Too many generation artifacts");
-    let totalInputBytes = 0;
+    let totalStoredBytes = 0;
     const paths = new Set<string>();
     const outputFiles: FileDigest[] = [];
     for (const [packageName, files] of groups) {
@@ -581,15 +581,17 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       const prefix = `${packageName.replaceAll(".", "/")}/`;
       for (const file of files) {
         const parts = file.relative_path.split("/");
-        const bytes = Buffer.byteLength(file.text, "utf8");
+        const textBytes = Buffer.byteLength(file.text, "utf8");
         const parserOverlayFile = packageName === "graphql_desk-stubs" && ["graphql_desk-stubs/__init__.pyi", "graphql_desk-stubs/typed_document.pyi",
           "graphql_desk-stubs/fragment_refs.pyi", "graphql_desk-stubs/testing.pyi", "graphql_desk-stubs/py.typed"].includes(file.relative_path);
         if (paths.has(file.relative_path) || !file.relative_path.startsWith(prefix) || !parserOverlayFile &&
         (parts.some((part, index) => !/^[A-Za-z_]\w*$/.test(part) && !(index === parts.length - 1 && /^[A-Za-z_]\w*\.pyi?$/.test(part))) || !/\.pyi?$/.test(file.relative_path)) ||
-        bytes > MAX_FILE_BYTES || totalInputBytes + bytes > MAX_TOTAL_BYTES) throw new Error("Invalid or oversized generation artifact");
+        textBytes > MAX_FILE_BYTES) throw new Error("Invalid or oversized generation artifact");
+        const stored = renderOwnedAnalysisArtifact(packageName, file.relative_path.slice(prefix.length), file.text);
+        totalStoredBytes += stored.length;
+        if (totalStoredBytes > MAX_TOTAL_BYTES) throw new Error("Invalid or oversized generation artifact");
         paths.add(file.relative_path);
-        totalInputBytes += bytes;
-        outputFiles.push({ path: file.relative_path, sha256: digest(renderOwnedAnalysisArtifact(packageName, file.relative_path.slice(prefix.length), file.text)) });
+        outputFiles.push({ path: file.relative_path, sha256: digest(stored) });
       }
     }
     for (const file of paths) {
@@ -615,6 +617,12 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     if (!Number.isSafeInteger(sequence)) throw new Error("Analysis generation sequence is exhausted");
     const id = `g-${sequence}-${randomUUID()}`;
     const directory = path.join(generationsRoot, id);
+    // The final reader must verify exactly the artifacts admitted before staging.
+    const manifest: GenerationManifest = { owner: "graphql-desk-analysis-generation", format: FORMAT, id, sequence,
+      analysisId: typeof analysisId === "string" && analysisId.length <= 256 ? analysisId : null, operationManifest,
+      inputFingerprint, savedSourceFingerprint, artifactFingerprint: outputFingerprint, files: outputFiles };
+    const manifestBytes = Buffer.from(`${JSON.stringify(manifest)}\n`, "utf8");
+    if (manifestBytes.length > MAX_GENERATION_MANIFEST_BYTES) throw new Error("Oversized generation manifest");
     const stagingToken = randomUUID();
     const markerPath = path.join(generationsRoot, `${id}${STAGING_SUFFIX}`);
     const markerTemporaryName = `.graphql-desk-${stagingToken}-marker-${randomUUID()}.tmp`;
@@ -635,7 +643,6 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     const handles: ReturnType<typeof createOwnedAnalysisArtifacts>[] = [];
     let completed = false;
     let manifestTemporary: string | undefined;
-    let manifestTemporaryBytes: Buffer | undefined;
     let temporaryIdentity: fs.Stats | undefined;
     let stagingRecorded = false;
     try {
@@ -656,26 +663,11 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       const directoryIdentity = fs.lstatSync(directory);
       for (const [packageName, files] of groups) {
         if (isCurrent() !== true) throw new Error("Superseded analysis");
-        handles.push(createOwnedAnalysisArtifacts(vscode, workspace, directory, packageName, files, stagingToken));
+        handles.push(createOwnedAnalysisArtifacts(vscode, workspace, directory, packageName, files, stagingToken,
+          { generationByteLimit: MAX_TOTAL_BYTES }));
       }
-      const manifestFiles = [];
-      for (const [packageName, files] of groups) for (const item of files) {
-        const prefix = `${packageName.replaceAll(".", "/")}/`;
-        if (!item.relative_path.startsWith(prefix)) throw new Error("Invalid generation artifact path");
-        const relative = item.relative_path;
-        const file = path.join(directory, ...relative.split("/"));
-        const bytes = fs.readFileSync(file);
-        manifestFiles.push({ path: relative, sha256: digest(bytes) });
-      }
-      manifestFiles.sort((a, b) => a.path.localeCompare(b.path));
       if (isCurrent() !== true) throw new Error("Superseded analysis");
       verifyRoot();
-      const artifactFingerprint = digest(Buffer.from(JSON.stringify(manifestFiles)));
-      const manifest = { owner: "graphql-desk-analysis-generation", format: FORMAT, id, sequence,
-        analysisId: typeof analysisId === "string" && analysisId.length <= 256 ? analysisId : null, operationManifest,
-        inputFingerprint, savedSourceFingerprint, artifactFingerprint, files: manifestFiles };
-      const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-      manifestTemporaryBytes = manifestBytes;
       manifestTemporary = path.join(directory, `.graphql-desk-${stagingToken}-manifest-${randomUUID()}.tmp`);
       const descriptor = fs.openSync(manifestTemporary, "wx");
       temporaryIdentity = fs.fstatSync(descriptor);
@@ -684,6 +676,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       if (isCurrent() !== true) { fs.unlinkSync(manifestTemporary); throw new Error("Superseded analysis"); }
       fs.renameSync(manifestTemporary, path.join(directory, MANIFEST));
       const verified = generationFiles(vscode, workspace, directory);
+      if (!verified.manifestBytes.equals(manifestBytes)) throw new Error("Generation manifest changed before registration");
       completed = true;
       if (isCurrent() !== true) return false;
       verifyRoot();
@@ -710,7 +703,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
           const stat = fs.lstatSync(manifestTemporary);
           const bytes = fs.readFileSync(manifestTemporary);
           if (!stat.isSymbolicLink() && stat.isFile() && temporaryIdentity && same(temporaryIdentity, stat) &&
-              manifestTemporaryBytes && bytes.length <= manifestTemporaryBytes.length && manifestTemporaryBytes.subarray(0, bytes.length).equals(bytes) &&
+              bytes.length <= manifestBytes.length && manifestBytes.subarray(0, bytes.length).equals(bytes) &&
               !vscode.workspace.textDocuments.some(document => document.isDirty && document.uri.fsPath && normalized(document.uri.fsPath) === normalized(manifestTemporary!))) fs.unlinkSync(manifestTemporary);
         } catch { /* Preserve unverified staging data. */ }
         for (const handle of handles.reverse()) try { await handle.cleanup(); } catch { /* Preserve any changed artifact. */ }

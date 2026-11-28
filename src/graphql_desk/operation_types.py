@@ -4,6 +4,7 @@ import keyword
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import cache
 from typing import cast
 
 from graphql import (
@@ -35,6 +36,7 @@ from graphql import (
 )
 
 from .config import ScalarMapping
+from .document_validation import RegisteredDocumentValidator
 from .fragment_refs import fragment_identity_key
 from .fragments import FragmentIndex, IndexedDocument, SchemaContext
 from .schema_types import mapped_type_declarations, render_schema_types
@@ -99,12 +101,8 @@ def _outer_nullable(
 
 
 class _SupportedSyntax(Visitor):
-    def __init__(self, *, disable_masking: bool) -> None:
-        super().__init__()
-        self.disable_masking = disable_masking
-
     def enter(self, node: Node, *_args: object) -> None:
-        if isinstance(node, FragmentSpreadNode) and not self.disable_masking:
+        if isinstance(node, FragmentSpreadNode):
             raise ValueError(
                 "Masked fragment spreads are not supported yet; "
                 "disable masking explicitly"
@@ -148,6 +146,9 @@ def _render_operation_types(
     selected_fragment: str | None = None,
     reader_branches: list[FragmentReaderBranch] | None = None,
     fixture_input: bool = False,
+    _shared_schema: bool = False,
+    _share_result_shapes: bool = False,
+    _validated: bool = False,
 ) -> str:
     """Render validated operation declarations, rejecting unsupported semantics.
 
@@ -161,7 +162,11 @@ def _render_operation_types(
         or unicodedata.normalize("NFKC", name) != name
     ):
         raise ValueError(f"Unsafe Python operation name: {name!r}")
-    output = render_schema_types(schema, scalars=scalars, enums=enums)
+    output = (
+        "from . import *\n"
+        if _shared_schema
+        else render_schema_types(schema, scalars=scalars, enums=enums)
+    )
     inputs, outputs, _ = mapped_type_declarations(schema, scalars, enums)
     for type_name, type_ in sorted(schema.type_map.items()):
         if (
@@ -172,13 +177,14 @@ def _render_operation_types(
             values = ", ".join(repr(value) for value in sorted(type_.values))
             output += f"{type_name} = Literal[{values}]\n"
     document = parse(source)
-    visit(
-        document,
-        _SupportedSyntax(disable_masking=disable_masking or fragment_keys is not None),
-    )
-    errors = validate_document(schema, document, client_directives=client_directives)
-    if errors:
-        raise ValueError("; ".join(error.message for error in errors))
+    if not disable_masking and fragment_keys is None:
+        visit(document, _SupportedSyntax())
+    if not _validated:
+        errors = validate_document(
+            schema, document, client_directives=client_directives
+        )
+        if errors:
+            raise ValueError("; ".join(error.message for error in errors))
     fragments = {
         definition.name.value: definition
         for definition in document.definitions
@@ -221,6 +227,7 @@ def _render_operation_types(
         selected = matches[0]
     reserved = set(schema.type_map) | set(inputs.values()) | set(outputs.values())
     declarations: list[str] = []
+    shapes: dict[tuple[bool, tuple[tuple[str, str], ...]], str] = {}
 
     def declare(
         class_name: str, fields: list[tuple[str, str]], *, closed: bool = False
@@ -228,11 +235,20 @@ def _render_operation_types(
         if class_name in reserved:
             raise ValueError(f"Colliding generated declaration name: {class_name!r}")
         reserved.add(class_name)
-        body = "\n".join(f"    {key!r}: {annotation}," for key, annotation in fields)
         ending = ", closed=True" if closed else ""
-        declarations.append(
+        body = "\n".join(f"    {key!r}: {annotation}," for key, annotation in fields)
+        declaration = (
             f"{class_name} = TypedDict({class_name!r}, {{\n{body}\n}}{ending})"
         )
+        if _share_result_shapes:
+            shape = (closed, tuple(fields))
+            first = shapes.setdefault(shape, class_name)
+            if first != class_name:
+                # An empty subclass keeps a distinct named result or union member.
+                subclass = f"class {class_name}({first}{ending}): ..."
+                if len(subclass.encode()) < len(declaration.encode()):
+                    declaration = subclass
+        declarations.append(declaration)
 
     variables: list[tuple[str, str]] = []
     for variable in sorted(
@@ -263,11 +279,22 @@ def _render_operation_types(
             return (parent,)
         return tuple(schema.get_possible_types(parent))
 
+    # The parsed document keeps selection sets alive throughout this render.
+    selection_text: dict[int, str] = {}
+    field_type_nodes = cache(parse_type)
+
     def bounded(alternatives: Iterable[list[_Field]]) -> list[list[_Field]]:
         unique: dict[tuple[tuple[str, ...], ...], list[_Field]] = {}
         for fields in alternatives:
             indexed: dict[tuple[str, ...], _Field] = {}
             for scope, node, forced in fields:
+                selection = node.selection_set
+                printed = ""
+                if selection is not None:
+                    selection_id = id(selection)
+                    if selection_id not in selection_text:
+                        selection_text[selection_id] = print_ast(selection)
+                    printed = selection_text[selection_id]
                 key = (
                     node.alias.value if node.alias else node.name.value,
                     scope.name,
@@ -276,7 +303,7 @@ def _render_operation_types(
                     if node.name.value != "_graphql_desk_φ"
                     else "",
                     str(bool(_directives(node) & _CONDITIONAL) and not forced),
-                    print_ast(node.selection_set) if node.selection_set else "",
+                    printed,
                 )
                 indexed.setdefault(key, (scope, node, forced))
             identity = tuple(sorted(indexed))
@@ -423,7 +450,7 @@ def _render_operation_types(
         for scope, node, _ in fields:
             assert not isinstance(scope, GraphQLUnionType)
             child_type = schema.get_type(
-                _named_type(parse_type(str(_field_type(schema, scope, node))))
+                _named_type(field_type_nodes(str(_field_type(schema, scope, node))))
             )
             assert isinstance(
                 child_type, (GraphQLObjectType, GraphQLInterfaceType, GraphQLUnionType)
@@ -597,7 +624,7 @@ def _render_operation_types(
                             )
                         continue
                     assert not isinstance(scope, GraphQLUnionType)
-                    field_type = parse_type(str(_field_type(schema, scope, node)))
+                    field_type = field_type_nodes(str(_field_type(schema, scope, node)))
                     named = schema.get_type(_named_type(field_type))
                     assert named is not None
                     if isinstance(
@@ -895,7 +922,10 @@ def render_indexed_operation_types(
     disable_masking: bool = False,
     fragment_index: FragmentIndex | None = None,
     fixture_input: bool = False,
+    _shared_schema: bool = False,
+    _share_result_shapes: bool = False,
     unmasked_fragments: frozenset[str] = frozenset(),
+    _validation: RegisteredDocumentValidator | None = None,
 ) -> str:
     """Render trusted index facts with their selected operation and context.
 
@@ -930,6 +960,10 @@ def render_indexed_operation_types(
         fragment_keys=keys,
         unmasked_fragments=unmasked_fragments,
         fixture_input=fixture_input,
+        _shared_schema=_shared_schema,
+        _share_result_shapes=_share_result_shapes,
+        _validated=_validation is not None
+        and _validation.covers(context, document, client_directives),
     )
 
 
@@ -987,6 +1021,9 @@ def render_indexed_fragment_reader_types(
     disable_masking: bool = False,
     fragment_index: FragmentIndex | None = None,
     fixture_input: bool = False,
+    _shared_schema: bool = False,
+    _share_result_shapes: bool = False,
+    _validation: RegisteredDocumentValidator | None = None,
 ) -> FragmentReaderTypes:
     """Render mutable fragment results and readonly reader input projections."""
     keys = _indexed_fragment_keys(context, document, fragment_index, disable_masking)
@@ -1015,6 +1052,10 @@ def render_indexed_fragment_reader_types(
         selected_fragment=primary.name,
         reader_branches=branches,
         fixture_input=fixture_input,
+        _shared_schema=_shared_schema,
+        _share_result_shapes=_share_result_shapes,
+        _validated=_validation is not None
+        and _validation.covers(context, document, client_directives),
     )
     return FragmentReaderTypes(
         text, name + "ResultInput", name + "Result", tuple(branches)

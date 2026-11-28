@@ -15,7 +15,11 @@ policy; client directives follow the shared project setting. No configuration or
 schema is reloaded.
 
 Private document modules are scoped as `<package>._documents.<schema>.dN` for both
-entry points. Typed export facts combine aliases from different schemas into the
+entry points. Multiple documents in one schema can share their input and enum
+declarations through that package's initializer. The generator keeps declarations
+local when a schema type could shadow a document module, when sharing would
+introduce an oversized stub, or when opaque owners need to load independently
+of configured type imports. Typed export facts combine aliases from different schemas into the
 same `<package>.sources.<source_module>` companion. Same-basename source modules
 retain their full package paths; conflicting normalized public aliases reject
 rather than silently choosing a schema. Configured output, context, source/index

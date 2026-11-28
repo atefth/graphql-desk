@@ -58,8 +58,8 @@ declare const Number: Omit<NumberConstructor, "isSafeInteger"> & {
 };
 
 const MAX_FRAME_BYTES = 8 * 1024 * 1024;
-const ANALYSIS_PAGE_BYTES = 4 * 1024 * 1024;
-const MAX_ANALYSIS_PAGES = 16;
+const REPLY_PAGE_BYTES = 4 * 1024 * 1024;
+const MAX_REPLY_PAGES = 16;
 const LIVE_STUB_ROOT = ".graphql-desk/live-typings";
 const generationStubPath = (value: unknown) => typeof value === "string" &&
   /^\.graphql-desk\/live-typings\/generations\/g-\d+-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
@@ -114,7 +114,6 @@ function parseFrame(buffer: Buffer): unknown {
 }
 
 function parseAnalysisReply(decoded: Buffer): unknown {
-  if (decoded.indexOf(10) !== decoded.length - 1) throw failure();
   const reply = parseFrame(decoded) as { response?: { modules?: unknown; calls?: unknown }; request?: { modules?: unknown } } | null;
   const { modules, calls } = reply?.response ?? {};
   const captured = reply?.request?.modules;
@@ -150,28 +149,31 @@ function parseAnalysisReply(decoded: Buffer): unknown {
   return reply;
 }
 
-function checkAnalysisDeadline(active: Pending) {
+function checkReplyDeadline(active: Pending) {
   if (performance.now() >= active.deadline) throw failure();
 }
 
-function parseAnalysisPage(frame: unknown[], active: Pending): unknown {
+function parseReplyPage(frame: unknown[], active: Pending): unknown {
   const [tag, index, count, encoded] = frame;
-  if (active.request.op !== "analyze" || tag !== "gzip-analysis-page" || frame.length !== 4 ||
-      !Number.isSafeInteger(count) || count < 1 || count > MAX_ANALYSIS_PAGES ||
+  const op = active.request.op;
+  if ((op !== "analyze" || tag !== "gzip-analysis-page") && (op !== "artifacts" || tag !== "gzip-artifacts-page")) throw failure();
+  if (frame.length !== 4 ||
+      !Number.isSafeInteger(count) || count < 1 || count > MAX_REPLY_PAGES ||
       typeof encoded !== "string") throw failure();
   const pages = active.replyPages ??= { count, chunks: [] };
   if (count !== pages.count || index !== pages.chunks.length || index >= count) throw failure();
   const compressed = Buffer.from(encoded, "base64");
   if (compressed.toString("base64") !== encoded) throw failure();
-  checkAnalysisDeadline(active);
-  const decoded = gunzipSync(compressed, { maxOutputLength: ANALYSIS_PAGE_BYTES });
-  if (!decoded.length || index + 1 < count && decoded.length !== ANALYSIS_PAGE_BYTES) throw failure();
+  checkReplyDeadline(active);
+  const decoded = gunzipSync(compressed, { maxOutputLength: REPLY_PAGE_BYTES });
+  if (!decoded.length || index + 1 < count && decoded.length !== REPLY_PAGE_BYTES) throw failure();
   pages.chunks.push(decoded);
   if (pages.chunks.length < count) return null;
   const reply = Buffer.concat(pages.chunks);
   pages.chunks.length = 0;
-  checkAnalysisDeadline(active);
-  return parseAnalysisReply(reply);
+  checkReplyDeadline(active);
+  if (reply.indexOf(10) !== reply.length - 1) throw failure();
+  return op === "analyze" ? parseAnalysisReply(reply) : parseFrame(reply);
 }
 
 function validReply(reply: unknown, request: WorkerRequest) {
@@ -472,7 +474,7 @@ function createAnalysisWorker({ python, workspace, isTrusted, timeoutMs = 10000,
           parts.length = 0;
           bytes = 0;
           if (Array.isArray(reply)) {
-            reply = parseAnalysisPage(reply, active);
+            reply = parseReplyPage(reply, active);
             if (reply === null) continue;
           } else if (active.replyPages) throw failure();
           if (active.request.op === "config_file" && active.request.action === "stage" &&
@@ -486,7 +488,7 @@ function createAnalysisWorker({ python, workspace, isTrusted, timeoutMs = 10000,
             return;
           }
           if (!validReply(reply, active.request)) throw failure();
-          if (active.replyPages) checkAnalysisDeadline(active);
+          if (active.replyPages) checkReplyDeadline(active);
           pending = null;
           active.cleanup();
           active.resolve(reply);

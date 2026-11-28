@@ -1953,8 +1953,12 @@ test("untrusted, cancelled, superseded and disposed captures cannot publish or l
 
 test("explicit remote refresh survives typing without HTTP, but changed credentials/config remove contexts", async t => {
   let requests = 0;
+  const completed = [];
   const payload = JSON.stringify({ data: introspectionFromSchema(buildSchema("type Query { title: String }")) });
-  const server = http.createServer((request, response) => { requests += 1; request.resume(); response.setHeader("Content-Type", "application/json"); response.setHeader("Content-Length", Buffer.byteLength(payload)); response.end(payload); });
+  const server = http.createServer((request, response) => {
+    requests += 1;
+    serveIntrospection(request, response, payload, completed);
+  });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
   const fixture = await setup(t, `schema={url="http://127.0.0.1:${server.address().port}/graphql",headers={"X-Key"="\${env:TOKEN}"}}\n`);
@@ -1984,7 +1988,12 @@ test("explicit remote refresh survives typing without HTTP, but changed credenti
   environment = { TOKEN: "CHANGED" };
   assert.equal(await controller.isCurrent(bundle, snapshot), false);
   bundle = await controller.analyze(snapshot); assert.equal(bundle.request.schemas.length, 0); assert.equal(requests, fetched);
-  await controller.refresh(); assert.equal((await controller.analyze(snapshot)).request.schemas.length, 1);
+  await controller.refresh();
+  assert.deepEqual(reports, ["Schema refreshed.", "Schema refreshed."],
+    `Loopback refresh started ${requests - fetched} requests; completed operations: ${JSON.stringify(completed.slice(fetched))}`);
+  assert.ok(requests > fetched);
+  assert.equal(completed.length, requests);
+  assert.equal((await controller.analyze(snapshot)).request.schemas.length, 1);
   await fs.appendFile(path.join(fixture.root, "pyproject.toml"), 'client_directives=["local"]\n');
   fixture.events.onDidChangeConfiguration.fire();
   assert.equal((await controller.analyze(snapshot)).request.schemas.length, 0);
@@ -3007,6 +3016,57 @@ test("Pyright config requests wait for in-flight worker analysis", async t => {
   assert.equal(reply.found, false);
   assert.equal(configRequests, 1);
 });
+
+for (const scenario of ["inspect recovers", "inspect fails twice", "trust revoked", "update fails once"]) {
+  test(`TOML config worker interruption: ${scenario}`, async t => {
+    const fixture = await setup(t);
+    const folder = fixture.vscode.workspace.workspaceFolders[0];
+    const text = '[tool.pyright]\nstubPath = "custom-stubs"\n';
+    const action = scenario === "update fails once" ? "prepare_stub_path" : "inspect";
+    const requests = [];
+    let interrupt;
+    const interrupted = new Promise((_, reject) => { interrupt = () => reject(new Error("worker interrupted")); });
+    let started;
+    const firstStarted = new Promise(resolve => { started = resolve; });
+    const reply = { ok: true, found: true, stub_path: "custom-stubs" };
+    const controller = createAnalysisController(fixture.vscode, { workerFactory: () => ({
+      invalidate: interrupt,
+      dispose: interrupt,
+      async request(message) {
+        requests.push(message);
+        if (message.op === "quarantine") return { ok: true };
+        assert.equal(message.op, "pyright_config");
+        if (requests.length === 1) {
+          started();
+          return interrupted;
+        }
+        if (scenario === "inspect fails twice") throw new Error("replacement worker failed");
+        return reply;
+      },
+    }) });
+    t.after(() => controller.dispose());
+    const pending = controller.editPyrightConfig(folder, text, action)
+      .then(value => ({ value }), error => ({ error }));
+    await configRequestStarted(firstStarted, pending);
+    if (scenario === "trust revoked") {
+      fixture.vscode.workspace.isTrusted = false;
+      interrupt();
+    } else {
+      const quarantine = await controller.quarantine({ workspace: fixture.root, projects: [], invalidated_owners: [] });
+      assert.equal(quarantine?.ok, true);
+    }
+    const result = await pending;
+    if (scenario === "inspect recovers") assert.equal(result.value, reply);
+    else assert.match(result.error?.message, /worker action.*failed/);
+    if (scenario.startsWith("inspect")) {
+      assert.deepEqual(requests.map(request => request.op), ["pyright_config", "pyright_config", "quarantine"]);
+      assert.deepEqual(requests[0], requests[1], "the queued retry uses exactly the captured text");
+    } else {
+      assert.equal(requests.filter(request => request.op === "pyright_config").length, 1,
+        "do not retry after trust changes or while preparing config updates");
+    }
+  });
+}
 
 for (const scenario of ["source invalidation", "same-action requests", "trust revocation"]) {
   test(`Pyright config requests handle ${scenario} safely`, async t => {
