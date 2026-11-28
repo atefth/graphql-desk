@@ -5,9 +5,52 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
-const { acquireManagedRoot, analysisRequestIsCurrent, artifactsWithRetry, dispatchConfigurationChange, operationDependencyImpact, planQuarantine, presentDoctorReport, readPublishedArtifacts, reconfigureWorkspaceRoots, serializeStubPathChange, typingFingerprint, verifyDoctorPublication, verifyInPlaceDoctorPublication, waitForRootReconfigurations } = require("../src/extension");
+const { acquireManagedRoot, analysisRequestIsCurrent, artifactsWithRetry, createPylanceRestartBatch, dispatchConfigurationChange, operationDependencyImpact, planQuarantine, presentDoctorReport, readPublishedArtifacts, reconfigureWorkspaceRoots, serializeStubPathChange, typingFingerprint, verifyDoctorPublication, verifyInPlaceDoctorPublication, waitForRootReconfigurations } = require("../src/extension");
 const { renderOwnedAnalysisArtifact } = require("../src/ownedAnalysisArtifacts");
 const { createManagedStubPath } = require("../src/managedStubPath");
+
+test("coalesced Pylance restarts keep active requests and discard obsolete fixed paths", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => t.mock.timers.reset());
+  const remaining = { uri: "remaining" };
+  const rerouted = { uri: "rerouted" };
+  const removed = { uri: "removed" };
+  const folders = new Map([remaining, rerouted, removed].map(folder => [folder.uri, folder]));
+  let trusted = true;
+  let capturedRouteCurrent = true;
+  let restarts = 0;
+  const batch = createPylanceRestartBatch(
+    { getWorkspaceFolder: uri => folders.get(uri) },
+    () => trusted,
+    () => { restarts += 1; },
+  );
+  const valid = { customSettingCurrent: () => true };
+  const oldRoute = { customSettingCurrent: () => capturedRouteCurrent };
+
+  batch.schedule(remaining, valid);
+  batch.schedule(rerouted, oldRoute);
+  batch.schedule(removed, valid);
+  capturedRouteCurrent = false;
+  folders.delete(removed.uri);
+  t.mock.timers.tick(250);
+  assert.equal(restarts, 1, "later stale requests cannot replace an active sibling");
+
+  batch.schedule(rerouted, oldRoute);
+  batch.schedule(removed, valid);
+  t.mock.timers.tick(250);
+  assert.equal(restarts, 1, "a changed path and removed folder need no restart");
+
+  batch.schedule(remaining, valid);
+  trusted = false;
+  t.mock.timers.tick(250);
+  assert.equal(restarts, 1, "loss of trust drops pending requests");
+
+  trusted = true;
+  batch.schedule(remaining, valid);
+  batch.cancel();
+  t.mock.timers.tick(250);
+  assert.equal(restarts, 1, "disposal cancels the restart batch");
+});
 
 for (const workspaceScheme of [null, "file", "untitled", "becomes-untitled"]) {
   test(`owned alias events ${workspaceScheme ? `retain independent ${workspaceScheme} workspace layers` : "do not reroute a standalone folder"}`, async t => {
