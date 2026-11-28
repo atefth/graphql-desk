@@ -1953,8 +1953,12 @@ test("untrusted, cancelled, superseded and disposed captures cannot publish or l
 
 test("explicit remote refresh survives typing without HTTP, but changed credentials/config remove contexts", async t => {
   let requests = 0;
+  const completed = [];
   const payload = JSON.stringify({ data: introspectionFromSchema(buildSchema("type Query { title: String }")) });
-  const server = http.createServer((request, response) => { requests += 1; request.resume(); response.setHeader("Content-Type", "application/json"); response.setHeader("Content-Length", Buffer.byteLength(payload)); response.end(payload); });
+  const server = http.createServer((request, response) => {
+    requests += 1;
+    serveIntrospection(request, response, payload, completed);
+  });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
   const fixture = await setup(t, `schema={url="http://127.0.0.1:${server.address().port}/graphql",headers={"X-Key"="\${env:TOKEN}"}}\n`);
@@ -1984,7 +1988,12 @@ test("explicit remote refresh survives typing without HTTP, but changed credenti
   environment = { TOKEN: "CHANGED" };
   assert.equal(await controller.isCurrent(bundle, snapshot), false);
   bundle = await controller.analyze(snapshot); assert.equal(bundle.request.schemas.length, 0); assert.equal(requests, fetched);
-  await controller.refresh(); assert.equal((await controller.analyze(snapshot)).request.schemas.length, 1);
+  await controller.refresh();
+  assert.deepEqual(reports, ["Schema refreshed.", "Schema refreshed."],
+    `Loopback refresh started ${requests - fetched} requests; completed operations: ${JSON.stringify(completed.slice(fetched))}`);
+  assert.ok(requests > fetched);
+  assert.equal(completed.length, requests);
+  assert.equal((await controller.analyze(snapshot)).request.schemas.length, 1);
   await fs.appendFile(path.join(fixture.root, "pyproject.toml"), 'client_directives=["local"]\n');
   fixture.events.onDidChangeConfiguration.fire();
   assert.equal((await controller.analyze(snapshot)).request.schemas.length, 0);
