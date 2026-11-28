@@ -26,4 +26,6 @@ editor/test/projectConfigDriver/extension.cjs
 editor/test/doctor.test.cjs
 editor/test/highlighting.test.cjs
 editor/test/minimatchCompatibility.test.cjs
+editor/test/activation.host.cjs
+editor/test/features.host.cjs
 tests/host-temp/
