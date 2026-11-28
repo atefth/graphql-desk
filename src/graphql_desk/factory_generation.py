@@ -1080,13 +1080,13 @@ def _generate_factory_artifacts(
             path = f"{base}/_documents/{context.schema_name}/d{number}"
             module = f"{generated_package}._documents.{context.schema_name}.d{number}"
             name = "GraphqlDesk"
-            group = None
+            companion_block = None
             if shared_schema and call.module.module in companion_sources:
                 path = f"{base}/sources/{call.module.module.replace('.', '/')}"
                 module = path.replace("/", ".")
-                group = companions.get(path)
-                if group is None:
-                    group = companions[path] = _CompanionBlocks()
+                companion_block = companions.get(path)
+                if companion_block is None:
+                    companion_block = companions[path] = _CompanionBlocks()
                 name = f"D{number}_"
             while any(
                 name + suffix in context.schema.type_map
@@ -1160,7 +1160,9 @@ def _generate_factory_artifacts(
                         _shared_schema=shared_schema,
                         _share_result_shapes=editor_asts is not None,
                         _editor_types=typed_dicts,
-                        _companion_headers=group.headers if group is not None else None,
+                        _companion_headers=companion_block.headers
+                        if companion_block is not None
+                        else None,
                         _schema_module=schema_module,
                         _validation=validate_originals,
                     )
@@ -1168,8 +1170,10 @@ def _generate_factory_artifacts(
                         reader,
                         name=name,
                         identity_name=name + "Identity",
-                        _stub_headers=group.stub_headers if group is not None else None,
-                        _runtime_import=group is None,
+                        _stub_headers=companion_block.stub_headers
+                        if companion_block is not None
+                        else None,
+                        _runtime_import=companion_block is None,
                     )
                     inputs, outputs, _ = mapped_type_declarations(
                         context.schema, scalars, enums
@@ -1217,7 +1221,9 @@ def _generate_factory_artifacts(
                         _shared_schema=shared_schema,
                         _share_result_shapes=editor_asts is not None,
                         _editor_types=typed_dicts,
-                        _companion_headers=group.headers if group is not None else None,
+                        _companion_headers=companion_block.headers
+                        if companion_block is not None
+                        else None,
                         _schema_module=schema_module,
                         _validation=validate_originals,
                     )
@@ -1226,7 +1232,7 @@ def _generate_factory_artifacts(
                     name=name,
                     input_name=fixture_name,
                     output_name=name + "Result",
-                    _runtime_import=group is None,
+                    _runtime_import=companion_block is None,
                 )
                 if unsafe_helper.function_name in context.schema.type_map:
                     raise ValueError(
@@ -1255,10 +1261,10 @@ def _generate_factory_artifacts(
                 runtime_text = (
                     text + (helpers.runtime if helpers else "") + unsafe_helper.runtime
                 )
-                if group is None:
+                if companion_block is None:
                     put(path + ".py", runtime_text)
                 else:
-                    group.runtime.append(runtime_text)
+                    companion_block.runtime.append(runtime_text)
                 fixture_base = (
                     f"__graphql_desk_FixtureDocument[{name}Result, "
                     f"{name}Variables, {fixture_name}]"
@@ -1280,8 +1286,8 @@ def _generate_factory_artifacts(
                 )
                 ast_alias = "__graphql_desk_Ast"
                 ast_module = f".d{ast_number}_ast"
-                if group is not None:
-                    group.stub_headers.update(
+                if companion_block is not None:
+                    companion_block.stub_headers.update(
                         dict.fromkeys(superclass_import.splitlines(keepends=True))
                     )
                     superclass_import = ""
@@ -1307,10 +1313,10 @@ def _generate_factory_artifacts(
                         "    def _graphql_desk_reader(self) -> "
                         f"{helpers.reader_name}: ...\n"
                     )
-                if group is None:
+                if companion_block is None:
                     put(path + ".pyi", stub)
                 else:
-                    group.stubs.append(stub)
+                    companion_block.stubs.append(stub)
                 if call.binding is not None:
                     exports.extend(
                         (
@@ -2207,8 +2213,10 @@ def _assemble(
             text = _source_exports_text(target, aliases)
             colocated = any(item.module == target for item in aliases)
             for extension in (".py", ".pyi"):
-                file = path + extension
-                files[file] = (files[file] if colocated else "") + text
+                companion_file = path + extension
+                files[companion_file] = (
+                    files[companion_file] if colocated else ""
+                ) + text
             for export in aliases:
                 companion_exports.setdefault(export.owner, []).append(
                     SourceCompanionExport(path + ".pyi", export.symbol, export.name)
