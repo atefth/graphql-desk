@@ -4,7 +4,9 @@ type Snapshot = { uri: string; version?: number; text?: string };
 type Span = { start: number; end: number };
 type Skip = (reason: string) => void;
 type ModuleIdentity = { project: string; module: string; uri: string; version: number };
-type AnalysisBundle = { request: { modules: ModuleIdentity[] }; unavailable_schemas: unknown[] };
+type LanguageOptions = Parameters<typeof import("./languageFeatures").registerLanguageFeatures>[1];
+type HighlightingOptions = Parameters<typeof import("./highlighting").registerHighlighting>[1];
+type AnalysisBundle = Parameters<LanguageOptions["isCurrent"]>[0] & Parameters<HighlightingOptions["isCurrent"]>[0] & { unavailable_schemas: unknown[] };
 type RemoteRevision = { project: string; schema_name: string; revision: string };
 type RemoteTarget = { project: string; schema_name: string; environment_names: string[]; refresh_interval: number };
 type CapturedBuffer = { path: string; version: number; text: string; is_dirty: boolean };
@@ -21,7 +23,7 @@ type Prepared = { id: string; remote_schemas: RemoteTarget[]; remote_revisions: 
 type WorkerReplies = { prepare: Prepared; analyze: AnalysisBundle; current: { current: boolean };
   refresh: { id: string; status: string }; artifacts: Record<string, unknown> & { current: boolean };
   doctor: Record<string, unknown> & { current: boolean }; quarantine: unknown;
-  pyright_config: Record<string, unknown> & { ok: boolean }; config_file: Record<string, unknown> & { ok: boolean } };
+  pyright_config: Awaited<ReturnType<Parameters<typeof import("./projectPyrightConfig").createManagedProjectConfig>[3]>>; config_file: Record<string, unknown> & { ok: boolean } };
 type WorkerOptions = { python: string; workspace: string; isTrusted: () => boolean; configFiles: boolean };
 type WorkerMessage<O extends keyof WorkerReplies> = { op: O; workspace: string } & Record<string, unknown>;
 type Worker = { request<O extends keyof WorkerReplies>(message: WorkerMessage<O>, options?: { signal: AbortSignal }): Promise<WorkerReplies[O]>;
@@ -382,7 +384,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
     const filename = localPath(document);
     return { uri: filename ? vscode.Uri.file(filename).toString() : document.uri.toString(), version: document.version, text: document.getText() };
   }
-  function mapSnapshot(value: Snapshot, bundle: AnalysisBundle) {
+  function mapSnapshot<S extends Snapshot>(value: S, bundle: { request: { modules: readonly ModuleIdentity[] } }) {
     const parsed = vscode.Uri.parse(value.uri);
     if (parsed.scheme !== "file") return value;
     const matches = bundle.request.modules.filter(item => {
@@ -727,7 +729,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
     }
     catch { clearCache(state, "analysis-failed"); if (trusted()) status("Analysis unavailable"); return null; }
   }
-  async function isCurrent(bundle: AnalysisBundle, value: Snapshot, token?: CancellationToken) {
+  async function isCurrent(bundle: unknown, value: Snapshot, token?: CancellationToken) {
     if (!trusted() || token?.isCancellationRequested) return false;
     const state = await stateFor(value);
     if (!state || token?.isCancellationRequested) return false;
@@ -919,7 +921,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
     } catch { report("GraphQL Desk could not refresh this schema. Check configuration and the selected interpreter."); }
     finally { if (epoch === ticket && states.get(state.root) === state && trusted()) reconcilePolling(state); }
   }
-  function clientDirectives(bundle: AnalysisBundle, call: { identity: { module: ModuleIdentity } }) {
+  function clientDirectives(bundle: object, call: { identity: { module: ModuleIdentity } }) {
     for (const state of states.values()) if (state.cached?.bundle === bundle) return state.cached.preferences.find(item => item.project === call.identity.module.project)?.client_directives ?? [];
     return [];
   }

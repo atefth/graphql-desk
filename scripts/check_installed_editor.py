@@ -153,8 +153,24 @@ def _workspace_contents(root: Path) -> dict[Path, bytes | None]:
     return entries
 
 
-def _launch(
-    desktop: Path, flags: list[str], task: Path, env: dict[str, str]
+def isolated_storage_arguments(task: Path) -> list[str]:
+    return [
+        f"--shared-data-dir={task / 'shared'}",
+        f"--extensions-download-dir={task / 'extension-downloads'}",
+        f"--agent-plugins-dir={task / 'agent-plugins'}",
+        f"--agents-user-data-dir={task / 'agent-data'}",
+        f"--agents-extensions-dir={task / 'agent-extensions'}",
+        f"--crash-reporter-directory={task / 'crash'}",
+    ]
+
+
+def launch_editor_host(
+    desktop: Path,
+    flags: list[str],
+    task: Path,
+    env: dict[str, str],
+    *,
+    timeout: int = 90,
 ) -> tuple[int, str]:
     creation_flags = 0
     if sys.platform == "win32":
@@ -171,7 +187,7 @@ def _launch(
             creationflags=creation_flags,
         )
         try:
-            status = process.wait(timeout=90)
+            status = process.wait(timeout=timeout)
         except BaseException:
             if process.poll() is None:
                 if sys.platform == "win32":
@@ -358,12 +374,7 @@ def check_activation(
         str(workspace),
         f"--user-data-dir={profile}",
         f"--extensions-dir={extensions}",
-        f"--shared-data-dir={task / 'shared'}",
-        f"--extensions-download-dir={task / 'extension-downloads'}",
-        f"--agent-plugins-dir={task / 'agent-plugins'}",
-        f"--agents-user-data-dir={task / 'agent-data'}",
-        f"--agents-extensions-dir={task / 'agent-extensions'}",
-        f"--crash-reporter-directory={task / 'crash'}",
+        *isolated_storage_arguments(task),
         f"--extensionDevelopmentPath={probe}",
         f"--extensionTestsPath={check}",
         "--disable-updates",
@@ -383,7 +394,7 @@ def check_activation(
     probe_context = nullcontext(None) if trusted else restricted_schema_probe(workspace)
     with probe_context as loopback_control:
         before = _workspace_contents(workspace)
-        status, log = _launch(desktop, flags, task, env)
+        status, log = launch_editor_host(desktop, flags, task, env)
     evidence_file = task / "host-evidence.json"
     evidence: dict[str, object] = (
         json.loads(evidence_file.read_bytes()) if evidence_file.is_file() else {}
