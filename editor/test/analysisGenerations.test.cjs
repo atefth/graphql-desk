@@ -529,6 +529,35 @@ test("retention never deletes a generation with dirty artifacts", async t => {
   assert.ok(fs.existsSync(path.join(first, "complete.json")));
 });
 
+test("retention preserves a generation with an open clean document until a later publication", async t => {
+  const f = fixture(t);
+  assert.equal(await publish(f, files("str"), "analysis-1"), true);
+  const first = f.publisher.current(f.managed)[0];
+  const stub = path.join("graphql_desk_generated", "default.pyi");
+  const openFile = path.join(first.directory, stub);
+  const openBytes = fs.readFileSync(openFile);
+  f.vscode.workspace.textDocuments.push({ uri: f.vscode.Uri.file(openFile), isDirty: false, isClosed: false });
+
+  assert.equal(await publish(f, files("int"), "analysis-2"), true);
+  assert.equal(await publish(f, files("float"), "analysis-3"), true);
+  const third = path.resolve(f.workspace, f.managed.selectedSetting);
+  assert.deepEqual(f.publisher.current(f.managed).map(item => item.manifest.sequence), [3, 2, 1]);
+  assert.deepEqual(fs.readFileSync(openFile), openBytes);
+  assert.deepEqual(fs.readFileSync(path.join(first.directory, "complete.json")), first.manifestBytes);
+  assert.match(fs.readFileSync(path.join(third, stub), "utf8"), /selected: float/);
+  assert.equal(fs.readFileSync(path.join(f.root, "user.txt"), "utf8"), "keep");
+
+  f.vscode.workspace.textDocuments.pop();
+  assert.equal(await publish(f, files("bytes"), "analysis-4"), true);
+  const fourth = path.resolve(f.workspace, f.managed.selectedSetting);
+  assert.equal(fs.existsSync(first.directory), false);
+  assert.equal(f.managed.ownsGeneration(first.directory, first.manifestFingerprint), false);
+  assert.deepEqual(f.publisher.current(f.managed).map(item => item.manifest.sequence), [4, 3]);
+  assert.equal(f.publisher.verification(f.managed).directory, fourth);
+  assert.match(fs.readFileSync(path.join(fourth, stub), "utf8"), /selected: bytes/);
+  assert.equal(fs.readFileSync(path.join(f.root, "user.txt"), "utf8"), "keep");
+});
+
 test("retention preserves a generation containing an unlisted empty directory", async t => {
   const f = fixture(t);
   await publish(f, files("str"), "analysis-1");

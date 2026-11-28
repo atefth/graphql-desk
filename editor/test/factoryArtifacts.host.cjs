@@ -315,6 +315,26 @@ exports.run = async () => {
     assert.ok(results.lifecycle.invalidOperationRepair, JSON.stringify(results.lifecycle.repairedOperationProbe));
     results.lifecycle.unaffectedOperationPreserved = true;
     const documentStubBefore = await fs.readFile(documentStubPath(), "utf8");
+    const pinned = generationModule.generationFiles(vscode, workspace, selectedStubRoot());
+    const pinnedDocument = await vscode.workspace.openTextDocument(vscode.Uri.file(documentStubPath()));
+    await vscode.window.showTextDocument(pinnedDocument, { viewColumn: vscode.ViewColumn.Two, preview: false, preserveFocus: true });
+    assert.equal(pinnedDocument.isDirty, false);
+    const pinnedVersion = pinnedDocument.version;
+    const pinnedText = pinnedDocument.getText();
+    const sequence = directory => Number(/^g-(\d+)-/.exec(path.basename(directory))?.[1]);
+    async function preciseGenerationAfter(previous, integer) {
+      const selected = selectedStubRoot();
+      if (!(sequence(selected) > sequence(previous)) || !trace.some(item => item.stage === "generation.publish.returned" &&
+          item.changed && path.resolve(workspace, item.setting) === selected)) return null;
+      const currentHover = await hover(8, 2);
+      const siblingHover = await hoverAt(otherIdPosition);
+      const errors = new Set(diagnostics().filter(item => item.severity === vscode.DiagnosticSeverity.Error)
+        .map(item => item.range.start.line));
+      const expected = integer ? /selected:\s*(?:Int|int)\b(?!\s*\|)/ : /selected:\s*(?:String|str)\b(?!\s*\|)/;
+      const precise = expected.test(currentHover) && /\b(?:ID|str)\b/.test(siblingHover) && !/Unknown|Any/.test(currentHover + siblingHover);
+      const diagnosed = errors.has(10) === integer && errors.has(11) && !errors.has(15);
+      return selected === selectedStubRoot() && precise && diagnosed ? selected : null;
+    }
     results.lifecycle.unsavedEditBefore = {
       bufferVersion: consumer.version,
       dirty: consumer.isDirty,
@@ -342,6 +362,9 @@ exports.run = async () => {
       documentStub: await fs.readFile(documentStubPath(), "utf8").catch(() => null),
     };
     assert.ok(results.pylance.unsavedOperationRefresh);
+    let editedGeneration;
+    assert.ok(await until(async () => editedGeneration = await preciseGenerationAfter(pinned.directory, true),
+      "a newer generation provides precise Int hover and the expected assignment errors"));
     results.lifecycle.unsavedPythonBufferPreserved = consumer.isDirty && await fs.readFile(consumerUri.fsPath, "utf8").then(text => text === consumerOnDisk);
     assert.ok(results.lifecycle.unsavedPythonBufferPreserved, "The GraphQL edit must remain unsaved and leave the Python file unchanged on disk");
     stubRoot = selectedStubRoot();
@@ -362,6 +385,25 @@ exports.run = async () => {
     restoreSource.replace(consumer.uri, new vscode.Range(consumer.positionAt(0), consumer.positionAt(consumer.getText().length)), originalSource);
     assert.equal(await vscode.workspace.applyEdit(restoreSource), true);
     assert.ok(await until(async () => /String/.test(await hover(8, 2)) && !/None/.test(await hover(8, 2)), "restored operation republishes its original type"));
+    let restoredGeneration;
+    assert.ok(await until(async () => restoredGeneration = await preciseGenerationAfter(editedGeneration, false),
+      "the restored operation has newer precise String typing and rejects bad variables"));
+    assert.notEqual(restoredGeneration, pinned.directory);
+    assert.equal(pinnedDocument.isClosed, false);
+    assert.equal(pinnedDocument.isDirty, false);
+    assert.equal(pinnedDocument.version, pinnedVersion);
+    assert.equal(pinnedDocument.getText(), pinnedText);
+    const retained = pinned.verify();
+    const identities = generation => [generation.identity, generation.manifestIdentity,
+      ...[...generation.files.values()].map(item => item.identity)].map(({ dev, ino }) => [dev, ino]);
+    assert.deepEqual(identities(retained), identities(pinned));
+    assert.deepEqual(retained.manifestBytes, pinned.manifestBytes);
+    results.lifecycle.openRetiredGeneration = { pinned: pinned.manifest.id,
+      edited: path.basename(editedGeneration), restored: path.basename(restoredGeneration), files: retained.files.size };
+    const pinnedTab = vscode.window.tabGroups.all.flatMap(group => group.tabs).find(tab =>
+      tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === pinnedDocument.uri.toString());
+    assert.ok(pinnedTab);
+    assert.equal(await vscode.window.tabGroups.close(pinnedTab, true), true);
     const fragmentUri = vscode.Uri.file(path.join(workspace, "fragments.py"));
     const fragmentSource = "from graphql_desk_generated.default import graphql\ncard = graphql('fragment Card on User { name }')\n";
     const fragmentFinalSource = fragmentSource.replace("{ name }", "{ name id }");
