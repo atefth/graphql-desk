@@ -19,12 +19,16 @@ async function main() {
   const temporary = await fs.mkdtemp(path.join(temporaryRoot, "host-"));
   const workspace = path.join(temporary, "workspace");
   const profile = path.join(temporary, "profile");
+  const shared = path.join(temporary, "shared");
+  const osTemp = path.join(temporary, "os-temp");
   const extensions = path.join(temporary, "extensions");
   const result = path.join(temporary, "result.json");
-  const isolation = [`--user-data-dir=${profile}`, `--extensions-dir=${extensions}`];
+  const isolation = [`--user-data-dir=${profile}`, `--extensions-dir=${extensions}`, `--shared-data-dir=${shared}`];
   try {
     await fs.mkdir(workspace);
     await fs.mkdir(extensions);
+    await fs.mkdir(shared);
+    await fs.mkdir(osTemp);
     await fs.mkdir(path.join(workspace, "custom_stubs", "custom_pkg"), { recursive: true });
     const generated = path.join(workspace, ".graphql-desk", "generations", "g-1", "graphql_desk_generated");
     await fs.mkdir(generated, { recursive: true });
@@ -49,6 +53,7 @@ async function main() {
       "extensions.autoCheckUpdates": false,
       "telemetry.telemetryLevel": "off",
     }, null, 2), { flag: "wx" });
+    Object.assign(process.env, { TEMP: osTemp, TMP: osTemp, TMPDIR: osTemp });
     for (const identifier of ["ms-python.python@2026.10.0", "ms-python.vscode-pylance@2026.4.1"]) {
       await runVSCodeCommand([...isolation, "--install-extension", identifier, "--force"], { version, cachePath });
     }
