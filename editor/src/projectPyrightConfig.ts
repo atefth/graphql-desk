@@ -1703,7 +1703,7 @@ async function createManagedProjectConfig(vscode: ConfigHost, folder: WorkspaceF
       readFileSafe(vscode, workspace, inspected.file).hash === activeConfigHash; }
     catch { return false; }
   };
-  const projectSelectionCurrent = () => saved?.phase === "active" && currentSetting === pythonOwner.current &&
+  const selectionsAgree = () => currentSetting === pythonOwner.current &&
     (pythonSettings.effective() || "") === currentSetting;
   const managed = await createManagedStubPath(vscode, folder, workspaceState, {
     config, baseSetting: MANAGED_PATH, forceOwned: true, stateSuffix,
@@ -1741,10 +1741,12 @@ async function createManagedProjectConfig(vscode: ConfigHost, folder: WorkspaceF
     configurationFile: inspected.file,
     routingSettingsCurrent() { return JSON.stringify(pythonSettings.snapshot()) === expectedPythonSnapshot; },
     checkSettingOwnership(check = () => true) {
-      return managed.checkSettingOwnership(() => configStillEffective() && projectSelectionCurrent() && check());
+      return managed.checkSettingOwnership(() => saved?.phase === "active" && configStillEffective() && selectionsAgree() && check());
     },
     stillOwnsSetting() {
-      return configStillEffective() && managed.stillOwnsSetting() && projectSelectionCurrent();
+      // VS Code can report our own setting change before its update promise resolves.
+      const selecting = saved?.phase === "rotate" && saved.pythonStubPath?.pending === currentSetting;
+      return (saved?.phase === "active" || selecting) && configStillEffective() && managed.stillOwnsSetting() && selectionsAgree();
     },
     ownershipStatus() {
       return { configCurrent: configStillEffective(), managerCurrent: managed.stillOwnsSetting(),
