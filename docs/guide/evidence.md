@@ -25,6 +25,14 @@ The verifier's success message is a scoped result. It is not a new measurement
 for all Python minors or host operating systems. The wheel is built and imported
 as an archive, not installed into a clean consumer environment by this example.
 
+The [clean wheel verifier](getting-started.md#verify-a-clean-wheel-install)
+exercises the installed console command from both a direct wheel and a wheel
+rebuilt from the source archive. Each fresh runtime-only environment verifies
+that interactive setup preserves existing project metadata and source, that an
+unknown field is reported, and that the repaired source produces a result
+stub and runs against a local schema. This also ran locally on Windows 11
+with CPython 3.13.7 and uv 0.13.2.
+
 ## Config routing and owner-record replacement
 
 For [#329](https://github.com/atefth/graphql-desk/issues/329), the initial independent
@@ -163,14 +171,14 @@ checks remain unchanged. This fixture correction does not prove reader safety.
 
 | #81 area | Documentation and runnable evidence | Boundary |
 | --- | --- | --- |
-| Install/setup | [Getting started](getting-started.md), [project-init contract](../implementation/project-init.md), [package tests](../../tests/test_package.py), [init tests](../../tests/test_cli_init.py) | Source checkout workflow; no published package/Marketplace claim or fresh install performed for this documentation task. |
+| Install/setup | [Getting started](getting-started.md), [clean wheel verifier](../../scripts/check_distributions.py), [project-init contract](../implementation/project-init.md), [package tests](../../tests/test_package.py), [init tests](../../tests/test_cli_init.py) | Offline direct- and rebuilt-wheel installs cover the CLI and a local project. Marketplace and release acceptance remain separate. |
 | Same-source typing/client/errors | [Worked original source](../../examples/typed_client/authoring/operations.py), verifier, [client fixtures](../../tests/test_client_bindings.py) | Local core and gql execution; broader bindings cover mutations/subscriptions/cancellation. No network-transport or arbitrary-client inference promise. |
 | Fragment helpers | [Typing guide](typing-and-fragments.md), verifier, [reader fixtures](../../tests/test_fragment_helpers.py), [tuple helper fixtures](../../tests/test_testing_helpers.py) | Runtime identity and precise saved-reader path demonstrated. Live SDK tuple overlays and conservative abstract/raw-input cases use their own fixtures; this example does not create an automatic mypy overlay. |
 | Retained/omitted persisted builds | [Release guide](persisted-and-releases.md), [ID-only app](../../examples/typed_client/app.py), verifier, [wheel tests](../../tests/test_release_artifacts.py), [manifest tests](../../tests/test_persisted_manifest.py) | Real local wheel and isolated archive import; no universal APQ protocol, server registration or complete distribution matrix. |
 | Config/CLI/doctor | [Command guide](configuration-and-cli.md), [CLI tests](../../tests/test_cli.py), [captured doctor tests](../../tests/test_doctor_worker.py), [doctor contract](../implementation/doctor.md) | Standalone doctor stays degraded. Active editor/checker/publication health comes only from the live host; complete native doctor acceptance is separate. |
 | Internal exports | [API guide](api-and-compatibility.md), [full internal reference](../implementation/internal-api.md), [internal fixtures](../../tests/test_internal.py) | Advanced surface without a stability promise; explicit loads/subscriptions own their side effects. Optional cache utilities remain unsupported. |
 | Diagnostics and scan | [Command guide](configuration-and-cli.md), [scan acceptance fixture](../../tests/fixtures/scan_acceptance/README.md), [scan tests](../../tests/test_scan_acceptance.py) | Experimental insights and bounded static discovery are not complete project/runtime analysis or upstream output conformance. |
-| Maturity/platform/migration | [Compatibility guide](api-and-compatibility.md), [support contract](../contracts/support-performance-and-evidence.md), [CI workflow](../../.github/workflows/ci.yml) | Planned release platforms, performance budgets, clean installs and complete native lifecycle need their own evidence. |
+| Maturity/platform/migration | [Compatibility guide](api-and-compatibility.md), [support contract](../contracts/support-performance-and-evidence.md), [CI workflow](../../.github/workflows/ci.yml) | The scoped clean-wheel replay supports installation acceptance. Release platforms, performance budgets and complete native lifecycle need their own evidence. |
 
 Useful focused replays in the locked environment:
 
