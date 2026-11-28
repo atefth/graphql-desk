@@ -2,7 +2,9 @@
 
 import json
 import os
+import platform
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -20,6 +22,67 @@ CONFIG = (
     '[tool.graphql-desk]\nschema="schema.graphql"\n'
     'schema_output="graphql_desk_generated/default.pyi"\n'
 )
+PYLANCE_TOOLS = {
+    "ms-python.python": ("2026.10.0", "ms-python.python-2026.10.0-win32-x64"),
+    "ms-python.vscode-pylance": ("2026.4.1", "ms-python.vscode-pylance-2026.4.1"),
+    "ms-python.debugpy": ("2026.6.0", "ms-python.debugpy-2026.6.0-win32-x64"),
+    "ms-python.vscode-python-envs": (
+        "1.40.0",
+        "ms-python.vscode-python-envs-1.40.0-win32-x64",
+    ),
+}
+PYLANCE_SOURCE = (
+    "from graphql_desk import TypedDocument\n"
+    "from graphql_desk_generated.default import graphql\n"
+    "from typing import TypeVar\n"
+    "R = TypeVar('R')\nV = TypeVar('V')\n\n"
+    "def execute(document: TypedDocument[R, V], variables: V) -> R: ...\n\n"
+    "doc = graphql('query Pick($limit: Int!) { selected count(limit: $limit) }')\n"
+    "result = execute(doc, {'limit': 1})\n"
+    "selected = result['selected']\n"
+    "needs_str: str = selected\n"
+    "wrong = execute(doc, {'limit': 'bad'})\n"
+)
+
+
+def prepare_pylance_tools(
+    repository: Path, cache: Path, task: Path
+) -> dict[str, dict[str, str]]:
+    """Copy the explicit tool pins into a fresh profile, never into the VSIX."""
+    if sys.platform != "win32" or platform.machine().lower() not in {"amd64", "x86_64"}:
+        raise ValueError(
+            "Installed Pylance verification supports native Windows x64 only"
+        )
+    check_repository_path(repository, cache)
+    sources: list[tuple[str, str, str, Path]] = []
+    for name, (version, directory) in PYLANCE_TOOLS.items():
+        source = cache / directory
+        manifest_path = source / "package.json"
+        check_repository_path(cache, manifest_path)
+        manifest = json.loads(manifest_path.read_bytes())
+        if (
+            f"{manifest['publisher']}.{manifest['name']}" != name
+            or manifest["version"] != version
+            or not set(
+                manifest.get("extensionPack", [])
+                + manifest.get("extensionDependencies", [])
+            )
+            <= PYLANCE_TOOLS.keys()
+        ):
+            raise ValueError(
+                f"Provision the exact pinned Pylance tool: {name}@{version}"
+            )
+        for parent, directories, files in os.walk(source, followlinks=False):
+            for child in directories + files:
+                check_repository_path(source, Path(parent) / child)
+        sources.append((name, version, directory, source))
+    result: dict[str, dict[str, str]] = {}
+    for name, version, directory, source in sources:
+        target = task / "extensions" / directory
+        check_repository_path(task, target)
+        shutil.copytree(source, target)
+        result[name] = {"version": version, "directory": str(target)}
+    return result
 
 
 def _check_ipc_paths(profile: Path, temporary: Path) -> None:
@@ -84,8 +147,24 @@ def _workspace_contents(root: Path) -> dict[Path, bytes | None]:
     return entries
 
 
-def _launch(
-    desktop: Path, flags: list[str], task: Path, env: dict[str, str]
+def isolated_storage_arguments(task: Path) -> list[str]:
+    return [
+        f"--shared-data-dir={task / 'shared'}",
+        f"--extensions-download-dir={task / 'extension-downloads'}",
+        f"--agent-plugins-dir={task / 'agent-plugins'}",
+        f"--agents-user-data-dir={task / 'agent-data'}",
+        f"--agents-extensions-dir={task / 'agent-extensions'}",
+        f"--crash-reporter-directory={task / 'crash'}",
+    ]
+
+
+def launch_editor_host(
+    desktop: Path,
+    flags: list[str],
+    task: Path,
+    env: dict[str, str],
+    *,
+    timeout: int = 90,
 ) -> tuple[int, str]:
     creation_flags = 0
     if sys.platform == "win32":
@@ -102,7 +181,7 @@ def _launch(
             creationflags=creation_flags,
         )
         try:
-            status = process.wait(timeout=90)
+            status = process.wait(timeout=timeout)
         except BaseException:
             if process.poll() is None:
                 if sys.platform == "win32":
@@ -129,16 +208,51 @@ def check_activation(
     version: str,
     *,
     trusted: bool,
+    pylance_tools: dict[str, dict[str, str]] | None = None,
 ) -> None:
+    if pylance_tools and not trusted:
+        raise ValueError("Installed Pylance requires its separate trusted profile")
     workspace = task / "workspace"
     (workspace / ".vscode").mkdir(parents=True)
-    (workspace / "main.py").write_bytes(SOURCE.encode())
-    (workspace / "schema.graphql").write_bytes(SCHEMA.encode())
-    (workspace / "pyproject.toml").write_bytes(CONFIG.encode())
-    (workspace / ".vscode/settings.json").write_bytes(
-        json.dumps(
-            {"graphqlDesk.pythonPath": str(python), "files.autoSave": "off"}
+    (workspace / "main.py").write_bytes(
+        (PYLANCE_SOURCE if pylance_tools else SOURCE).encode()
+    )
+    (workspace / "schema.graphql").write_bytes(
+        (
+            "type Query { selected: String! count(limit: Int!): Int! }\n"
+            if pylance_tools
+            else SCHEMA
         ).encode()
+    )
+    (workspace / "pyproject.toml").write_bytes(CONFIG.encode())
+    settings: dict[str, object] = {
+        "graphqlDesk.pythonPath": str(python),
+        "files.autoSave": "off",
+    }
+    if pylance_tools:
+        (workspace / "custom-stubs").mkdir()
+        (workspace / "custom-stubs/neighbor.txt").write_bytes(b"preserve\n")
+        (workspace / "pyrightconfig.json").write_bytes(
+            json.dumps(
+                {
+                    "stubPath": "custom-stubs",
+                    "typeCheckingMode": "strict",
+                    "include": ["main.py"],
+                },
+                indent=2,
+            ).encode()
+        )
+        settings.update(
+            {
+                "python.defaultInterpreterPath": str(python),
+                "python.analysis.stubPath": "custom-stubs",
+                "python.analysis.typeCheckingMode": "strict",
+                "python.analysis.aiHoverSummaries": False,
+                "python.experiments.enabled": False,
+            }
+        )
+    (workspace / ".vscode/settings.json").write_bytes(
+        json.dumps(settings, indent=2 if pylance_tools else None).encode()
     )
     before = _workspace_contents(workspace)
     profile = task / "profile"
@@ -157,7 +271,9 @@ def check_activation(
     settings_path.write_bytes(json.dumps(settings).encode())
 
     extensions = task / "extensions"
-    (product_manifest,) = extensions.glob("*/package.json")
+    (product_manifest,) = extensions.glob(
+        "graphql-desk.graphql-desk-editor-*/package.json"
+    )
     check_repository_path(task, product_manifest)
     product = json.loads(product_manifest.read_bytes())
     probe = task / "probe"
@@ -172,7 +288,9 @@ def check_activation(
             }
         ).encode()
     )
-    check = probe / "installedArtifacts.host.cjs"
+    check = probe / (
+        "installedPylance.host.cjs" if pylance_tools else "installedArtifacts.host.cjs"
+    )
     source_path = repository / "editor/test" / check.name
     check_repository_path(repository, source_path)
     check.write_bytes(source_path.read_bytes())
@@ -188,6 +306,7 @@ def check_activation(
                 "tmp": env["TEMP"],
                 "trusted": trusted,
                 "vscode": version,
+                "pylanceTools": pylance_tools,
             }
         ).encode()
     )
@@ -196,12 +315,7 @@ def check_activation(
         str(workspace),
         f"--user-data-dir={profile}",
         f"--extensions-dir={extensions}",
-        f"--shared-data-dir={task / 'shared'}",
-        f"--extensions-download-dir={task / 'extension-downloads'}",
-        f"--agent-plugins-dir={task / 'agent-plugins'}",
-        f"--agents-user-data-dir={task / 'agent-data'}",
-        f"--agents-extensions-dir={task / 'agent-extensions'}",
-        f"--crash-reporter-directory={task / 'crash'}",
+        *isolated_storage_arguments(task),
         f"--extensionDevelopmentPath={probe}",
         f"--extensionTestsPath={check}",
         "--disable-updates",
@@ -218,7 +332,7 @@ def check_activation(
     ]
     if trusted:
         flags.append("--disable-workspace-trust")
-    status, log = _launch(desktop, flags, task, env)
+    status, log = launch_editor_host(desktop, flags, task, env)
     evidence_file = task / "host-evidence.json"
     evidence: dict[str, object] = (
         json.loads(evidence_file.read_bytes()) if evidence_file.is_file() else {}
@@ -232,8 +346,26 @@ def check_activation(
     ) or re.search(r"Creating shared storage database at (?!':memory:')", log):
         raise ValueError("Editor host opened persistent shared storage")
     after = _workspace_contents(workspace)
-    if any(after.get(path) != value for path, value in before.items()):
+    owned_config: set[Path] = (
+        {Path("pyrightconfig.json"), Path(".vscode/settings.json")}
+        if pylance_tools
+        else set()
+    )
+    if any(
+        after.get(path) != value
+        for path, value in before.items()
+        if path not in owned_config
+    ):
         raise ValueError("Editor host changed a fixture source file or setting")
+    for path in owned_config:
+        original = before[path]
+        restored = after.get(path)
+        if (
+            original is None
+            or restored is None
+            or json.loads(restored) != json.loads(original)
+        ):
+            raise ValueError("Installed Pylance did not restore its config settings")
     if not trusted and after != before:
         raise ValueError("Restricted editor host created workspace files")
     print(json.dumps(evidence), flush=True)

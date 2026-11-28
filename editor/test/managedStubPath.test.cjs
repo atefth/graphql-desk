@@ -638,6 +638,10 @@ test("reuses a workspace-local custom stubPath and refuses external or dirty set
   local.values["analysis.stubPath"] = "other-stubs";
   assert.equal(reused.customSettingCurrent(), false);
   assert.equal(local.updates.length, 0);
+  local.values["analysis.stubPath"] = "typings";
+  assert.equal(reused.customSettingCurrent(), true);
+  await reused.releaseForRouting();
+  assert.equal(reused.customSettingCurrent(), false, "a revoked handle cannot vouch for a user setting");
   reused.cleanup();
 
   const external = await fixture(t, path.join(os.tmpdir(), "custom-stubs"));
@@ -650,6 +654,16 @@ test("reuses a workspace-local custom stubPath and refuses external or dirty set
   await assert.rejects(fs.stat(path.join(dirty.workspace, ".graphql-desk")), { code: "ENOENT" });
 });
 
+test("a formerly owned explicit path never becomes a user-controlled route after revocation", async t => {
+  const f = await fixture(t, "custom-stubs");
+  const managed = await createManagedStubPath(f.vscode, f.folder, f.workspaceState, { forceOwned: true });
+  assert.equal(managed.ownsSetting, true);
+  await managed.revokeForRouting();
+  assert.equal(managed.ownsSetting, false);
+  assert.equal(managed.customSettingCurrent(), false);
+  managed.cleanup();
+});
+
 test("preserves an explicitly blank stubPath and uses Pylance's default typings directory", async t => {
   const f = await fixture(t, "");
   const managed = await createManagedStubPath(f.vscode, f.folder);
@@ -657,4 +671,5 @@ test("preserves an explicitly blank stubPath and uses Pylance's default typings 
   assert.equal(managed.customSettingCurrent(), true);
   assert.equal(f.updates.length, 0);
   managed.cleanup();
+  assert.equal(managed.customSettingCurrent(), false);
 });

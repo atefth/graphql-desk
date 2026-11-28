@@ -30,10 +30,10 @@ def _connect(address: IPv4Address) -> None:
 def _observe() -> None:
     address = _public_address(socket.gethostbyname(REGISTRY))
     _connect(address)
-    if sys.platform == "darwin":
-        print(address)
-    else:
+    if sys.platform == "linux":
         print(os.readlink(NET_NAMESPACE), address)
+    else:
+        print(address)
 
 
 def _require_blocked(address: IPv4Address, expected_errors: tuple[int, ...]) -> None:

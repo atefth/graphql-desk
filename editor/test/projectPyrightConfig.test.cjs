@@ -1025,7 +1025,7 @@ test("owner replacement requires an explicit lifecycle guard before setup", asyn
   assert.deepEqual(fs.readdirSync(f.root), ["pyrightconfig.json"]);
 });
 
-function activateConfigExtension(t, f, state) {
+function activateConfigExtension(t, f, state, { realPublisher = false } = {}) {
   const Module = require("node:module");
   const filename = require.resolve("../src/extension");
   const cached = require.cache[filename];
@@ -1063,7 +1063,7 @@ function activateConfigExtension(t, f, state) {
       if (request === "./languageFeatures") return { registerLanguageFeatures: provider };
       if (request === "./highlighting") return { registerHighlighting: provider };
       if (request === "./renameLanguageClient") return { createRenameLanguageClient: () => ({ start: async () => {}, stop: async () => {} }) };
-      if (request === "./analysisGenerations") return { createAnalysisGenerations: () => ({ current: () => [], publish: async () => false }) };
+      if (request === "./analysisGenerations" && !realPublisher) return { createAnalysisGenerations: () => ({ current: () => [], publish: async () => false }) };
     }
     return load.call(this, request, ...args);
   });
@@ -1130,6 +1130,29 @@ test("actual extension disposal during an owner wait rejects unfinished setup", 
   assert.equal(state.get(stateKey(f.root)), undefined);
   assert.equal(fs.existsSync(stage), false);
   assert.equal(extension.lines.some(line => line.includes("phase or Python settings changed")), true);
+});
+
+test("deactivation drains a project generation whose Python setting just changed", async t => {
+  const original = '{"stubPath":"project-user-stubs"}';
+  const f = fixture(t, { json: original });
+  const state = stateStore();
+  let entered, resume;
+  const changing = new Promise(resolve => { entered = resolve; });
+  const blocked = new Promise(resolve => { resume = resolve; });
+  f.onPythonSettingChange(async value => {
+    if (!value?.includes("/generations/")) return;
+    entered();
+    await blocked;
+  });
+  const extension = activateConfigExtension(t, f, state, { realPublisher: true });
+  await changing;
+  const stopping = extension.deactivate();
+  resume();
+  await stopping;
+  assert.equal(extension.lines.some(line => line.includes("failed:")), false, extension.lines.join("\n"));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, "pyrightconfig.json"))).stubPath, "project-user-stubs");
+  assert.equal(f.pythonStubPath, undefined);
+  assert.equal(state.get(stateKey(f.root)), undefined);
 });
 
 test("config replacement retries a transient Windows lock without changing write ownership", async t => {
@@ -1552,6 +1575,126 @@ test("restart recovers durable config ownership and removes only verified genera
   assert.deepEqual(restored.extraPaths, ["vendor"]);
   assert.equal(f.pythonStubPath, "python-custom-stubs");
   assert.equal(fs.existsSync(path.join(f.root, ...MANAGED_PATH.split("/"), "project-config-owner.json")), false);
+});
+
+for (const boundary of ["verify", "finish"]) test(`restoring the prior Python setting during native ${boundary} reacquires the interrupted generation`, async t => {
+  const f = fixture(t, { json: '{"extraPaths":["vendor"]}', standaloneAliases: true });
+  const state = stateStore();
+  const acquire = () => createManagedProjectConfig(f.vscode, f.folder, state, f.worker);
+  const first = await acquire();
+  const publisher = createAnalysisGenerations(f.vscode, f.root, first.root);
+  const groups = text => new Map([["generated", [{ relative_path: "generated/default.pyi", text }]]]);
+  assert.equal(await publisher.publish(groups("selected: str\n"), "first", () => true, first,
+    "a".repeat(64), "b".repeat(64), []), true);
+  const previous = f.pythonStubPath;
+  const config = f.vscode.workspace.getConfiguration("python", f.folder.uri);
+  f.configFile.onRequest(async action => {
+    if (action === boundary) await config.update("analysis.stubPath", "custom_stubs", 2);
+  });
+  await assert.rejects(publisher.publish(groups("selected: str | None\n"), "second", () => true, first,
+    "c".repeat(64), "d".repeat(64), []), /stubPath changed outside|stub settings changed/);
+  assert.equal(f.pythonStubPath, "custom_stubs");
+  f.configFile.onRequest(() => {});
+  await config.update("analysis.stubPath", previous, 2);
+  const selected = state.get(stateKey(f.root)).pythonStubPath.pending;
+  const nativeSelection = () => JSON.parse(fs.readFileSync(path.join(f.root, "pyrightconfig.json"), "utf8")).stubPath;
+  assert.notEqual(selected, previous);
+  assert.equal(nativeSelection(), boundary === "finish" ? selected : previous);
+  assert.equal(state.get(stateKey(f.root)).phase, "rotate");
+  assert.equal(first.stillOwnsSetting(), false);
+  assert.equal(await first.checkSettingOwnership(), false);
+
+  const artifact = path.join(f.root, selected, "generated/default.pyi");
+  const original = fs.readFileSync(artifact);
+  const pendingState = state.snapshot();
+  fs.appendFileSync(artifact, "# independently edited\n");
+  await assert.rejects(acquire(), /Generation artifact changed/);
+  assert.deepEqual(state.snapshot(), pendingState);
+  assert.equal(f.pythonStubPath, previous);
+  assert.equal(nativeSelection(), boundary === "finish" ? selected : previous);
+  fs.writeFileSync(artifact, original);
+
+  const roots = new Map([[f.root, Promise.resolve(first)]]);
+  await reconfigureWorkspaceRoots({ roots, folders: [f.folder], create: acquire,
+    routeCurrent: async (folder, current) => (await inspectProjectConfigRoute(f.vscode, folder, f.worker)).file === current.configurationFile,
+    retire: () => assert.fail("A verified rotation on the same route recovers in place") });
+  const recovered = await roots.get(f.root);
+  assert.notEqual(recovered, first);
+  assert.equal(await recovered.checkSettingOwnership(), true);
+  assert.equal(f.pythonStubPath, selected);
+  assert.equal(state.get(stateKey(f.root)).phase, "active");
+  assert.match(fs.readFileSync(artifact, "utf8"), /selected: str \| None/);
+  await recovered.release();
+  recovered.cleanup();
+  first.cleanup();
+});
+
+test("a higher-priority config appearing during TOML rotation preserves both files and the previous selection", async t => {
+  const f = fixture(t, { toml: '[tool.pyright]\nstubPath = "custom-stubs"\n' });
+  const notifications = [];
+  const managed = await createManagedProjectConfig(f.vscode, f.folder, stateStore(), f.worker, {
+    onOwnership: (file, value) => notifications.push([file, value]),
+  });
+  const toml = path.join(f.root, "pyproject.toml");
+  const json = path.join(f.root, "pyrightconfig.json");
+  const original = fs.readFileSync(toml, "utf8");
+  const preexisting = '{"stubPath":"user-override"}';
+  f.configFile.onRequest(action => { if (action === "verify") fs.writeFileSync(json, preexisting); });
+  const publisher = createAnalysisGenerations(f.vscode, f.root, managed.root);
+  const groups = new Map([["generated", [{ relative_path: "generated/default.pyi", text: "selected: str\n" }]]]);
+  await assert.rejects(publisher.publish(groups, "pick", () => true, managed, "a".repeat(64), "b".repeat(64), []),
+    /stale|routing|changed/i);
+  assert.equal(fs.readFileSync(toml, "utf8"), original);
+  assert.equal(fs.readFileSync(json, "utf8"), preexisting);
+  assert.equal(f.pythonStubPath, MANAGED_PATH);
+  assert.deepEqual(notifications, [[toml, MANAGED_PATH]]);
+  managed.cleanup();
+});
+
+test("real worker checks the verified TOML rotation before the Python setting and journal settle", async t => {
+  const f = fixture(t, { toml: '[tool.graphql-desk]\nschema="schema.graphql"\nschema_output="graphql_desk_generated/default.pyi"\n[tool.pyright]\nstubPath="custom-stubs"\n' });
+  const source = path.join(f.root, "consumer.py");
+  fs.writeFileSync(source, 'from graphql_desk import gql\nquery = gql("query Pick { selected }")\n');
+  fs.writeFileSync(path.join(f.root, "schema.graphql"), "type Query { selected: String! }");
+  const python = process.env.GRAPHQL_DESK_PYTHON ?? path.join(path.resolve(__dirname, "../.."), ".venv",
+    process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
+  const worker = createAnalysisWorker({ python, workspace: f.root, isTrusted: () => true });
+  t.after(() => worker.dispose());
+  let selection;
+  const managed = await createManagedProjectConfig(f.vscode, f.folder, stateStore(), f.worker, {
+    onOwnership: (file, value, previous, present) => {
+      selection = file && { managed_pyright_config_path: "pyproject.toml", managed_pyright_stub_path: value,
+        managed_pyright_previous_stub_path: previous, managed_pyright_previous_stub_path_present: present };
+    },
+  });
+  const request = { workspace: f.root, candidates: [source], documents: [], buffers: [], editor_fallback: null, remote_revisions: [] };
+  const prepared = await worker.request({ op: "prepare", ...request, ...selection });
+  assert.equal(prepared.local_schemas.length, 1);
+  const snapshot = { ...request, id: prepared.id, schema_buffers: [] };
+  await worker.request({ op: "analyze", ...snapshot, ...selection });
+  const checks = [];
+  f.configFile.onRequest(async action => {
+    if (action !== "finish") return;
+    assert.equal(f.pythonStubPath, MANAGED_PATH, "The mirrored setting still selects the previous generation");
+    checks.push((await worker.request({ op: "current", ...snapshot, ...selection })).current);
+  });
+  const publisher = createAnalysisGenerations(f.vscode, f.root, managed.root);
+  const groups = new Map([["generated", [{ relative_path: "generated/default.pyi", text: "selected: str\n" }]]]);
+  assert.equal(await publisher.publish(groups, "pick", () => true, managed, "a".repeat(64), "b".repeat(64), []), true);
+  assert.deepEqual(checks, [true], "Publishing the owned stub path preserves the unchanged analysis");
+  fs.writeFileSync(path.join(f.root, "schema.graphql"), "type Query { selected: String }");
+  assert.equal((await worker.request({ op: "current", ...snapshot, ...selection })).current, false);
+  f.configFile.onRequest(action => {
+    if (action === "finish") {
+      assert.match(selection.managed_pyright_stub_path, /\/g-2-/);
+      throw new Error("interrupted config finalization");
+    }
+  });
+  groups.get("generated")[0].text = "selected: str | None\n";
+  await assert.rejects(publisher.publish(groups, "pick-nullable", () => true, managed, "c".repeat(64), "d".repeat(64), []),
+    /interrupted config finalization/);
+  assert.equal(selection, null, "An unfinished transaction withdraws its read-only normalization");
+  managed.cleanup();
 });
 
 test("real worker accepts rollback from the first generation to the managed base", async t => {

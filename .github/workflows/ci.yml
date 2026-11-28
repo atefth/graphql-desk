@@ -148,15 +148,27 @@ jobs:
           uv pip install --python .venv --reinstall --require-hashes --no-deps -r runtime-requirements.txt
       - if: matrix.os != 'macos-15'
         run: uv run python scripts/check_distributions.py
-      - if: matrix.os == 'macos-15'
+      - if: matrix.os == 'macos-15' || matrix.os == 'windows-2025'
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
-      - if: matrix.os == 'macos-15'
+      - if: matrix.os == 'macos-15' || matrix.os == 'windows-2025'
         env:
           NPM_CONFIG_CACHE: ${{ github.workspace }}/.tmp/vsix-npm-cache
         run: npm ci --ignore-scripts
         working-directory: editor
+      - name: Verify installed packages with a network-blocked Windows Server account
+        if: matrix.os == 'windows-2025'
+        env:
+          NPM_CONFIG_CACHE: ${{ github.workspace }}/.tmp/vsix-npm-cache
+        run: |
+          $first = node editor/test/provision-vscode.cjs 1.141.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $second = node editor/test/provision-vscode.cjs 1.142.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .venv/Scripts/python.exe -B -m scripts.check_vsix --provision-only
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/check_windows_offline.ps1 -Code141 $first -Code142 $second
       - name: Verify installed editor activation on macOS
         if: matrix.os == 'macos-15'
         env:
@@ -334,6 +346,8 @@ jobs:
             suite: factoryArtifacts
           - version: "1.142.0"
             suite: malformedRecovery
+          - version: "1.142.0"
+            suite: workspaceRemoval
           - version: "1.141.0"
             suite: lifecycle
           - version: "1.142.0"
