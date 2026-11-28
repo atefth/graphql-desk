@@ -5,7 +5,7 @@ import type { Node as JsonNode, ParseError, JSONPath } from "jsonc-parser";
 const { randomUUID, createHash }: typeof import("node:crypto") = require("node:crypto");
 const { TextDecoder }: typeof import("node:util") = require("node:util");
 const { parse, parseTree, modify, applyEdits }: typeof import("jsonc-parser") = require("jsonc-parser");
-const { generationFiles, MAX_GENERATION_MANIFEST_BYTES }: typeof import("./analysisGenerations") = require("./analysisGenerations");
+const { generationFiles, GENERATIONS_TO_KEEP, MAX_GENERATION_MANIFEST_BYTES }: typeof import("./analysisGenerations") = require("./analysisGenerations");
 const { createManagedStubPath, managedStateKeys, isManagedGeneration, updateManagedState }: typeof import("./managedStubPath") = require("./managedStubPath");
 
 type ConfigHost = Pick<typeof import("vscode"), "workspace" | "Uri" | "window" | "ConfigurationTarget" | "WorkspaceEdit" | "Range" | "Position">;
@@ -1372,7 +1372,7 @@ async function createManagedProjectConfig(vscode: ConfigHost, folder: WorkspaceF
       };
       const registered = () => workspaceState?.get?.<Record<string, string>>(generationKeys.generationStateKey);
       const siblings = new Map<string, { sibling: string; identity: fs.BigIntStats; manifest: string; snapshot: FileSnapshot; fingerprint: string }>();
-      let remaining = MAX_GENERATION_MANIFEST_BYTES;
+      let remaining = GENERATIONS_TO_KEEP * MAX_GENERATION_MANIFEST_BYTES;
       scan(generations, MAX_OWNER_DIRECTORY_ENTRIES, name => {
         if (name === proof.manifest.id) return true;
         const fingerprint = registered()?.[name];
@@ -1380,7 +1380,7 @@ async function createManagedProjectConfig(vscode: ConfigHost, folder: WorkspaceF
         const sibling = path.join(generations, name);
         const identity = safeIdentity(sibling, true, true);
         const manifest = path.join(sibling, "complete.json");
-        const snapshot = readFileSnapshot(workspace, manifest, remaining);
+        const snapshot = readFileSnapshot(workspace, manifest, Math.min(remaining, MAX_GENERATION_MANIFEST_BYTES));
         if (snapshot.hash !== fingerprint) return false;
         remaining -= Number(snapshot.identity.size);
         siblings.set(name, { sibling, identity, manifest, snapshot, fingerprint });
