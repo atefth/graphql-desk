@@ -318,7 +318,9 @@ def _render_operation_types(
             ):
                 start = f"class {class_name}("
                 end = f"{ending}): ..."
-                import_bytes = 0 if imports_pool else len(_editor_types.module_import)
+                import_bytes = (
+                    0 if imports_pool else len(_editor_types.module_import.encode())
+                )
                 reference_budget = (
                     len(declaration.encode())
                     - len(start.encode())

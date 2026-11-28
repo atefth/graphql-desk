@@ -20,6 +20,7 @@ from graphql_desk.fragments import (
     index_fragments,
 )
 from graphql_desk.operation_types import (
+    EditorTypedDicts,
     render_indexed_fragment_reader_types,
     render_indexed_fragment_types,
     render_indexed_operation_types,
@@ -53,6 +54,60 @@ _SOURCE = """
 
 
 class OperationTypesTests(unittest.TestCase):
+    def test_shared_leaf_admission_counts_utf8_owner_import_bytes(self) -> None:
+        schema = build_schema("type Query { greeting: String! }")
+        sources = tuple(
+            ModuleSnapshot(
+                "p",
+                name,
+                f"file:///{name}.py",
+                1,
+                "from graphql_desk import gql\n"
+                f"q=gql('query {name} {{ a:greeting b:greeting c:greeting }}')",
+            )
+            for name in ("first", "second")
+        )
+        local = (
+            "OwnerResult = TypedDict('OwnerResult', {\n"
+            "    'a': 'String',\n    'b': 'String',\n    'c': 'String',\n})"
+        )
+        shared = "class OwnerResult(_gd_leaves.Leaf0): ..."
+        available = len(local) - len(shared) - len("from .. import  as _gd_leaves\n")
+        exact = "é" + "x" * (available - 2)
+        for schema_name, admitted in ((exact, True), (exact + "x", False)):
+            with self.subTest(admitted=admitted):
+                context = SchemaContext(schema_name, schema, "v1")
+                index = index_fragments(
+                    resolve_project(sources), schemas={("p", None): context}
+                )
+                self.assertEqual(index.diagnostics, ())
+                first, second = index.documents
+                pool = EditorTypedDicts(schema_name, "", 1024)
+
+                def render(document: IndexedDocument) -> str:
+                    return render_indexed_operation_types(
+                        context,
+                        document,
+                        name="Owner",
+                        _shared_schema=True,
+                        _share_result_shapes=True,
+                        _editor_types=pool,
+                    )
+
+                before = render(first)
+                self.assertIn(local, before)
+                actual = render(second)
+                expected = (
+                    before.replace(
+                        "\n\nOwnerVariables",
+                        "\n" + pool.module_import + "\nOwnerVariables",
+                    ).replace(local, shared)
+                    if admitted
+                    else before
+                )
+                self.assertEqual(actual, expected)
+                self.assertEqual(len(actual.encode()), len(before.encode()))
+
     def test_static_registry_unmasks_only_supplied_fragments(self) -> None:
         context = SchemaContext(
             "main",
