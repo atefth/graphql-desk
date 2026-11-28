@@ -15,6 +15,8 @@ type Operation = { owner: DocumentIdentity; selector: string | null; operation_n
   mapping_dependencies: "unknown" | ModuleIdentity[]; schema_dependencies: "unknown" | CoordinateDependency[];
   config_dependencies: "unknown" | ConfigDependency[] };
 type OperationManifest = { project: string; generated_package: string; operations: Operation[] }[];
+type PackedOperationManifest = { project: string; generated_package: string; operations: PackedOperationRows }[];
+type StoredOperations = { format: number; value: OperationManifest | PackedOperationManifest; fingerprint: string };
 type FileDigest = { path: string; sha256: string };
 type StagingMarker = { owner: string; format: number; id: string; sequence: number; token: string; files: FileDigest[] };
 type GenerationManifest = { owner: string; format: number; id: string; sequence: number; analysisId?: unknown;
@@ -22,6 +24,7 @@ type GenerationManifest = { owner: string; format: number; id: string; sequence:
   operationManifest: OperationManifest };
 type ReadArtifact = { file: string; bytes: Buffer; identity: fs.Stats };
 type ReadGeneration = { directory: string; manifest: GenerationManifest; manifestFingerprint: string;
+  operationFingerprint: string;
   files: Map<string, ReadArtifact>; directories: Map<string, fs.Stats>; manifestBytes: Buffer;
   manifestIdentity: fs.Stats; identity: fs.Stats; verify(): ReadGeneration };
 type StagingRecord = { fingerprint?: string; markerTemporary?: string };
@@ -44,12 +47,14 @@ declare const Number: Omit<NumberConstructor, "isSafeInteger"> & { (value?: unkn
 
 import fs = require("node:fs");
 import path = require("node:path");
+import { MAX_PROVENANCE_REFERENCES, packOperationRows, unpackOperationRows, type PackedOperationRows } from "./operationProvenance";
 const { createHash, randomUUID }: typeof import("node:crypto") = require("node:crypto");
 const { createOwnedAnalysisArtifacts, renderOwnedAnalysisArtifact }: typeof import("./ownedAnalysisArtifacts") = require("./ownedAnalysisArtifacts");
 
 const MANIFEST = "complete.json";
 const STAGING_SUFFIX = ".staging.json";
 const FORMAT = 2;
+const COMPACT_FORMAT = 3;
 const STAGING_FORMAT = 1;
 const MAX_FILES = 4096;
 const MAX_FILE_BYTES = 1024 * 1024;
@@ -57,6 +62,7 @@ const MAX_TOTAL_BYTES = 32 * 1024 * 1024;
 const MAX_OPERATIONS = 8192;
 const MAX_OPERATION_MANIFEST_BYTES = 16 * 1024 * 1024;
 const MAX_GENERATION_MANIFEST_BYTES = 18 * 1024 * 1024;
+const GENERATIONS_TO_KEEP = 2;
 const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const normalized = (value: string) => process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
 const inside = (root: string, value: string) => {
@@ -113,7 +119,7 @@ const validExports = (items: unknown): items is SourceExport[] => Array.isArray(
   item.relative_path.split("/").every(part => part && part !== "." && part !== "..") && validIdentifier(item.symbol) && validIdentifier(item.alias));
 const validIdentities = (items: unknown): items is DocumentIdentity[] | null => items === null || Array.isArray(items) && items.length <= 8192 && items.every(validIdentity);
 
-function validOperationManifest(value: unknown): value is OperationManifest {
+function validOperationManifestShape(value: unknown): value is OperationManifest {
   if (!Array.isArray(value) || value.length > MAX_FILES) return false;
   const owners = new Set<string>();
   const projects = new Set<string>();
@@ -155,8 +161,72 @@ function validOperationManifest(value: unknown): value is OperationManifest {
       owners.add(ownerKey);
     }
   }
-  try { return Buffer.byteLength(JSON.stringify(value), "utf8") <= MAX_OPERATION_MANIFEST_BYTES; }
-  catch { return false; }
+  return true;
+}
+
+// Bound the legacy spelling without serializing repeated, potentially large shared identity objects.
+function legacyOperationsFit(value: OperationManifest) {
+  const measured = new WeakMap<object, number>();
+  const bytes = (item: unknown): number => {
+    if (item === null || typeof item !== "object") {
+      const encoded = JSON.stringify(item);
+      return encoded === undefined ? Infinity : Buffer.byteLength(encoded, "utf8");
+    }
+    const previous = measured.get(item);
+    if (previous !== undefined) return previous;
+    let size = 2;
+    if (Array.isArray(item)) {
+      size += Math.max(0, item.length - 1);
+      for (const child of item) {
+        size += bytes(child);
+        if (size > MAX_OPERATION_MANIFEST_BYTES) break;
+      }
+    } else {
+      const entries = Object.entries(item);
+      size += Math.max(0, entries.length - 1);
+      for (const [key, child] of entries) {
+        size += bytes(key) + 1 + bytes(child);
+        if (size > MAX_OPERATION_MANIFEST_BYTES) break;
+      }
+    }
+    measured.set(item, size);
+    return size;
+  };
+  return bytes(value) <= MAX_OPERATION_MANIFEST_BYTES;
+}
+
+function validOperationManifest(value: unknown): value is OperationManifest {
+  return validOperationManifestShape(value) && legacyOperationsFit(value);
+}
+
+const operationsBytes = (value: unknown) => Buffer.from(JSON.stringify(value), "utf8");
+const isGenerationManifestFormat = (format: unknown) => format === FORMAT || format === COMPACT_FORMAT;
+
+function storeOperations(value: unknown): StoredOperations | null {
+  if (!validOperationManifestShape(value)) return null;
+  if (legacyOperationsFit(value)) return { format: FORMAT, value, fingerprint: digest(operationsBytes(value)) };
+  const budget = { remainingReferences: MAX_PROVENANCE_REFERENCES };
+  try {
+    const compact = value.map(group => ({ ...group, operations: packOperationRows(group.operations, budget) }));
+    const bytes = operationsBytes(compact);
+    return bytes.length <= MAX_OPERATION_MANIFEST_BYTES
+      ? { format: COMPACT_FORMAT, value: compact, fingerprint: digest(bytes) } : null;
+  } catch { return null; }
+}
+
+function readOperations(format: number, value: unknown, bytes: Buffer): OperationManifest | null {
+  if (bytes.length > MAX_OPERATION_MANIFEST_BYTES) return null;
+  if (format === FORMAT) return validOperationManifestShape(value) ? value : null;
+  if (format !== COMPACT_FORMAT || !Array.isArray(value) || value.length > MAX_FILES) return null;
+  const budget = { remainingReferences: MAX_PROVENANCE_REFERENCES };
+  const groups = [];
+  for (const group of value) {
+    if (!exactKeys(group, ["project", "generated_package", "operations"])) return null;
+    const rows = unpackOperationRows(group.operations, budget);
+    if (!rows) return null;
+    groups.push({ ...group, operations: rows });
+  }
+  return validOperationManifestShape(groups) ? groups : null;
 }
 
 function generationFiles(vscode: GenerationHost, workspace: string, directory: string): ReadGeneration {
@@ -166,14 +236,18 @@ function generationFiles(vscode: GenerationHost, workspace: string, directory: s
   const stat = fs.lstatSync(manifestPath);
   if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_GENERATION_MANIFEST_BYTES) throw new Error("Invalid generation manifest");
   const manifestBytes = fs.readFileSync(manifestPath);
-  const manifest: GenerationManifest = JSON.parse(manifestBytes.toString("utf8"));
-  if (manifest?.owner !== "graphql-desk-analysis-generation" || manifest.format !== FORMAT ||
-      manifest.id !== path.basename(directory) || !Number.isSafeInteger(manifest.sequence) || manifest.sequence < 1 ||
-      !Array.isArray(manifest.files) || manifest.files.length > MAX_FILES ||
-      typeof manifest.inputFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(manifest.inputFingerprint) ||
-      (manifest.savedSourceFingerprint !== undefined && (typeof manifest.savedSourceFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(manifest.savedSourceFingerprint))) ||
-      typeof manifest.artifactFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(manifest.artifactFingerprint) ||
-      !validOperationManifest(manifest.operationManifest)) throw new Error("Invalid generation manifest");
+  const raw: (Omit<GenerationManifest, "operationManifest"> & { operationManifest: unknown }) | null = JSON.parse(manifestBytes.toString("utf8"));
+  if (raw?.owner !== "graphql-desk-analysis-generation" || !isGenerationManifestFormat(raw.format) ||
+      raw.id !== path.basename(directory) || !Number.isSafeInteger(raw.sequence) || raw.sequence < 1 ||
+      !Array.isArray(raw.files) || raw.files.length > MAX_FILES ||
+      typeof raw.inputFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(raw.inputFingerprint) ||
+      (raw.savedSourceFingerprint !== undefined && (typeof raw.savedSourceFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(raw.savedSourceFingerprint))) ||
+      typeof raw.artifactFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(raw.artifactFingerprint) ||
+      !Array.isArray(raw.operationManifest)) throw new Error("Invalid generation manifest");
+  const storedOperations = operationsBytes(raw.operationManifest);
+  const operationManifest = readOperations(raw.format, raw.operationManifest, storedOperations);
+  if (!operationManifest) throw new Error("Invalid generation manifest");
+  const manifest: GenerationManifest = { ...raw, operationManifest };
   const expected = new Map<string, string | ReadArtifact>();
   const expectedDirectories = new Set<string>();
   for (const item of manifest.files) {
@@ -248,7 +322,8 @@ function generationFiles(vscode: GenerationHost, workspace: string, directory: s
     .sort((left, right) => left.path.localeCompare(right.path)))));
   if (fingerprint !== manifest.artifactFingerprint) throw new Error("Generation fingerprint mismatch");
   // Every expected file was visited once and replaced with its verified bytes and identity.
-  return { directory, manifest, manifestFingerprint: digest(manifestBytes), files: expected as Map<string, ReadArtifact>, directories, manifestBytes, manifestIdentity: stat, identity: directoryIdentity,
+  return { directory, manifest, manifestFingerprint: digest(manifestBytes), operationFingerprint: digest(storedOperations),
+    files: expected as Map<string, ReadArtifact>, directories, manifestBytes, manifestIdentity: stat, identity: directoryIdentity,
     verify: () => generationFiles(vscode, workspace, directory) };
 }
 
@@ -550,13 +625,13 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
   async function recoverNow(managed: ManagedRoot, isCurrent?: () => boolean, inputFingerprint?: string, savedSourceFingerprint?: string, operationManifest?: unknown) {
     if (!managed.ownsSetting || typeof isCurrent !== "function" || isCurrent() !== true ||
         typeof inputFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(inputFingerprint) ||
-        typeof savedSourceFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(savedSourceFingerprint) ||
-        !validOperationManifest(operationManifest)) return false;
+        typeof savedSourceFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(savedSourceFingerprint)) return false;
+    const stored = storeOperations(operationManifest);
+    if (!stored) return false;
     await cleanupStagedGenerations(managed);
     verifyRoot();
     const newest = currentGenerations(managed).find(item => item.manifest.inputFingerprint === inputFingerprint &&
-      item.manifest.savedSourceFingerprint === savedSourceFingerprint &&
-      JSON.stringify(item.manifest.operationManifest) === JSON.stringify(operationManifest));
+      item.manifest.savedSourceFingerprint === savedSourceFingerprint && item.operationFingerprint === stored.fingerprint);
     if (!newest || path.resolve(managed.selectedSetting ? path.resolve(workspace, managed.selectedSetting) : "") === newest.directory) return false;
     if (isCurrent() !== true) return false;
     verifyRoot();
@@ -566,8 +641,9 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
   async function publishNow(packages: Packages, analysisId: unknown, isCurrent: (() => boolean) | undefined, managed: ManagedRoot, inputFingerprint?: string, savedSourceFingerprint?: string, operationManifest?: unknown) {
     if (!managed.ownsSetting || typeof isCurrent !== "function" || isCurrent() !== true ||
         typeof inputFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(inputFingerprint) ||
-        typeof savedSourceFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(savedSourceFingerprint) ||
-        !validOperationManifest(operationManifest)) return false;
+        typeof savedSourceFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(savedSourceFingerprint)) return false;
+    const stored = storeOperations(operationManifest);
+    if (!stored) return false;
     await cleanupStagedGenerations(managed);
     verifyRoot();
     const existing = currentGenerations(managed);
@@ -600,7 +676,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     if (existing[0]?.manifest.inputFingerprint === inputFingerprint &&
         existing[0]?.manifest.savedSourceFingerprint === savedSourceFingerprint &&
         existing[0]?.manifest.artifactFingerprint === outputFingerprint &&
-        JSON.stringify(existing[0]?.manifest.operationManifest) === JSON.stringify(operationManifest) &&
+        existing[0]?.operationFingerprint === stored.fingerprint &&
         path.resolve(workspace, managed.selectedSetting) === existing[0].directory) {
       if (isCurrent() === true) rememberSelection(existing[0], analysisId);
       return false;
@@ -615,6 +691,12 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     if (!Number.isSafeInteger(sequence)) throw new Error("Analysis generation sequence is exhausted");
     const id = `g-${sequence}-${randomUUID()}`;
     const directory = path.join(generationsRoot, id);
+    // The final reader must verify exactly the artifacts admitted before staging.
+    const manifest = { owner: "graphql-desk-analysis-generation", format: stored.format, id, sequence,
+      analysisId: typeof analysisId === "string" && analysisId.length <= 256 ? analysisId : null, operationManifest: stored.value,
+      inputFingerprint, savedSourceFingerprint, artifactFingerprint: outputFingerprint, files: outputFiles };
+    const manifestBytes = Buffer.from(`${JSON.stringify(manifest)}\n`, "utf8");
+    if (manifestBytes.length > MAX_GENERATION_MANIFEST_BYTES) throw new Error("Oversized generation manifest");
     const stagingToken = randomUUID();
     const markerPath = path.join(generationsRoot, `${id}${STAGING_SUFFIX}`);
     const markerTemporaryName = `.graphql-desk-${stagingToken}-marker-${randomUUID()}.tmp`;
@@ -635,7 +717,6 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     const handles: ReturnType<typeof createOwnedAnalysisArtifacts>[] = [];
     let completed = false;
     let manifestTemporary: string | undefined;
-    let manifestTemporaryBytes: Buffer | undefined;
     let temporaryIdentity: fs.Stats | undefined;
     let stagingRecorded = false;
     try {
@@ -658,24 +739,8 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
         if (isCurrent() !== true) throw new Error("Superseded analysis");
         handles.push(createOwnedAnalysisArtifacts(vscode, workspace, directory, packageName, files, stagingToken));
       }
-      const manifestFiles = [];
-      for (const [packageName, files] of groups) for (const item of files) {
-        const prefix = `${packageName.replaceAll(".", "/")}/`;
-        if (!item.relative_path.startsWith(prefix)) throw new Error("Invalid generation artifact path");
-        const relative = item.relative_path;
-        const file = path.join(directory, ...relative.split("/"));
-        const bytes = fs.readFileSync(file);
-        manifestFiles.push({ path: relative, sha256: digest(bytes) });
-      }
-      manifestFiles.sort((a, b) => a.path.localeCompare(b.path));
       if (isCurrent() !== true) throw new Error("Superseded analysis");
       verifyRoot();
-      const artifactFingerprint = digest(Buffer.from(JSON.stringify(manifestFiles)));
-      const manifest = { owner: "graphql-desk-analysis-generation", format: FORMAT, id, sequence,
-        analysisId: typeof analysisId === "string" && analysisId.length <= 256 ? analysisId : null, operationManifest,
-        inputFingerprint, savedSourceFingerprint, artifactFingerprint, files: manifestFiles };
-      const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-      manifestTemporaryBytes = manifestBytes;
       manifestTemporary = path.join(directory, `.graphql-desk-${stagingToken}-manifest-${randomUUID()}.tmp`);
       const descriptor = fs.openSync(manifestTemporary, "wx");
       temporaryIdentity = fs.fstatSync(descriptor);
@@ -684,6 +749,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       if (isCurrent() !== true) { fs.unlinkSync(manifestTemporary); throw new Error("Superseded analysis"); }
       fs.renameSync(manifestTemporary, path.join(directory, MANIFEST));
       const verified = generationFiles(vscode, workspace, directory);
+      if (!verified.manifestBytes.equals(manifestBytes)) throw new Error("Generation manifest changed before registration");
       completed = true;
       if (isCurrent() !== true) return false;
       verifyRoot();
@@ -697,7 +763,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       const selected = await managed.selectGeneration(directory, isCurrent, verified);
       if (!selected) return false;
       if (isCurrent() === true) rememberSelection(verified, analysisId);
-      const obsolete = currentGenerations(managed).slice(2);
+      const obsolete = currentGenerations(managed).slice(GENERATIONS_TO_KEEP);
       for (const old of obsolete) {
         try {
           if (removeGeneration(old)) await managed.forgetGeneration(old.directory, old.manifestFingerprint);
@@ -710,7 +776,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
           const stat = fs.lstatSync(manifestTemporary);
           const bytes = fs.readFileSync(manifestTemporary);
           if (!stat.isSymbolicLink() && stat.isFile() && temporaryIdentity && same(temporaryIdentity, stat) &&
-              manifestTemporaryBytes && bytes.length <= manifestTemporaryBytes.length && manifestTemporaryBytes.subarray(0, bytes.length).equals(bytes) &&
+              bytes.length <= manifestBytes.length && manifestBytes.subarray(0, bytes.length).equals(bytes) &&
               !vscode.workspace.textDocuments.some(document => document.isDirty && document.uri.fsPath && normalized(document.uri.fsPath) === normalized(manifestTemporary!))) fs.unlinkSync(manifestTemporary);
         } catch { /* Preserve unverified staging data. */ }
         for (const handle of handles.reverse()) try { await handle.cleanup(); } catch { /* Preserve any changed artifact. */ }
@@ -756,4 +822,5 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
   };
 }
 
-export = { createAnalysisGenerations, generationFiles, validOperationManifest, MAX_GENERATION_MANIFEST_BYTES };
+export = { createAnalysisGenerations, generationFiles, validOperationManifest, isGenerationManifestFormat, GENERATIONS_TO_KEEP,
+  MAX_GENERATION_MANIFEST_BYTES, MAX_OPERATION_MANIFEST_BYTES };

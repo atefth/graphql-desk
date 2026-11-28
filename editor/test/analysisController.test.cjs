@@ -1196,6 +1196,42 @@ for (const kind of ["artifact", "generation manifest", "generation directory"]) 
   });
 }
 
+test("valid large generation control files and their typed marker do not invalidate analysis", async t => {
+  const fixture = await setup(t);
+  let invalidations = 0;
+  const controller = createAnalysisController(fixture.vscode, { changed() { invalidations += 1; } });
+  t.after(() => controller.dispose());
+  const snapshot = controller.snapshot(fixture.main);
+  const bundle = await controller.analyze(snapshot);
+  assert.ok(bundle);
+  const watcher = fixture.watchers.find(item => item.pattern.pattern === "**/*");
+  const id = "g-1-00000000-0000-0000-0000-000000000001";
+  const generation = path.join(fixture.root, ".graphql-desk", "live-typings", "generations", id);
+  const manifest = path.join(generation, "complete.json");
+  const marker = path.join(generation, "graphql_desk-stubs", "py.typed");
+  const markerBytes = "partial\n";
+  await fs.mkdir(path.dirname(marker), { recursive: true });
+  await fs.writeFile(marker, markerBytes);
+  await fs.writeFile(manifest, JSON.stringify({
+    owner: "graphql-desk-analysis-generation", format: 2, id, sequence: 1,
+    files: [{ path: "graphql_desk-stubs/py.typed", sha256: createHash("sha256").update(markerBytes).digest("hex") }],
+    operationManifest: [],
+  }) + " ".repeat(2 * 1024 * 1024) + "\n");
+  fixture.stubPath(path.relative(fixture.root, generation));
+  // No earlier generation-directory event: the exact manifest must validate the marker.
+  watcher.fire(Uri.file(marker));
+  watcher.fire(Uri.file(manifest));
+  assert.equal(invalidations, 0);
+  assert.equal(await controller.isCurrent(bundle, snapshot), true);
+
+  await fs.writeFile(marker, "foreign\n");
+  watcher.fire(Uri.file(marker));
+  assert.equal(invalidations, 1, "unmatched marker bytes still invalidate");
+  await fs.truncate(manifest, 18 * 1024 * 1024 + 1);
+  watcher.fire(Uri.file(manifest));
+  assert.equal(invalidations, 2, "the verifier rejects a file beyond the writer's limit");
+});
+
 test("a verified generation removal can be the first watcher notification", async t => {
   const fixture = await setup(t);
   let invalidations = 0;
