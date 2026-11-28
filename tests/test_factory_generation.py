@@ -224,6 +224,79 @@ if TYPE_CHECKING:
         self.assertIn("d0 = Literal", files["generated/_documents/alpha/d1.py"])
         self.assertIn("from . import *", files["generated/_documents/beta/d1.py"])
 
+    def test_editor_reuses_shapes_with_distinct_names_and_closed_keys(self) -> None:
+        config, _, _, _ = self.multi_schema()
+        config = replace(config, schemas=(replace(config.schemas[0], scalars=()),))
+        context = SchemaContext(
+            "alpha",
+            build_schema(
+                "type Item { id: ID! label: String! title: String! } "
+                "type Query { item: Item! }"
+            ),
+            "v1",
+        )
+        selections = "id ... @include(if:$flag) { label title }"
+        query = (
+            "query Q($flag:Boolean!) {"
+            + " ".join(f"{name}:item {{ {selections} }}" for name in ("left", "right"))
+            + "}"
+        )
+        source = f"from generated.alpha import graphql\nquery = graphql({query!r})\n"
+        modules = (ModuleSnapshot("p", "app", "file:///app.py", 1, source),)
+        index = index_fragments(
+            resolve_project(
+                modules, bindings=(project_bindings(config, project_id="p"),)
+            ),
+            schemas={("p", "alpha"): context},
+        )
+        metadata = """
+import json
+from generated._documents.alpha import d0
+from typing_extensions import is_typeddict
+types = {name: value for name, value in vars(d0).items() if is_typeddict(value)}
+assert len(types) == len({id(value) for value in types.values()})
+print(json.dumps({
+    name: [value.__name__, value.__module__, getattr(value, "__closed__", None),
+           sorted(value.__required_keys__), sorted(value.__optional_keys__),
+           sorted(value.__readonly_keys__), sorted(value.__mutable_keys__),
+           {key: repr(item) for key, item in value.__annotations__.items()}]
+    for name, value in types.items()
+}, sort_keys=True))
+"""
+        observed: list[str] = []
+        for limit in (None, 128 * 1024):
+            artifacts = generate_project_factory_artifacts(
+                config,
+                (context,),
+                index,
+                modules=modules,
+                project_id="p",
+                editor_ast_module_bytes=limit,
+            )
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.write(root, artifacts, modules)
+                observed.append(
+                    subprocess.check_output(
+                        [sys.executable, "-c", metadata], cwd=root, text=True
+                    )
+                )
+                if limit is None:
+                    continue
+                stub = (root / "generated/_documents/alpha/d0.pyi").read_text("utf8")
+                self.assertRegex(stub, r"class \w+\(\w+, closed=True\):")
+                (root / "consumer.py").write_text(
+                    "from generated.sources.app import QueryResult\n"
+                    "from typing_extensions import assert_type\n"
+                    "def check(value: QueryResult) -> None:\n"
+                    "    assert_type(value['right']['id'], str)\n"
+                    "    assert_type(value['left']['id'], str)\n"
+                    "    value['left']['unknown'] = 1\n",
+                    encoding="utf8",
+                )
+                self.check(root, errors={"consumer.py": {6}})
+        self.assertEqual(observed[0], observed[1])
+
     def test_documents_share_private_schema_input_and_enum_declarations(self) -> None:
         context = SchemaContext(
             "main",

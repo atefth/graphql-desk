@@ -1087,6 +1087,7 @@ def _generate_factory_artifacts(
                         fragment_index=index,
                         fixture_input=True,
                         _shared_schema=shared_schema,
+                        _share_result_shapes=editor_asts is not None,
                         _validation=validate_originals,
                     )
                     helpers = render_fragment_helpers(
@@ -1136,6 +1137,7 @@ def _generate_factory_artifacts(
                         fragment_index=index,
                         fixture_input=True,
                         _shared_schema=shared_schema,
+                        _share_result_shapes=editor_asts is not None,
                         _validation=validate_originals,
                     )
                 fixture_name = name + "ResultFixtureInput"

@@ -150,6 +150,7 @@ def _render_operation_types(
     reader_branches: list[FragmentReaderBranch] | None = None,
     fixture_input: bool = False,
     _shared_schema: bool = False,
+    _share_result_shapes: bool = False,
     _validated: bool = False,
 ) -> str:
     """Render validated operation declarations, rejecting unsupported semantics.
@@ -231,6 +232,7 @@ def _render_operation_types(
         selected = matches[0]
     reserved = set(schema.type_map) | set(inputs.values()) | set(outputs.values())
     declarations: list[str] = []
+    shapes: dict[tuple[bool, tuple[tuple[str, str], ...]], str] = {}
 
     def declare(
         class_name: str, fields: list[tuple[str, str]], *, closed: bool = False
@@ -238,11 +240,20 @@ def _render_operation_types(
         if class_name in reserved:
             raise ValueError(f"Colliding generated declaration name: {class_name!r}")
         reserved.add(class_name)
-        body = "\n".join(f"    {key!r}: {annotation}," for key, annotation in fields)
         ending = ", closed=True" if closed else ""
-        declarations.append(
+        body = "\n".join(f"    {key!r}: {annotation}," for key, annotation in fields)
+        declaration = (
             f"{class_name} = TypedDict({class_name!r}, {{\n{body}\n}}{ending})"
         )
+        if _share_result_shapes:
+            shape = (closed, tuple(fields))
+            first = shapes.setdefault(shape, class_name)
+            if first != class_name:
+                # An empty subclass keeps a distinct named result or union member.
+                subclass = f"class {class_name}({first}{ending}): ..."
+                if len(subclass.encode()) < len(declaration.encode()):
+                    declaration = subclass
+        declarations.append(declaration)
 
     variables: list[tuple[str, str]] = []
     for variable in sorted(
@@ -906,6 +917,7 @@ def render_indexed_operation_types(
     fragment_index: FragmentIndex | None = None,
     fixture_input: bool = False,
     _shared_schema: bool = False,
+    _share_result_shapes: bool = False,
     unmasked_fragments: frozenset[str] = frozenset(),
     _validation: RegisteredDocumentValidator | None = None,
 ) -> str:
@@ -943,6 +955,7 @@ def render_indexed_operation_types(
         unmasked_fragments=unmasked_fragments,
         fixture_input=fixture_input,
         _shared_schema=_shared_schema,
+        _share_result_shapes=_share_result_shapes,
         _validated=_validation is not None
         and _validation.covers(context, document, client_directives),
     )
@@ -1003,6 +1016,7 @@ def render_indexed_fragment_reader_types(
     fragment_index: FragmentIndex | None = None,
     fixture_input: bool = False,
     _shared_schema: bool = False,
+    _share_result_shapes: bool = False,
     _validation: RegisteredDocumentValidator | None = None,
 ) -> FragmentReaderTypes:
     """Render mutable fragment results and readonly reader input projections."""
@@ -1033,6 +1047,7 @@ def render_indexed_fragment_reader_types(
         reader_branches=branches,
         fixture_input=fixture_input,
         _shared_schema=_shared_schema,
+        _share_result_shapes=_share_result_shapes,
         _validated=_validation is not None
         and _validation.covers(context, document, client_directives),
     )
