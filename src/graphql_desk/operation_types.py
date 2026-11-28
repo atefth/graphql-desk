@@ -4,6 +4,7 @@ import keyword
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import cache
 from typing import cast
 
 from graphql import (
@@ -100,12 +101,8 @@ def _outer_nullable(
 
 
 class _SupportedSyntax(Visitor):
-    def __init__(self, *, disable_masking: bool) -> None:
-        super().__init__()
-        self.disable_masking = disable_masking
-
     def enter(self, node: Node, *_args: object) -> None:
-        if isinstance(node, FragmentSpreadNode) and not self.disable_masking:
+        if isinstance(node, FragmentSpreadNode):
             raise ValueError(
                 "Masked fragment spreads are not supported yet; "
                 "disable masking explicitly"
@@ -180,10 +177,8 @@ def _render_operation_types(
             values = ", ".join(repr(value) for value in sorted(type_.values))
             output += f"{type_name} = Literal[{values}]\n"
     document = parse(source)
-    visit(
-        document,
-        _SupportedSyntax(disable_masking=disable_masking or fragment_keys is not None),
-    )
+    if not disable_masking and fragment_keys is None:
+        visit(document, _SupportedSyntax())
     if not _validated:
         errors = validate_document(
             schema, document, client_directives=client_directives
@@ -284,11 +279,22 @@ def _render_operation_types(
             return (parent,)
         return tuple(schema.get_possible_types(parent))
 
+    # The parsed document keeps selection sets alive throughout this render.
+    selection_text: dict[int, str] = {}
+    field_type_nodes = cache(parse_type)
+
     def bounded(alternatives: Iterable[list[_Field]]) -> list[list[_Field]]:
         unique: dict[tuple[tuple[str, ...], ...], list[_Field]] = {}
         for fields in alternatives:
             indexed: dict[tuple[str, ...], _Field] = {}
             for scope, node, forced in fields:
+                selection = node.selection_set
+                printed = ""
+                if selection is not None:
+                    selection_id = id(selection)
+                    if selection_id not in selection_text:
+                        selection_text[selection_id] = print_ast(selection)
+                    printed = selection_text[selection_id]
                 key = (
                     node.alias.value if node.alias else node.name.value,
                     scope.name,
@@ -297,7 +303,7 @@ def _render_operation_types(
                     if node.name.value != "_graphql_desk_φ"
                     else "",
                     str(bool(_directives(node) & _CONDITIONAL) and not forced),
-                    print_ast(node.selection_set) if node.selection_set else "",
+                    printed,
                 )
                 indexed.setdefault(key, (scope, node, forced))
             identity = tuple(sorted(indexed))
@@ -444,7 +450,7 @@ def _render_operation_types(
         for scope, node, _ in fields:
             assert not isinstance(scope, GraphQLUnionType)
             child_type = schema.get_type(
-                _named_type(parse_type(str(_field_type(schema, scope, node))))
+                _named_type(field_type_nodes(str(_field_type(schema, scope, node))))
             )
             assert isinstance(
                 child_type, (GraphQLObjectType, GraphQLInterfaceType, GraphQLUnionType)
@@ -618,7 +624,7 @@ def _render_operation_types(
                             )
                         continue
                     assert not isinstance(scope, GraphQLUnionType)
-                    field_type = parse_type(str(_field_type(schema, scope, node)))
+                    field_type = field_type_nodes(str(_field_type(schema, scope, node)))
                     named = schema.get_type(_named_type(field_type))
                     assert named is not None
                     if isinstance(

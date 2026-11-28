@@ -7,11 +7,14 @@ import keyword
 import re
 import symtable
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import lru_cache, partial
 from typing import Any, Literal, cast
 
 import graphql.utilities as graphql_utilities
 from graphql import (
+    DocumentNode,
     FieldNode,
     FragmentDefinitionNode,
     FragmentSpreadNode,
@@ -1449,6 +1452,9 @@ def _generate_factory_artifacts(
             )
         raise ValueError("Cannot generate schema factory artifacts") from None
     provenance: list[OperationProvenance] = []
+    # Nearby operations share fragment definitions. Keep their provenance parse
+    # cache bounded to this schema build and omit unused source locations.
+    parse_fragment = lru_cache(maxsize=128)(partial(parse, no_location=True))
     for document in documents:
         identity = DocumentIdentity(document.call.module, document.call.range)
         definition = document.selected_operation or document.primary_fragment
@@ -1474,6 +1480,7 @@ def _generate_factory_artifacts(
                     enums=enums,
                     client_directives=client_directives,
                     disable_masking=disable_masking,
+                    parse_fragment=parse_fragment,
                 )
             )
         mapping_dependencies_known = mapping_dependencies != "unknown"
@@ -1550,6 +1557,7 @@ def _operation_dependencies(
     enums: tuple[tuple[str, str], ...],
     client_directives: tuple[str, ...],
     disable_masking: bool,
+    parse_fragment: Callable[[str], DocumentNode],
 ) -> tuple[
     tuple[SchemaCoordinateDependency, ...] | Literal["unknown"],
     tuple[ConfigDependency, ...] | Literal["unknown"],
@@ -1561,7 +1569,14 @@ def _operation_dependencies(
     fail closed instead of treating an incomplete dependency set as complete.
     """
     try:
-        nodes = [parse(fact.printed).definitions[0] for fact in document.definitions]
+        nodes = [
+            (
+                parse_fragment(fact.printed)
+                if fact.kind == "fragment"
+                else parse(fact.printed, no_location=True)
+            ).definitions[0]
+            for fact in document.definitions
+        ]
         fragments = {
             node.name.value: node
             for node in nodes
