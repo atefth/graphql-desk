@@ -227,9 +227,37 @@ On the macOS 15 Arm64 runner, provisioning and the direct registry control
 also run first. The package checks and both installed editors then run under
 a per-process macOS profile that denies outbound IP connections. The check
 requires a permission error at the same public address before launching the
-verifier. Local Unix sockets remain available to the editors. Windows still
-uses offline tooling options and needs OS-enforced egress evidence.
-Full native Pylance acceptance remains separate.
+verifier. Local Unix sockets remain available to the editors.
+
+On the Windows Server 2025 CI runner, the verifier runs as a temporary
+standard user with an outbound firewall rule scoped to that user. Both the
+runner and the test user must reach the same public address before the rule
+is applied. During verification, the runner must still reach that address
+and the test user must receive a permission error. The package checks then
+install the wheel and VSIX and run both editors in trusted and restricted
+workspaces. Native Windows 11 x64 has separate offline-tooling coverage.
+An OS-enforced offline replay on Windows 11 remains open.
+
+On Windows 11 x64, the installed extension and wheel passed a Pylance startup
+check on both pinned editors. Pylance inferred the selected field type, rejected
+a string supplied for an integer variable, and resolved the definition inside
+the selected generation. Doctor reported ready and left the workspace files
+unchanged. Deactivation restored the project and workspace settings and
+preserved the source and neighboring files. The fixture still had managed
+generation files at deactivation. Rapid edits, retirement of older generations,
+and installed Pylance behavior on Linux and macOS remain open.
+[Windows fixture and artifact digests](https://github.com/atefth/graphql-desk/issues/78#issuecomment-7020977481)
+
+To repeat the installed Pylance check on Windows x64, pass
+`--pylance-extensions <absolute-repository-cache>` to
+`python -m scripts.check_vsix --activate` and supply one `--code <Code.exe>`
+for each pinned editor. Use a cache of extracted VS Code extensions containing
+`ms-python.python@2026.10.0`, `ms-python.vscode-pylance@2026.4.1`,
+`ms-python.debugpy@2026.6.0`, and `ms-python.vscode-python-envs@1.40.0`.
+Use the Windows x64 distributions for platform-specific tools. The verifier
+copies them into a disposable profile and checks each installed extension’s ID,
+version and location. These tools are distributed separately from the GraphQL
+Desk VSIX.
 
 The release contract targets CPython 3.10–3.14, VS Code 1.141/1.142, Windows 11
 x64, Ubuntu 24.04 x64 and macOS 15 Arm64. Windows 11 editor checks require a
