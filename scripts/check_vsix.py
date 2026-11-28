@@ -20,8 +20,11 @@ from scripts.check_distributions import (
     task_directory,
 )
 from scripts.check_installed_editor import (
+    PYLANCE_TOOLS,
     activation_environment,
     check_activation,
+    checked_pylance_sources,
+    isolated_storage_arguments,
     prepare_pylance_tools,
 )
 from scripts.check_runtime_licenses import check_release_inventory
@@ -319,14 +322,9 @@ def _run(*command: str, cwd: Path, env: dict[str, str]) -> str:
     return result.stdout
 
 
-def install_vsix(
-    code: Path,
-    archive: Path,
-    task: Path,
-    env: dict[str, str],
-    *,
-    pylance_tools: dict[str, dict[str, str]] | None = None,
-) -> str:
+def _editor_command(
+    code: Path, env: dict[str, str]
+) -> tuple[list[str], dict[str, str]]:
     executable = code.resolve(strict=True)
     if not executable.is_file():
         raise ValueError("Select a provisioned VS Code executable")
@@ -344,9 +342,10 @@ def install_vsix(
             raise ValueError("Select the Code.exe in a provisioned VS Code archive")
         command.append(str(entries[0]))
         env = {**env, "ELECTRON_RUN_AS_NODE": "1"}
-    profile = task / "profile"
-    extensions = task / "extensions"
-    extensions.mkdir(parents=True, exist_ok=bool(pylance_tools))
+    return command, env
+
+
+def _configure_profile(profile: Path) -> None:
     _write(
         profile,
         "User/settings.json",
@@ -359,6 +358,119 @@ def install_vsix(
             }
         ).encode(),
     )
+
+
+def _desktop_cli(
+    root: Path, node: str, desktop: Path, task: Path, env: dict[str, str]
+) -> Path:
+    if os.name == "nt":
+        return desktop
+    electron = root / "editor/node_modules/@vscode/test-electron"
+    check_repository_path(root, electron)
+    return Path(
+        _run(
+            node,
+            "-e",
+            "const [tool, desktop] = process.argv.slice(1);"
+            "process.stdout.write(require(tool)"
+            ".resolveCliPathFromVSCodeExecutablePath(desktop));",
+            str(electron),
+            str(desktop),
+            cwd=task,
+            env=env,
+        ).strip()
+    )
+
+
+def provision_pylance_tools(
+    root: Path, node: str, desktop: Path, cache: Path, env: dict[str, str]
+) -> None:
+    """Use the native VS Code CLI online to prepare the exact offline tool cache."""
+    check_repository_path(root, cache)
+    if cache.exists():
+        raise ValueError("Provision Pylance tools into a new repository-local cache")
+    with task_directory(root, prefix="p-") as task:
+        isolated = activation_environment(task, env)
+        cli = _desktop_cli(root, node, desktop.resolve(strict=True), task, isolated)
+        command, isolated = _editor_command(cli, isolated)
+        profile = task / "profile"
+        extensions = task / "extensions"
+        _configure_profile(profile)
+        command.extend(
+            [
+                f"--user-data-dir={profile}",
+                f"--extensions-dir={extensions}",
+                *isolated_storage_arguments(task),
+            ]
+        )
+        versions = _run(*command, "--version", cwd=task, env=isolated).splitlines()
+        if not versions or versions[0] not in VSCODE_VERSIONS:
+            raise ValueError(f"Select a pinned VS Code version from {VSCODE_VERSIONS}")
+        pins = {f"{name}@{version}" for name, version in PYLANCE_TOOLS.items()}
+        arguments = [
+            argument
+            for pin in sorted(pins)
+            for argument in ("--install-extension", pin)
+        ]
+        _run(
+            *command,
+            "--do-not-include-pack-dependencies",
+            *arguments,
+            cwd=task,
+            env=isolated,
+        )
+        installed = _run(
+            *command, "--list-extensions", "--show-versions", cwd=task, env=isolated
+        )
+        if sorted(installed.split()) != sorted(pins):
+            raise ValueError("Unexpected extensions in the provisioned Pylance cache")
+        sources = checked_pylance_sources(root, extensions)
+        staged = task / "checked-tools"
+        staged.mkdir()
+        for _, _, source in sources:
+            destination = staged / source.name
+            check_repository_path(root, source)
+            check_repository_path(root, destination)
+            source.rename(destination)
+        checked_pylance_sources(root, staged)
+
+        # Claim a fresh directory without replacing another cache. Moving one
+        # complete set inside it publishes all tools together.
+        check_repository_path(root, cache)
+        cache.mkdir(mode=0o700)
+        claimed = cache.stat()
+        destination = cache / "extensions"
+        try:
+            check_repository_path(root, staged)
+            check_repository_path(root, destination)
+            if destination.exists():
+                raise FileExistsError(destination)
+            staged.rename(destination)
+        except BaseException:
+            try:
+                check_repository_path(root, cache)
+                current = cache.stat()
+                if (current.st_dev, current.st_ino) == (claimed.st_dev, claimed.st_ino):
+                    cache.rmdir()
+            except (OSError, ValueError):
+                # A replaced path or a cache with unexpected data is preserved.
+                pass
+            raise
+
+
+def install_vsix(
+    code: Path,
+    archive: Path,
+    task: Path,
+    env: dict[str, str],
+    *,
+    pylance_tools: dict[str, dict[str, str]] | None = None,
+) -> str:
+    command, env = _editor_command(code, env)
+    profile = task / "profile"
+    extensions = task / "extensions"
+    extensions.mkdir(parents=True, exist_ok=bool(pylance_tools))
+    _configure_profile(profile)
     command.extend(
         (
             f"--user-data-dir={profile}",
@@ -432,18 +544,23 @@ def main() -> None:
         "--pylance-extensions",
         type=Path,
         help=(
-            "Also test installed Pylance using a provisioned "
-            "repository-local Windows x64 tool cache"
+            "Use a repository-local Pylance tool cache with --activate, "
+            "or create one online with --provision-only and one pinned --code"
         ),
     )
     args = parser.parse_args()
     if args.provision_only:
-        if args.activate or args.code:
-            parser.error("--provision-only does not take an editor or --activate")
+        if args.activate:
+            parser.error("--provision-only does not take --activate")
+        if args.pylance_extensions:
+            if len(args.code or []) != 1:
+                parser.error("Pylance provisioning requires exactly one pinned --code")
+        elif args.code:
+            parser.error("--provision-only takes --code only when provisioning Pylance")
     elif not args.code:
         parser.error("--code is required to verify a VSIX")
-    if args.pylance_extensions and (not args.activate or args.provision_only):
-        parser.error("--pylance-extensions requires --activate")
+    if args.pylance_extensions and not (args.activate or args.provision_only):
+        parser.error("--pylance-extensions requires --activate or --provision-only")
     root = Path(__file__).resolve().parents[1]
     cache = Path(os.environ.get("NPM_CONFIG_CACHE", ""))
     check_repository_path(root, cache)
@@ -518,6 +635,10 @@ def main() -> None:
                 _run(*install, cwd=directory, env=env)
                 print(_run(npm, "audit", cwd=directory, env=env).strip(), flush=True)
         if args.provision_only:
+            if args.pylance_extensions:
+                provision_pylance_tools(
+                    root, node, args.code[0], args.pylance_extensions, env
+                )
             return
         # Dead proxies catch incidental requests during local checks.
         proxy = "http://127.0.0.1:9"
@@ -568,23 +689,7 @@ def main() -> None:
                 )
                 continue
             desktop = code.resolve(strict=True)
-            cli = desktop
-            if os.name != "nt":
-                electron = root / "editor/node_modules/@vscode/test-electron"
-                check_repository_path(root, electron)
-                cli = Path(
-                    _run(
-                        node,
-                        "-e",
-                        "const [tool, desktop] = process.argv.slice(1);"
-                        "process.stdout.write(require(tool)"
-                        ".resolveCliPathFromVSCodeExecutablePath(desktop));",
-                        str(electron),
-                        str(desktop),
-                        cwd=task,
-                        env=offline,
-                    ).strip()
-                )
+            cli = _desktop_cli(root, node, desktop, task, offline)
             for trusted in (True, False):
                 mode = "trusted" if trusted else "restricted"
                 case = task / f"{index}{'t' if trusted else 'r'}"
