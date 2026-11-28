@@ -503,6 +503,10 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
 
   function removeGeneration(generation: ReadGeneration) {
     verifyRoot();
+    const generationRoot = normalized(generation.directory);
+    // An open document can still resolve imports from anywhere in its generation.
+    if (vscode.workspace.textDocuments.some(document => !document.isClosed && document.uri.scheme === "file" &&
+        inside(generationRoot, normalized(document.uri.fsPath)))) return false;
     const preflight = generationFiles(vscode, workspace, generation.directory);
     if (preflight.manifest.id !== generation.manifest.id || !preflight.manifestBytes.equals(generation.manifestBytes) ||
         !same(preflight.identity, generation.identity) || preflight.files.size !== generation.files.size || preflight.directories.size !== generation.directories.size) return false;
