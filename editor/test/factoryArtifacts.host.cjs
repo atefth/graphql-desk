@@ -496,19 +496,25 @@ exports.run = async () => {
     assert.equal(lifecycleDocument.getText(), lifecycleSource);
     assert.equal(lifecycleDocument.isDirty, false);
     assert.equal(await fs.readFile(lifecycleUri.fsPath, "utf8"), lifecycleSource);
-    const savedLifecycleSource = lifecycleSource.replace("{ selected }", "{ count(limit: 1) }");
+    const savedOperation = "query Lifecycle { count(limit: 2) }";
+    const savedLifecycleSource = lifecycleSource.replace("query Lifecycle { selected }", savedOperation);
     const savedLifecycleEdit = new vscode.WorkspaceEdit();
     savedLifecycleEdit.replace(lifecycleUri, new vscode.Range(lifecycleDocument.positionAt(0), lifecycleDocument.positionAt(lifecycleDocument.getText().length)), savedLifecycleSource);
     assert.equal(await vscode.workspace.applyEdit(savedLifecycleEdit), true);
     assert.equal(await lifecycleDocument.save(), true);
     assert.ok(await until(async () => await fs.readFile(lifecycleUri.fsPath, "utf8") === savedLifecycleSource &&
-      (await factoryText()).includes("query Lifecycle { count(limit: 1) }"), "saving an operation publishes its persisted companion"));
+      (await factoryText()).includes(savedOperation), "saving an operation publishes its persisted companion"));
     await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
     await vscode.window.showTextDocument(consumer, { preview: false });
-    assert.ok(await until(async () => (await factoryText()).includes("query Lifecycle { count(limit: 1) }"), "source close keeps the saved operation"));
+    assert.ok(await until(async () => (await factoryText()).includes(savedOperation), "source close keeps the saved operation"));
     const reopenedLifecycle = await vscode.workspace.openTextDocument(lifecycleUri);
     assert.equal(reopenedLifecycle.getText(), savedLifecycleSource);
-    assert.ok((await factoryText()).includes("query Lifecycle { count(limit: 1) }"), "reopening the saved source keeps its generated operation current");
+    assert.ok(await until(async () => {
+      const factory = await factoryText();
+      assert.ok(!factory.includes("query Lifecycle { selected }") && !factory.includes("query Lifecycle { count(limit: 1) }"),
+        "reopening must never expose a superseded operation overload");
+      return factory.includes(savedOperation);
+    }, "reopening the saved source republishes its exact operation"));
     results.lifecycle.savedOperationSurvivesCloseReopen = true;
     const restoreLifecycle = new vscode.WorkspaceEdit();
     restoreLifecycle.replace(lifecycleUri, new vscode.Range(reopenedLifecycle.positionAt(0), reopenedLifecycle.positionAt(reopenedLifecycle.getText().length)), lifecycleSource);
@@ -558,7 +564,26 @@ exports.run = async () => {
       "A lower-priority workspace setting must not receive generated stubs");
     await vscode.workspace.getConfiguration("python", consumerUri).update(
       "analysis.stubPath", settings["python.analysis.stubPath"], vscode.ConfigurationTarget.WorkspaceFolder);
-    assert.equal(await until(async () => (await hover(8, 2)).includes("String"), "managed project typing survives a lower-priority setting edit"), true);
+    let restoredHover;
+    const typingRestored = await until(async () => {
+      restoredHover = await hover(8, 2);
+      return restoredHover.includes("String");
+    }, "managed project typing survives a lower-priority setting edit");
+    if (!typingRestored) {
+      const selected = selectedStubRoot();
+      results.lifecycle.projectPrecedenceProbe = {
+        before: path.basename(previouslySelected),
+        requested: path.basename(settings["python.analysis.stubPath"]),
+        selected: path.basename(selected),
+        mirror: vscode.workspace.getConfiguration("python", consumerUri).get("analysis.stubPath"),
+        hover: restoredHover,
+        selectedFields: (await fs.readFile(documentStubPath(), "utf8").catch(() => ""))
+          .split("\n").filter(line => line.includes("'selected':")).slice(0, 2),
+        lastGenerations: results.lifecycle.coldTrace.filter(item => item.stage.startsWith("generation."))
+          .slice(-4).map(item => ({ stage: item.stage, analysis: item.analysisId, error: item.error })),
+      };
+    }
+    assert.ok(typingRestored);
     stubRoot = selectedStubRoot();
     results.lifecycle.projectConfigPrecedencePreserved = true;
     const schemaUri = vscode.Uri.file(path.join(workspace, "schema.graphql"));
