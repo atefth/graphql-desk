@@ -38,6 +38,16 @@ to normalized manifest bytes. Read the
 before computing IDs outside the tool. Do not let a client silently transform a
 document after registration, for example by injecting `__typename`.
 
+If an earlier GraphQL Desk build generated your `sha256:` IDs, operations with
+input objects or Unicode arguments at the line-wrap boundary can receive a new
+ID. Refresh any IDs the editor flags as stale, then regenerate and register the
+manifest before deploying the updated client.
+
+GraphQL Desk preserves parsed block-string values. The pinned upstream parser
+can omit the first content line in some multiline block strings whose content
+starts on the same line as the opening quotes. Review the registered document
+before reusing a hash for one of these queries across tools.
+
 ## ID-only runtime
 
 Put GraphQL source in dedicated selected `authoring_roots`, and import generated
