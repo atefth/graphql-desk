@@ -1,32 +1,83 @@
-"use strict";
+import fs = require("node:fs");
+import path = require("node:path");
+import type { WorkspaceFolder, ConfigurationTarget } from "vscode";
+import type { Node as JsonNode, ParseError, JSONPath } from "jsonc-parser";
+const { randomUUID, createHash }: typeof import("node:crypto") = require("node:crypto");
+const { TextDecoder }: typeof import("node:util") = require("node:util");
+const { parse, parseTree, modify, applyEdits }: typeof import("jsonc-parser") = require("jsonc-parser");
+const { generationFiles, MAX_GENERATION_MANIFEST_BYTES }: typeof import("./analysisGenerations") = require("./analysisGenerations");
+const { createManagedStubPath, managedStateKeys, isManagedGeneration, updateManagedState }: typeof import("./managedStubPath") = require("./managedStubPath");
 
-const fs = require("node:fs");
-const path = require("node:path");
-const { randomUUID, createHash } = require("node:crypto");
-const { TextDecoder } = require("node:util");
-const { parse, parseTree, modify, applyEdits } = require("jsonc-parser");
-const { generationFiles, MAX_GENERATION_MANIFEST_BYTES } = require("./analysisGenerations");
-const { createManagedStubPath, managedStateKeys, isManagedGeneration, updateManagedState } = require("./managedStubPath");
+type ConfigHost = Pick<typeof import("vscode"), "workspace" | "Uri" | "window" | "ConfigurationTarget" | "WorkspaceEdit" | "Range" | "Position">;
+type Identity = fs.Stats | fs.BigIntStats;
+type Ancestor = [string, fs.BigIntStats];
+type FileSnapshot = { text: string; identity: fs.BigIntStats; workspaceIdentity: fs.BigIntStats; hash: string; filename: string };
+type ExtraOwnership = { topLevel: boolean; executionEnvironmentRoots: string[] };
+type EditOwnership = Partial<ExtraOwnership> & {
+  expectedStubPathPresent?: boolean; expectedStubPath?: string | null;
+  restoreStubPathPresent?: boolean; restoreStubPath?: string | null;
+  customStubPath?: string; customStubPathAdded?: boolean; removeExtraPathsKey?: boolean;
+  originalStubPathPresent?: boolean; originalStubPath?: string | null; removeManagedPaths?: boolean;
+  legacyTopLevel?: boolean; legacyExecutionEnvironmentRoots?: string[];
+};
+type ConfigInspection = { found: boolean; stubPath: string | null; hasStubPath: boolean;
+  extraPaths: string[]; hasExtraPaths?: boolean; executionEnvironments: { root: string; extraPaths: string[]; hasExtraPaths: boolean }[];
+  hasExecutionEnvironments: boolean; ownership?: ExtraOwnership; text?: string };
+type InspectedConfig = ConfigInspection & { text: string; file: string; format: "jsonc" | "toml"; workspace: string;
+  snapshot: FileSnapshot; identity: fs.BigIntStats; hash: string };
+type ConfigPaths = Pick<ConfigInspection, "stubPath" | "hasStubPath" | "extraPaths" | "executionEnvironments">;
+// Routing release may retain only the old filename after its config is removed.
+type RoutedConfig = ConfigPaths & Partial<ConfigInspection> & { file: string; format: "jsonc" | "toml";
+  workspace: string; snapshot?: FileSnapshot; identity?: fs.BigIntStats; hash?: string };
+type MissingConfig = { found?: false; workspace: string; file: null; snapshot?: never; identity?: never; hash?: never };
+type PythonSnapshot = { folderPresent: boolean; folderValue: unknown; workspacePresent: boolean; workspaceValue: unknown;
+  globalPresent: boolean; globalValue: unknown; singleFolderDirectory: boolean };
+type PythonOwner = { snapshot: PythonSnapshot; current: string; pending?: string };
+type OwnerData = { version: number; file: string; path: string; format: "jsonc" | "toml";
+  originalStubPathPresent: boolean; originalStubPath: string | null; customStubPath: string;
+  customStubPathAdded: boolean; removeExtraPathsKey: boolean; customStubPathEnvironmentRoots?: string[];
+  currentStubPath: string; phase: "prepare" | "active" | "release" | "rotate"; routing?: true;
+  pythonStubPath?: PythonOwner; legacyOwnership: ExtraOwnership | null; ownership?: ExtraOwnership };
+type Selection = { base?: string; current?: string; currentPresent?: boolean; previous?: string; previousPresent?: boolean; pending?: boolean; release?: boolean };
+type WorkspaceState = { get<T = unknown>(key: string): T | undefined; update(key: string, value: unknown): PromiseLike<void> };
+type PendingConfig = { version: number; file: string; temporaryPath: string; hash: string; previousHash: string;
+  receipt: string | null; token: string | null; discarding?: boolean };
+type ConfigPermissionReply = { ok?: unknown; token?: string; receipt?: string; original_hash?: string; staged_hash?: string };
+type ConfigFile = (folder: WorkspaceFolder, action: string, payload: Record<string, unknown>) => PromiseLike<ConfigPermissionReply>;
+type OwnedWriteOperation = { phase: string; previousHash?: string; temporaryPath?: string; token?: string; receipt?: string; clearPending?: boolean };
+type OwnedWrite = (file: string, hash: string | null, operation?: OwnedWriteOperation) =>
+  unknown | PromiseLike<unknown>;
+type OwnerStage = { file: string; temporary: string; bytes: Buffer; ancestors: Ancestor[];
+  identity: fs.BigIntStats; active: boolean; published: boolean; check: () => void };
+type OwnerWriteState = { pending: OwnerStage | null };
+type OwnerGuards = { originalStage?: OwnerStage; check(): void; complete(): void; cleanup(file: string, identity?: Identity): void };
+type Worker = (folder: WorkspaceFolder, text: string, action: string, managedPath: string, ownership: EditOwnership) =>
+  PromiseLike<{ ok: boolean; found: boolean; text: string; stub_path: string | null; has_stub_path: boolean;
+    extra_paths: string[]; execution_environments: { root: string; extra_paths: string[]; has_extra_paths: boolean }[];
+    has_execution_environments: boolean; ownership?: { top_level: boolean; execution_environment_roots: string[] } }>;
+type ProjectOptions = { onOwnedWrite?: OwnedWrite;
+  onOwnership?: (file: string | null, current: string | null, previous?: string | null, previousPresent?: boolean) => void;
+  configFile?: ConfigFile; ownerCurrent?: () => boolean };
 
 const MANAGED_PATH = ".graphql-desk/live-typings";
 const OWNER_FILE = "project-config-owner.json";
 const MAX_OWNER_DIRECTORY_ENTRIES = 4096;
 const MAX_CONFIG_BYTES = 1024 * 1024;
-const normalized = value => process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
-const same = (left, right) => left.dev === right.dev && left.ino === right.ino;
-const stateKey = workspace => `managed-pyright-extra-path:${createHash("sha256").update(normalized(workspace)).digest("hex")}`;
-const pendingConfigWriteKey = workspace => `${stateKey(workspace)}:pending-config-write`;
-const activeConfigWrites = new Set();
-const validToken = value => typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
-const validHash = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
-const validReceipt = value => typeof value === "string" && value.length > 0 && value.length <= 32768;
-const sameConfigIdentity = (left, right, published = false) => same(left, right) &&
-  ["size", "mtimeNs", "mode", "uid", "gid", ...(published ? [] : ["ctimeNs"])].every(key => left[key] === right[key]);
-const sameDirectory = (left, right) => same(left, right) && ["mode", "uid", "gid"].every(key => left[key] === right[key]);
-const dirtyFile = (vscode, file) => vscode.workspace.textDocuments?.some(document => document.isDirty &&
+const normalized = (value: string) => process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
+const same = (left: Identity, right: Identity) => left.dev === right.dev && left.ino === right.ino;
+const stateKey = (workspace: string) => `managed-pyright-extra-path:${createHash("sha256").update(normalized(workspace)).digest("hex")}`;
+const pendingConfigWriteKey = (workspace: string) => `${stateKey(workspace)}:pending-config-write`;
+const activeConfigWrites = new Set<string>();
+const validToken = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
+const validHash = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+const validReceipt = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 32768;
+const sameConfigIdentity = (left: fs.BigIntStats, right: fs.BigIntStats, published = false) => same(left, right) &&
+  ["size", "mtimeNs", "mode", "uid", "gid", ...(published ? [] : ["ctimeNs"])].every(key => left[key as keyof typeof left] === right[key as keyof typeof right]);
+const sameDirectory = (left: Identity, right: Identity) => same(left, right) && ["mode", "uid", "gid"].every(key => left[key as keyof typeof left] === right[key as keyof typeof right]);
+const dirtyFile = (vscode: ConfigHost, file: string) => vscode.workspace.textDocuments?.some(document => document.isDirty &&
   document.uri.scheme === "file" && normalized(document.uri.fsPath) === normalized(file)) === true;
 
-function checkConfigWorkspaceOwner(vscode, folder, workspace, file) {
+function checkConfigWorkspaceOwner(vscode: ConfigHost, folder: WorkspaceFolder, workspace: string, file: string) {
   const owner = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file));
   if (!vscode.workspace.isTrusted || !owner || folder.uri.scheme !== "file" ||
       normalized(owner.uri.fsPath) !== normalized(workspace) || normalized(folder.uri.fsPath) !== normalized(workspace)) {
@@ -34,20 +85,20 @@ function checkConfigWorkspaceOwner(vscode, folder, workspace, file) {
   }
 }
 
-function checkConfigWorkspace(vscode, folder, workspace, file) {
+function checkConfigWorkspace(vscode: ConfigHost, folder: WorkspaceFolder, workspace: string, file: string) {
   checkConfigWorkspaceOwner(vscode, folder, workspace, file);
   if (dirtyFile(vscode, file)) throw new Error("Dirty Pyright config buffer; preserved");
 }
 
-async function configPhase(configFile, folder, action, payload, token) {
+async function configPhase(configFile: ConfigFile, folder: WorkspaceFolder, action: string, payload: Record<string, unknown>, token?: string | null) {
   const reply = await configFile(folder, action, payload);
   if (!reply || reply.ok !== true || !validToken(reply.token) || token && reply.token !== token) {
     throw new Error("Pyright config permission proof could not be verified; preserved");
   }
-  return reply;
+  return reply as ConfigPermissionReply & { token: string };
 }
 
-async function discardOwnedConfigStage(vscode, folder, workspace, temporary, hash, persistDiscarding, phase, checkRecord = () => {}) {
+async function discardOwnedConfigStage(vscode: ConfigHost, folder: WorkspaceFolder, workspace: string, temporary: string, hash: string, persistDiscarding: () => Promise<unknown>, phase: (action: string) => Promise<unknown>, checkRecord = () => {}) {
   let journalCurrent = () => true;
   const check = () => {
     checkRecord();
@@ -58,10 +109,10 @@ async function discardOwnedConfigStage(vscode, folder, workspace, temporary, has
   const directory = safeIdentity(workspace, true, true);
   let staged;
   try { staged = readFileSafe(vscode, workspace, temporary); }
-  catch (error) { if (error.code !== "ENOENT") throw error; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   if (staged && staged.hash !== hash) throw new Error("Pyright config stage changed before cleanup; preserved");
   const saved = await persistDiscarding();
-  if (typeof saved === "function") journalCurrent = saved;
+  if (typeof saved === "function") journalCurrent = saved as () => boolean;
   else if (saved !== true) throw new Error("Pyright config cleanup receipt could not be saved; preserved");
   check();
   await phase("verify_discard");
@@ -74,16 +125,16 @@ async function discardOwnedConfigStage(vscode, folder, workspace, temporary, has
     fs.unlinkSync(temporary);
   } else {
     try { fs.lstatSync(temporary, { bigint: true }); }
-    catch (error) { if (error.code !== "ENOENT") throw error; await phase("discard"); check(); return; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; await phase("discard"); check(); return; }
     throw new Error("Pyright config stage appeared during cleanup; preserved");
   }
   await phase("discard");
   check();
 }
 
-async function recoverPendingConfigWrite(vscode, folder, workspace, workspaceState, configFile) {
+async function recoverPendingConfigWrite(vscode: ConfigHost, folder: WorkspaceFolder, workspace: string, workspaceState: WorkspaceState, configFile?: ConfigFile) {
   const key = pendingConfigWriteKey(workspace);
-  const pending = workspaceState?.get?.(key);
+  const pending = workspaceState?.get?.<PendingConfig>(key);
   if (pending === undefined) return;
   const lock = normalized(workspace);
   if (activeConfigWrites.has(lock)) throw new Error("Another Pyright config write is pending; preserved");
@@ -110,8 +161,8 @@ async function recoverPendingConfigWrite(vscode, folder, workspace, workspaceSta
     check();
     let present = true;
     try { fs.lstatSync(temporary, { bigint: true }); }
-    catch (error) { if (error.code !== "ENOENT") throw error; present = false; }
-    const phase = async action => {
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; present = false; }
+    const phase = async (action: string) => {
       try { await configPhase(configFile, folder, action, { token: pending.token }, pending.token); }
       catch {
         check();
@@ -136,13 +187,13 @@ async function recoverPendingConfigWrite(vscode, folder, workspace, workspaceSta
   } finally { activeConfigWrites.delete(lock); }
 }
 
-async function acknowledgePendingConfigWrite(vscode, folder, workspaceState, invalidate) {
+async function acknowledgePendingConfigWrite(vscode: ConfigHost, folder: WorkspaceFolder, workspaceState: WorkspaceState, invalidate: () => void) {
   if (!folder || folder.uri.scheme !== "file" || !path.isAbsolute(folder.uri.fsPath) || typeof invalidate !== "function") {
     throw new Error("Trusted file workspace required");
   }
   const workspace = path.resolve(folder.uri.fsPath);
   const key = pendingConfigWriteKey(workspace);
-  const pending = workspaceState?.get?.(key);
+  const pending = workspaceState?.get?.<PendingConfig>(key);
   if (pending === undefined) return false;
   const expectedKeys = pending?.version === 1 ? ["version", "file", "temporaryPath", "hash"] :
     ["version", "file", "temporaryPath", "hash", "previousHash", "receipt", "token", ...(pending && Object.hasOwn(pending, "discarding") ? ["discarding"] : [])];
@@ -178,16 +229,16 @@ async function acknowledgePendingConfigWrite(vscode, folder, workspaceState, inv
   } finally { activeConfigWrites.delete(lock); }
 }
 
-function advancePythonStubSnapshot(snapshot, value, layer) {
+function advancePythonStubSnapshot(snapshot: PythonSnapshot, value: unknown, layer: "folder" | "workspace" | "global") {
   return { ...snapshot, [`${layer}Present`]: value !== undefined && value !== null, [`${layer}Value`]: value ?? null };
 }
 
-function pythonStubSettings(vscode, folder, workspace) {
+function pythonStubSettings(vscode: ConfigHost, folder: WorkspaceFolder, workspace: string) {
   const configuration = vscode.workspace.getConfiguration("python", folder.uri);
   const setting = "analysis.stubPath";
   const workspaceFile = vscode.workspace.workspaceFile?.scheme === "file" ? vscode.workspace.workspaceFile.fsPath : null;
-  const snapshot = () => {
-    const value = configuration.inspect?.(setting) ?? {};
+  const snapshot = (): PythonSnapshot => {
+    const value: { workspaceFolderValue?: string; workspaceValue?: string; globalValue?: string } = configuration.inspect?.<string>(setting) ?? {};
     return {
       folderPresent: value.workspaceFolderValue !== undefined,
       folderValue: value.workspaceFolderValue ?? null,
@@ -199,7 +250,7 @@ function pythonStubSettings(vscode, folder, workspace) {
     };
   };
   const effective = () => {
-    const value = configuration.inspect?.(setting) ?? {};
+    const value: { workspaceFolderValue?: string; workspaceValue?: string; globalValue?: string } = configuration.inspect?.<string>(setting) ?? {};
     if (value.workspaceFolderValue !== undefined) return value.workspaceFolderValue;
     if (value.workspaceValue !== undefined) return value.workspaceValue;
     if (value.globalValue !== undefined) return value.globalValue;
@@ -208,8 +259,8 @@ function pythonStubSettings(vscode, folder, workspace) {
   const dirty = () => vscode.workspace.textDocuments?.some(document => document.isDirty && document.uri.scheme === "file" &&
     (normalized(document.uri.fsPath) === normalized(path.join(workspace, ".vscode", "settings.json")) ||
       workspaceFile && normalized(document.uri.fsPath) === normalized(workspaceFile))) === true;
-  const update = async value => configuration.update(setting, value === undefined || value === null ? undefined : value, vscode.ConfigurationTarget.WorkspaceFolder);
-  const restore = async previous => {
+  const update = async (value: unknown) => configuration.update(setting, value === undefined || value === null ? undefined : value, vscode.ConfigurationTarget.WorkspaceFolder);
+  const restore = async (previous: PythonSnapshot) => {
     if (previous.folderPresent) await update(previous.folderValue);
     else if (previous.singleFolderDirectory && previous.workspacePresent) await update(previous.workspaceValue);
     else await update(undefined);
@@ -217,19 +268,21 @@ function pythonStubSettings(vscode, folder, workspace) {
   return { snapshot, effective, dirty, update, restore };
 }
 
-function validatePythonStubPath(settings, expected) {
+function validatePythonStubPath(settings: ReturnType<typeof pythonStubSettings>, expected: unknown) {
   const current = settings.effective();
   if (current !== expected) throw new Error("Pylance python.analysis.stubPath changed outside GraphQL Desk; preserved");
 }
 
-function safeIdentity(file, directory = false, bigint = false) {
+function safeIdentity(file: string, directory: boolean, bigint: true): fs.BigIntStats;
+function safeIdentity(file: string, directory?: boolean, bigint?: false): fs.Stats;
+function safeIdentity(file: string, directory = false, bigint = false) {
   const stat = fs.lstatSync(file, { bigint });
   if (stat.isSymbolicLink() || (directory ? !stat.isDirectory() : !stat.isFile())) throw new Error("Pyright config path is not a safe file");
   return stat;
 }
 
-function ensureWorkspaceRoot(workspace, owned) {
-  const created = [];
+function ensureWorkspaceRoot(workspace: string, owned: boolean) {
+  const created: [string, fs.Stats][] = [];
   safeIdentity(workspace, true);
   let current = workspace;
   for (const part of MANAGED_PATH.split("/")) {
@@ -240,7 +293,7 @@ function ensureWorkspaceRoot(workspace, owned) {
         throw new Error("GraphQL Desk live typing directory already contains unowned files; preserved");
       }
     } catch (error) {
-      if (error.code !== "ENOENT") throw error;
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       fs.mkdirSync(current);
       created.push([current, fs.lstatSync(current)]);
     }
@@ -248,7 +301,7 @@ function ensureWorkspaceRoot(workspace, owned) {
   return { root: current, created };
 }
 
-function cleanupCreated(created) {
+function cleanupCreated(created: [string, fs.Stats][]) {
   for (const [directory, stat] of [...created].reverse()) {
     try {
       const current = fs.lstatSync(directory);
@@ -258,11 +311,11 @@ function cleanupCreated(created) {
   }
 }
 
-function ownerFile(workspace) {
+function ownerFile(workspace: string) {
   return path.join(workspace, ...MANAGED_PATH.split("/"), OWNER_FILE);
 }
 
-function readPersistentOwner(workspace) {
+function readPersistentOwner(workspace: string) {
   const file = ownerFile(workspace);
   let current = workspace;
   try {
@@ -275,19 +328,19 @@ function readPersistentOwner(workspace) {
       if (current === file) {
         if (stat.size > 64 * 1024) throw new Error("GraphQL Desk Pyright ownership record is too large; preserved");
         const text = fs.readFileSync(file, "utf8");
-        const value = JSON.parse(text);
+        const value = JSON.parse(text) as OwnerData;
         if (!value || Object.getPrototypeOf(value) !== Object.prototype) throw new Error("Malformed GraphQL Desk Pyright ownership record; preserved");
         return { value, hash: createHash("sha256").update(text).digest("hex") };
       }
     }
   } catch (error) {
-    if (error.code === "ENOENT") return null;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
   return null;
 }
 
-function verifyOwnerStage(stage, published = false) {
+function verifyOwnerStage(stage: OwnerStage, published = false) {
   if (stage.ancestors.some(([directory, identity]) => !sameDirectory(identity, safeIdentity(directory, true, true)))) {
     throw new Error("GraphQL Desk owner directory changed; preserved");
   }
@@ -300,20 +353,20 @@ function verifyOwnerStage(stage, published = false) {
   return observed;
 }
 
-function discardOwnerStage(state, stage, guards) {
+function discardOwnerStage(state: OwnerWriteState, stage: OwnerStage, guards: OwnerGuards) {
   guards.cleanup(stage.temporary, stage.identity);
   if (stage.ancestors.some(([directory, identity]) => !sameDirectory(identity, safeIdentity(directory, true, true)))) {
     throw new Error("GraphQL Desk owner directory changed; preserved");
   }
   try { fs.lstatSync(stage.temporary, { bigint: true }); }
-  catch (error) { if (error.code === "ENOENT" && !stage.published) { state.pending = null; return; } throw error; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT" && !stage.published) { state.pending = null; return; } throw error; }
   if (stage.published) throw new Error("GraphQL Desk owner publication needs recovery; preserved");
   verifyOwnerStage(stage);
   fs.unlinkSync(stage.temporary);
   state.pending = null;
 }
 
-async function writePersistentOwner(workspace, value, expectedHash, createdDirectories, state, guards) {
+async function writePersistentOwner(workspace: string, value: OwnerData, expectedHash: string | null, createdDirectories: [string, fs.Stats][], state: OwnerWriteState, guards: OwnerGuards) {
   if (typeof guards?.check !== "function" || typeof guards.complete !== "function" || typeof guards.cleanup !== "function") {
     throw new Error("GraphQL Desk owner phase guards required");
   }
@@ -337,7 +390,7 @@ async function writePersistentOwner(workspace, value, expectedHash, createdDirec
     }
   } finally { directory.closeSync(); }
   const ancestors = [workspace, path.join(workspace, ".graphql-desk"), root]
-    .map(directory => [directory, safeIdentity(directory, true, true)]);
+    .map((directory): Ancestor => [directory, safeIdentity(directory, true, true)]);
   const file = path.join(root, OWNER_FILE);
   const serialized = `${JSON.stringify(value, null, 2)}\n`;
   const bytes = Buffer.from(serialized, "utf8");
@@ -349,7 +402,7 @@ async function writePersistentOwner(workspace, value, expectedHash, createdDirec
     const hash = createHash("sha256").update(fs.readFileSync(file)).digest("hex");
     if (!sameConfigIdentity(stat, safeIdentity(file, false, true))) throw new Error("GraphQL Desk owner record changed; preserved");
     original = { identity: stat, hash };
-  } catch (error) { if (error.code !== "ENOENT") throw error; }
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   if ((original?.hash ?? null) !== expectedHash) throw new Error("GraphQL Desk Pyright ownership record changed concurrently; preserved");
   const checkOriginal = () => {
     guards.check();
@@ -365,12 +418,12 @@ async function writePersistentOwner(workspace, value, expectedHash, createdDirec
           !sameConfigIdentity(current, safeIdentity(file, false, true))) throw new Error("GraphQL Desk owner record changed; preserved");
     } else {
       try { fs.lstatSync(file, { bigint: true }); }
-      catch (error) { if (error.code === "ENOENT") return; throw error; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
       throw new Error("GraphQL Desk owner record appeared; preserved");
     }
   };
   const temporary = path.join(root, `.graphql-desk-owner-${randomUUID()}.tmp`);
-  let stage;
+  let stage: OwnerStage | undefined;
   try {
     checkOriginal();
     const descriptor = fs.openSync(temporary, "wx");
@@ -388,7 +441,7 @@ async function writePersistentOwner(workspace, value, expectedHash, createdDirec
       verifyOwnerStage(stage);
       try { fs.renameSync(temporary, file); stage.published = true; break; }
       catch (error) {
-        if (attempt === 3 || !["EPERM", "EACCES", "EBUSY"].includes(error.code)) throw error;
+        if (attempt === 3 || !["EPERM", "EACCES", "EBUSY"].includes((error as NodeJS.ErrnoException).code!)) throw error;
         await new Promise(resolve => setTimeout(resolve, 50 * (attempt + 1)));
       }
     }
@@ -401,13 +454,13 @@ async function writePersistentOwner(workspace, value, expectedHash, createdDirec
     if (stage) {
       stage.active = false;
       try { discardOwnerStage(state, stage, guards); }
-      catch { error.message += `; owner staging preserved: ${temporary}`; }
+      catch { (error as Error).message += `; owner staging preserved: ${temporary}`; }
     }
     throw error;
   }
 }
 
-function removePersistentOwner(workspace, expectedHash) {
+function removePersistentOwner(workspace: string, expectedHash: string | null) {
   const file = ownerFile(workspace);
   const observed = readPersistentOwner(workspace);
   if (!observed) return;
@@ -419,13 +472,13 @@ function removePersistentOwner(workspace, expectedHash) {
   fs.unlinkSync(file);
 }
 
-function parseJsonConfig(text) {
-  const errors = [];
-  const value = parse(text, errors, { allowTrailingComma: true, disallowComments: false });
+function parseJsonConfig(text: string): ConfigInspection {
+  const errors: ParseError[] = [];
+  const value: Record<string, unknown> = parse(text, errors, { allowTrailingComma: true, disallowComments: false });
   if (errors.length || !value || Object.getPrototypeOf(value) !== Object.prototype) throw new Error("Malformed pyrightconfig.json; preserved");
   const tree = parseTree(text, errors, { allowTrailingComma: true, disallowComments: false });
   if (errors.length || !tree) throw new Error("Malformed pyrightconfig.json; preserved");
-  const checkDuplicates = node => {
+  const checkDuplicates = (node: JsonNode) => {
     if (node.type === "object") {
       const keys = new Set();
       for (const property of node.children ?? []) {
@@ -442,7 +495,7 @@ function parseJsonConfig(text) {
   if (value.stubPath !== undefined && typeof value.stubPath !== "string") throw new Error("Invalid Pyright stubPath; preserved");
   if (value.executionEnvironments !== undefined && !Array.isArray(value.executionEnvironments)) throw new Error("Invalid Pyright executionEnvironments; preserved");
   const roots = new Set();
-  const executionEnvironments = (value.executionEnvironments ?? []).map(environment => {
+  const executionEnvironments = (value.executionEnvironments ?? []).map((environment: { root: string; extraPaths?: unknown }) => {
     if (!environment || Object.getPrototypeOf(environment) !== Object.prototype || typeof environment.root !== "string" || !environment.root) {
       throw new Error("Invalid Pyright execution environment root; preserved");
     }
@@ -458,11 +511,11 @@ function parseJsonConfig(text) {
     executionEnvironments, hasExecutionEnvironments: executionEnvironments.length > 0 };
 }
 
-function removeJsonArrayItem(text, arrayPath, index) {
-  const errors = [];
+function removeJsonArrayItem(text: string, arrayPath: JSONPath, index: number) {
+  const errors: ParseError[] = [];
   const tree = parseTree(text, errors, { allowTrailingComma: true, disallowComments: false });
   if (errors.length || !tree) throw new Error("Malformed pyrightconfig.json; preserved");
-  let array = tree;
+  let array: JsonNode | undefined = tree;
   for (const part of arrayPath) {
     if (typeof part === "number" && array.type === "array") array = array.children?.[part];
     else if (typeof part === "string" && array.type === "object") {
@@ -483,7 +536,7 @@ function removeJsonArrayItem(text, arrayPath, index) {
   return applyEdits(text, [{ offset: start, length: end - start, content: "" }]);
 }
 
-function modifyJsonConfig(text, action, managedPath = MANAGED_PATH, ownership = {}) {
+function modifyJsonConfig(text: string, action: string, managedPath = MANAGED_PATH, ownership: EditOwnership = {}): ConfigInspection & { text: string } {
   const inspected = parseJsonConfig(text);
   const indexes = inspected.extraPaths.flatMap((value, index) => value === managedPath ? [index] : []);
   if (indexes.length > 1) throw new Error("Duplicate GraphQL Desk Pyright extraPath; preserved");
@@ -512,7 +565,7 @@ function modifyJsonConfig(text, action, managedPath = MANAGED_PATH, ownership = 
     }).text;
     let current = parseJsonConfig(updated);
     if (ownership.customStubPathAdded === true) {
-      if (current.extraPaths.includes(ownership.customStubPath)) throw new Error("GraphQL Desk custom stub root appeared during setup; preserved");
+      if (current.extraPaths.includes(ownership.customStubPath!)) throw new Error("GraphQL Desk custom stub root appeared during setup; preserved");
       updated = applyEdits(updated, modify(updated, current.hasExtraPaths ? ["extraPaths", current.extraPaths.length] : ["extraPaths"],
         current.hasExtraPaths ? ownership.customStubPath : [ownership.customStubPath],
         { formattingOptions: { insertSpaces: true, tabSize: 2, eol: updated.includes("\r\n") ? "\r\n" : "\n" } }));
@@ -522,7 +575,7 @@ function modifyJsonConfig(text, action, managedPath = MANAGED_PATH, ownership = 
       current = parseJsonConfig(updated);
       const index = current.executionEnvironments.findIndex(item => item.root === root);
       const environment = current.executionEnvironments[index];
-      if (!environment?.hasExtraPaths || environment.extraPaths.includes(ownership.customStubPath)) {
+      if (!environment?.hasExtraPaths || environment.extraPaths.includes(ownership.customStubPath!)) {
         throw new Error("Custom stub execution environment ownership changed; preserved");
       }
       updated = applyEdits(updated, modify(updated, ["executionEnvironments", index, "extraPaths", environment.extraPaths.length],
@@ -574,7 +627,7 @@ function modifyJsonConfig(text, action, managedPath = MANAGED_PATH, ownership = 
   if (action === "add") {
     let updated = text;
     const created = { topLevel: !inspected.hasExtraPaths, executionEnvironmentRoots: inspected.executionEnvironments.filter(item => !item.hasExtraPaths).map(item => item.root) };
-    const apply = (source, key, value) => applyEdits(source, modify(source, key, value,
+    const apply = (source: string, key: JSONPath, value: unknown) => applyEdits(source, modify(source, key, value,
       { formattingOptions: { insertSpaces: true, tabSize: 2, eol: source.includes("\r\n") ? "\r\n" : "\n" } }));
     if (!indexes.length) updated = apply(updated, inspected.hasExtraPaths ? ["extraPaths", inspected.extraPaths.length] : ["extraPaths"],
       inspected.hasExtraPaths ? managedPath : [managedPath]);
@@ -588,7 +641,7 @@ function modifyJsonConfig(text, action, managedPath = MANAGED_PATH, ownership = 
   }
   if (action === "remove") {
     let updated = text;
-    const apply = (source, key, value) => applyEdits(source, modify(source, key, value,
+    const apply = (source: string, key: JSONPath, value: unknown) => applyEdits(source, modify(source, key, value,
       { formattingOptions: { insertSpaces: true, tabSize: 2, eol: source.includes("\r\n") ? "\r\n" : "\n" } }));
     if (indexes.length) {
       const paths = [...inspected.extraPaths]; paths.splice(indexes[0], 1);
@@ -612,10 +665,10 @@ function modifyJsonConfig(text, action, managedPath = MANAGED_PATH, ownership = 
   throw new Error("Invalid project Pyright config action");
 }
 
-function removeStaleGenerationSearchPaths(text, workspace) {
+function removeStaleGenerationSearchPaths(text: string, workspace: string) {
   let updated = text;
   let inspected = parseJsonConfig(updated);
-  const indexes = values => values.flatMap((value, index) => {
+  const indexes = (values: string[]) => values.flatMap((value, index) => {
     const relative = path.relative(workspace, path.resolve(workspace, value)).split(path.sep).join("/");
     return relative.startsWith(`${MANAGED_PATH}/generations/`) && isManagedGeneration(workspace, relative, MANAGED_PATH) ? [index] : [];
   });
@@ -628,12 +681,13 @@ function removeStaleGenerationSearchPaths(text, workspace) {
   return updated;
 }
 
-function readFileSafe(vscode, workspace, file) {
+function readFileSafe(vscode: ConfigHost, workspace: string, file: string) {
   if (dirtyFile(vscode, file)) throw new Error("Dirty Pyright config buffer; preserved");
   return readFileSnapshot(workspace, file);
 }
 
-function readFileSnapshot(workspace, file, maxBytes = MAX_CONFIG_BYTES) {
+function readFileSnapshot(workspace: string, file: string, maxBytes?: number): FileSnapshot;
+function readFileSnapshot(workspace: string, file: string, maxBytes = MAX_CONFIG_BYTES) {
   let current = workspace;
   const parts = path.relative(workspace, file).split(path.sep).filter(Boolean);
   if (!parts.length || path.isAbsolute(path.relative(workspace, file)) || path.relative(workspace, file).startsWith(`..${path.sep}`)) {
@@ -664,7 +718,7 @@ function readFileSnapshot(workspace, file, maxBytes = MAX_CONFIG_BYTES) {
   }
 }
 
-async function atomicReplaceOwnedConfig(vscode, folder, workspace, file, text, snapshot, onOwnedWrite, configFile, isCurrent) {
+async function atomicReplaceOwnedConfig(vscode: ConfigHost, folder: WorkspaceFolder, workspace: string, file: string, text: string, snapshot: FileSnapshot, onOwnedWrite: OwnedWrite | undefined, configFile: ConfigFile | undefined, isCurrent: () => boolean) {
   if (typeof configFile !== "function" || typeof onOwnedWrite !== "function") {
     throw new Error("Permission-preserving Pyright config writer and durable journal required; preserved");
   }
@@ -673,7 +727,7 @@ async function atomicReplaceOwnedConfig(vscode, folder, workspace, file, text, s
   activeConfigWrites.add(key);
   const temporary = path.join(path.dirname(file), `.graphql-desk-${randomUUID()}.tmp`);
   const nextHash = createHash("sha256").update(text, "utf8").digest("hex");
-  let proof;
+  let proof: Awaited<ReturnType<typeof configPhase>> | undefined;
   let committed = false;
   let began = false;
   let stageAttempted = false;
@@ -706,12 +760,12 @@ async function atomicReplaceOwnedConfig(vscode, folder, workspace, file, text, s
     }
     const stagedIdentity = safeIdentity(temporary, false, true);
     if (await onOwnedWrite(file, nextHash, { phase: "staged", temporaryPath: temporary,
-      token: proof.token, receipt: proof.receipt }) !== true) {
+      token: proof!.token, receipt: proof!.receipt }) !== true) {
       throw new Error("Pyright config staging permission proof could not be saved; preserved");
     }
     for (let attempt = 0; ; attempt += 1) {
       check();
-      await configPhase(configFile, folder, "verify", { token: proof.token }, proof.token);
+      await configPhase(configFile, folder, "verify", { token: proof!.token }, proof!.token);
       // No await between these final freshness guards and the atomic rename.
       check();
       const staged = readFileSafe(vscode, workspace, temporary);
@@ -720,7 +774,7 @@ async function atomicReplaceOwnedConfig(vscode, folder, workspace, file, text, s
       }
       try { fs.renameSync(temporary, file); committed = true; break; }
       catch (error) {
-        if (attempt === 3 || !["EPERM", "EACCES", "EBUSY"].includes(error.code)) throw error;
+        if (attempt === 3 || !["EPERM", "EACCES", "EBUSY"].includes((error as NodeJS.ErrnoException).code!)) throw error;
         await new Promise(resolve => setTimeout(resolve, 50 * (attempt + 1)));
       }
     }
@@ -729,9 +783,9 @@ async function atomicReplaceOwnedConfig(vscode, folder, workspace, file, text, s
     if (!sameConfigIdentity(stagedIdentity, published.identity, true) || published.hash !== nextHash) {
       throw new Error("Pyright config update could not be verified; preserved");
     }
-    await configPhase(configFile, folder, "finish", { token: proof.token }, proof.token);
+    await configPhase(configFile, folder, "finish", { token: proof!.token }, proof!.token);
     await onOwnedWrite(file, nextHash, { phase: "commit", temporaryPath: temporary,
-      token: proof.token, receipt: proof.receipt, clearPending: true });
+      token: proof!.token, receipt: proof!.receipt, clearPending: true });
     return published;
   } catch (error) {
     let clearPending = began && !stageAttempted;
@@ -739,8 +793,8 @@ async function atomicReplaceOwnedConfig(vscode, folder, workspace, file, text, s
       try {
         await discardOwnedConfigStage(vscode, folder, workspace, temporary, nextHash, async () => {
           return onOwnedWrite(file, nextHash, { phase: "discarding", temporaryPath: temporary,
-            token: proof.token, receipt: proof.receipt });
-        }, action => configPhase(configFile, folder, action, { token: proof.token }, proof.token));
+            token: proof!.token, receipt: proof!.receipt });
+        }, action => configPhase(configFile, folder, action, { token: proof!.token }, proof!.token));
         clearPending = true;
       } catch { /* Keep the receipt and any uncertain or user-edited stage. */ }
     }
@@ -753,7 +807,7 @@ async function atomicReplaceOwnedConfig(vscode, folder, workspace, file, text, s
   } finally { activeConfigWrites.delete(key); }
 }
 
-async function invokeToml(folder, text, action, worker, ownership = {}, managedPath = MANAGED_PATH) {
+async function invokeToml(folder: WorkspaceFolder, text: string, action: string, worker: Worker, ownership: EditOwnership = {}, managedPath = MANAGED_PATH) {
   const result = await worker(folder, text, action, managedPath, ownership);
   if (!result || result.ok !== true || typeof result.found !== "boolean" || typeof result.text !== "string" ||
       !(result.stub_path === null || typeof result.stub_path === "string") || !Array.isArray(result.extra_paths) ||
@@ -771,16 +825,16 @@ async function invokeToml(folder, text, action, worker, ownership = {}, managedP
     } } : {}), text: result.text };
 }
 
-function projectConfigFile(workspace) {
+function projectConfigFile(workspace: string) {
   for (const name of ["pyrightconfig.json", "pyproject.toml"]) {
     const file = path.join(workspace, name);
     try { fs.lstatSync(file); return file; }
-    catch (error) { if (error.code !== "ENOENT") throw error; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   }
   return null;
 }
 
-async function readProjectConfig(vscode, folder, worker, targetFile) {
+async function readProjectConfig(vscode: ConfigHost, folder: WorkspaceFolder, worker: Worker, targetFile?: string): Promise<InspectedConfig | MissingConfig> {
   if (!folder || folder.uri.scheme !== "file" || !path.isAbsolute(folder.uri.fsPath) || !vscode.workspace.isTrusted) {
     throw new Error("Trusted file workspace required");
   }
@@ -792,7 +846,7 @@ async function readProjectConfig(vscode, folder, worker, targetFile) {
   if (!file) return { workspace, file: null };
   if (targetFile !== undefined) {
     try { fs.lstatSync(file); }
-    catch (error) { if (error.code === "ENOENT") return { workspace, file: null }; throw error; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return { workspace, file: null }; throw error; }
   }
   const snapshot = readFileSnapshot(workspace, file);
   const format = path.basename(file) === "pyrightconfig.json" ? "jsonc" : "toml";
@@ -809,11 +863,11 @@ async function readProjectConfig(vscode, folder, worker, targetFile) {
   return { ...inspected, file, format, workspace, snapshot, identity: snapshot.identity, hash: snapshot.hash };
 }
 
-async function inspectProjectConfigRoute(vscode, folder, worker) {
+async function inspectProjectConfigRoute(vscode: ConfigHost, folder: WorkspaceFolder, worker: Worker) {
   // Native config precedence follows disk. A dirty GraphQL-only buffer cannot
   // authorize writes, but must not invalidate an unrelated existing route.
   const inspected = await readProjectConfig(vscode, folder, worker);
-  const isCurrent = ownedFile => {
+  const isCurrent = (ownedFile?: string | null) => {
     checkConfigWorkspaceOwner(vscode, folder, inspected.workspace, inspected.workspace);
     if (projectConfigFile(inspected.workspace) !== inspected.file) return false;
     if (!inspected.file) return true;
@@ -840,7 +894,7 @@ async function inspectProjectConfigRoute(vscode, folder, worker) {
   return { file: inspected.found ? inspected.file : null, isCurrent, workspaceSettingsCurrent };
 }
 
-async function updateProjectConfig(vscode, folder, action, worker, ownership = {}, managedPath = MANAGED_PATH, onOwnedWrite, configFile, isCurrent = () => true, targetFile) {
+async function updateProjectConfig(vscode: ConfigHost, folder: WorkspaceFolder, action: string, worker: Worker, ownership: EditOwnership = {}, managedPath = MANAGED_PATH, onOwnedWrite?: OwnedWrite, configFile?: ConfigFile, isCurrent = () => true, targetFile?: string): Promise<(ConfigInspection & { text: string; file: string; format: "jsonc" | "toml"; workspace: string; identity?: fs.BigIntStats; hash?: string; snapshot?: FileSnapshot }) | null> {
   const inspected = await readProjectConfig(vscode, folder, worker, targetFile);
   if (!inspected.found) return null;
   const { workspace, file, format, snapshot } = inspected;
@@ -857,7 +911,7 @@ async function updateProjectConfig(vscode, folder, action, worker, ownership = {
     await invokeToml(folder, snapshot.text, action, worker, ownership, managedPath);
   if (action === "prepare_stub_path" && update.executionEnvironments.some(environment => environment.hasExtraPaths &&
       !environment.extraPaths.some(value => normalized(path.resolve(path.dirname(file), value)) ===
-        normalized(path.resolve(path.dirname(file), ownership.customStubPath))))) {
+        normalized(path.resolve(path.dirname(file), ownership.customStubPath!))))) {
     throw new Error("Custom stub execution environment coverage changed during setup; preserved");
   }
   const published = update.text !== snapshot.text
@@ -867,7 +921,7 @@ async function updateProjectConfig(vscode, folder, action, worker, ownership = {
     hash: createHash("sha256").update(update.text, "utf8").digest("hex") };
 }
 
-async function createManagedProjectConfig(vscode, folder, workspaceState, worker, { onOwnedWrite = () => {}, onOwnership = () => {}, configFile, ownerCurrent } = {}) {
+async function createManagedProjectConfig(vscode: ConfigHost, folder: WorkspaceFolder, workspaceState: WorkspaceState, worker: Worker, { onOwnedWrite = () => {}, onOwnership = () => {}, configFile, ownerCurrent }: ProjectOptions = {}) {
   if (!folder || folder.uri.scheme !== "file" || !path.isAbsolute(folder.uri.fsPath) || !vscode.workspace.isTrusted) {
     throw new Error("Trusted file workspace required");
   }
@@ -876,17 +930,17 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
   await recoverPendingConfigWrite(vscode, folder, workspace, workspaceState, configFile);
   const key = stateKey(workspace);
   const persisted = readPersistentOwner(workspace);
-  let saved = workspaceState?.get?.(key) ?? persisted?.value;
+  let saved: OwnerData | undefined = workspaceState?.get?.<OwnerData>(key) ?? persisted?.value;
   const routingRelease = saved?.version === 3 && saved.phase === "release" && saved.routing === true;
-  const routingTarget = routingRelease ? path.join(workspace, saved.file ?? "") : undefined;
-  let inspected = await readProjectConfig(vscode, folder, worker, routingTarget);
+  const routingTarget = routingRelease ? path.join(workspace, saved!.file ?? "") : undefined;
+  let inspected: RoutedConfig | MissingConfig = await readProjectConfig(vscode, folder, worker, routingTarget);
   if (!inspected.found) {
     if (!routingRelease) return null;
     inspected = { extraPaths: [], executionEnvironments: [], stubPath: null, hasStubPath: false,
-      ...inspected, file: routingTarget, format: path.basename(routingTarget) === "pyrightconfig.json" ? "jsonc" : "toml" };
+      ...inspected, file: routingTarget!, format: path.basename(routingTarget!) === "pyrightconfig.json" ? "jsonc" : "toml" };
   }
   const originalOnOwnedWrite = onOwnedWrite;
-  let activeConfigHash = inspected.hash;
+  let activeConfigHash: string | null | undefined = inspected.hash;
   onOwnedWrite = async (filename, fingerprint, operation) => {
     if (!operation) return originalOnOwnedWrite(filename, fingerprint);
     const key = pendingConfigWriteKey(workspace);
@@ -904,7 +958,7 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
         throw error;
       }
     }
-    const pending = workspaceState.get(key);
+    const pending = workspaceState.get<PendingConfig>(key);
     if (!pending || pending.version !== 2 || pending.temporaryPath !== operation.temporaryPath ||
         pending.file !== path.relative(workspace, filename).split(path.sep).join("/") ||
         fingerprint !== null && pending.hash !== fingerprint) {
@@ -934,7 +988,7 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
     return result;
   };
   let ownerHash = persisted?.hash ?? null;
-  const ownerCreatedDirectories = [];
+  const ownerCreatedDirectories: [string, fs.Stats][] = [];
   const fileKey = path.relative(workspace, inspected.file).split(path.sep).join("/");
   const configDirectory = path.dirname(inspected.file);
   const managedRoot = normalized(path.resolve(configDirectory, MANAGED_PATH));
@@ -942,19 +996,19 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
   const generationKeys = managedStateKeys(workspace, stateSuffix);
   const pythonSettings = pythonStubSettings(vscode, folder, workspace);
   const initialPythonSnapshot = pythonSettings.snapshot();
-  const configPaths = config => [config.stubPath ?? "typings", ...config.extraPaths,
+  const configPaths = (config: ConfigPaths) => [config.stubPath ?? "typings", ...config.extraPaths,
     ...config.executionEnvironments.flatMap(item => item.extraPaths)];
-  const resolvesToManagedRoot = value => normalized(path.resolve(configDirectory, value)) === managedRoot;
-  const hasGlob = value => value.includes("*") || value.includes("?") || /[\[\]{}]/.test(value);
+  const resolvesToManagedRoot = (value: string) => normalized(path.resolve(configDirectory, value)) === managedRoot;
+  const hasGlob = (value: string) => value.includes("*") || value.includes("?") || /[\[\]{}]/.test(value);
   if (configPaths(inspected).some(hasGlob)) {
     throw new Error("Pyright stubPath/extraPaths globs cannot be checked for generated-package collisions; preserved");
   }
   if (configPaths(inspected).some(resolvesToManagedRoot) && !saved) {
     throw new Error("Pyright config aliases the reserved GraphQL Desk path; preserved");
   }
-  const validOwnership = value => value && typeof value.topLevel === "boolean" &&
+  const validOwnership = (value: ExtraOwnership | null | undefined) => value && typeof value.topLevel === "boolean" &&
     Array.isArray(value.executionEnvironmentRoots) && value.executionEnvironmentRoots.every(root => typeof root === "string");
-  const validProjectOwner = value => value && value.version === 3 && value.file === fileKey &&
+  const validProjectOwner = (value: OwnerData | null | undefined) => value && value.version === 3 && value.file === fileKey &&
     value.path === MANAGED_PATH && value.format === inspected.format && typeof value.originalStubPathPresent === "boolean" &&
     (value.originalStubPath === null || typeof value.originalStubPath === "string") && typeof value.customStubPath === "string" &&
     typeof value.customStubPathAdded === "boolean" && typeof value.removeExtraPathsKey === "boolean" &&
@@ -971,21 +1025,21 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
   }
   if (saved?.version === 3 && !validProjectOwner(saved)) throw new Error("GraphQL Desk Pyright config ownership changed; preserved");
   if (saved && ![2, 3].includes(saved.version)) throw new Error("GraphQL Desk Pyright config ownership changed; preserved");
-  const pendingSelectionIs = (selection, from, to) => typeof from === "string" && typeof to === "string" && from !== to &&
+  const pendingSelectionIs = (selection: Selection | undefined, from: string | undefined, to: string | undefined): selection is Selection & { current: string } => typeof from === "string" && typeof to === "string" && from !== to &&
     selection?.base === MANAGED_PATH && selection.pending === true && selection.previousPresent === true &&
     Object.keys(selection).sort().join(",") === "base,current,pending,previous,previousPresent" &&
     selection.previous === from && selection.current === to;
   if (saved?.phase === "active" && persisted?.value?.phase === "rotate") {
     const intent = persisted.value;
     const previous = { ...intent, phase: "active", pythonStubPath: { ...intent.pythonStubPath, pending: undefined } };
-    const selection = workspaceState?.get?.(generationKeys.stateKey);
+    const selection = workspaceState?.get?.<Selection>(generationKeys.stateKey);
     const rollback = (selection?.base === MANAGED_PATH && selection.current === intent.currentStubPath && selection.currentPresent === true &&
       Object.keys(selection).sort().join(",") === "base,current,currentPresent") ||
       (intent.pythonStubPath?.current === intent.currentStubPath &&
         pendingSelectionIs(selection, intent.pythonStubPath.pending, intent.currentStubPath));
     const forward = intent.pythonStubPath?.current === intent.currentStubPath &&
       pendingSelectionIs(selection, intent.currentStubPath, intent.pythonStubPath.pending) &&
-      validHash(workspaceState?.get?.(generationKeys.generationStateKey)?.[path.basename(selection.current)]) &&
+      validHash(workspaceState?.get?.<Record<string, string>>(generationKeys.generationStateKey)?.[path.basename(selection.current!)]) &&
       isManagedGeneration(workspace, selection.current, MANAGED_PATH);
     if (!validProjectOwner(intent) || JSON.stringify(saved) !== JSON.stringify(previous) ||
         !rollback && !forward) {
@@ -994,8 +1048,8 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
     // The disk intent commits before VS Code saves its matching active record.
     if (rollback) saved = intent;
   }
-  const ownerWriteState = { pending: null };
-  const persistOwner = async (value, phaseCurrent, admissionCurrent = () => true, originalStage) => {
+  const ownerWriteState: OwnerWriteState = { pending: null };
+  const persistOwner = async (value: OwnerData, phaseCurrent: () => boolean, admissionCurrent = () => true, originalStage?: OwnerStage) => {
     if (typeof phaseCurrent !== "function") throw new Error("Owner-record phase guard required");
     const lock = normalized(workspace);
     if (activeConfigWrites.has(lock)) throw new Error("Another Pyright config or owner write is pending; preserved");
@@ -1003,12 +1057,12 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
     const savedSnapshot = JSON.stringify(saved);
     let stateSnapshot = JSON.stringify(workspaceState?.get?.(key));
     const pythonSnapshot = JSON.stringify(pythonSettings.snapshot());
-    const capture = filename => {
+    const capture = (filename: string) => {
       try { return readFileSafe(vscode, workspace, filename); }
-      catch (error) { if (error.code === "ENOENT") return null; throw error; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
     };
     const inputs = [inspected.file, ...(inspected.format === "toml" ? [path.join(workspace, "pyrightconfig.json")] : [])]
-      .map(filename => [filename, capture(filename)]);
+      .map((filename): [string, FileSnapshot | null] => [filename, capture(filename)]);
     const complete = () => {
       checkConfigWorkspace(vscode, folder, workspace, inspected.file);
       if (JSON.stringify(workspaceState?.get?.(key)) !== stateSnapshot) throw new Error("GraphQL Desk owner state changed; preserved");
@@ -1030,7 +1084,7 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
         complete();
         if (admissionCurrent() !== true) throw new Error("GraphQL Desk owner phase or Python settings changed; preserved");
       },
-      cleanup(filename, identity) {
+      cleanup(filename: string, identity?: Identity) {
         checkConfigWorkspace(vscode, folder, workspace, filename);
         if (vscode.workspace.textDocuments?.some(document => {
           if (!document.isDirty || !["file", "untitled"].includes(document.uri.scheme) || !document.uri.fsPath) return false;
@@ -1042,7 +1096,7 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
     activeConfigWrites.add(lock);
     try {
       const written = await writePersistentOwner(workspace, value, ownerHash, ownerCreatedDirectories, ownerWriteState, guards);
-      const stage = ownerWriteState.pending;
+      const stage = ownerWriteState.pending!;
       guards.complete();
       guards.cleanup(stage.file, stage.identity);
       verifyOwnerStage(stage);
@@ -1071,12 +1125,12 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
   const customStubPathAdded = saved?.version === 3 ? saved.customStubPathAdded :
     !inspected.extraPaths.some(value => normalized(path.resolve(configDirectory, value)) === normalized(path.resolve(configDirectory, customStubPath)));
   const removeExtraPathsKey = saved?.version === 3 ? saved.removeExtraPathsKey : saved?.version === 2
-    ? saved.ownership.topLevel : !inspected.hasExtraPaths;
+    ? saved.ownership!.topLevel : !inspected.hasExtraPaths;
   const originalStubPathPresent = saved?.version === 3 ? saved.originalStubPathPresent : inspected.hasStubPath;
   const originalStubPath = saved?.version === 3 ? saved.originalStubPath : inspected.stubPath;
-  const hasCustomPath = values => values.some(value => normalized(path.resolve(configDirectory, value)) ===
+  const hasCustomPath = (values: string[]) => values.some(value => normalized(path.resolve(configDirectory, value)) ===
     normalized(path.resolve(configDirectory, customStubPath)));
-  const legacyEnvironmentRoots = saved?.version === 2 ? saved.ownership.executionEnvironmentRoots : [];
+  const legacyEnvironmentRoots = saved?.version === 2 ? saved.ownership!.executionEnvironmentRoots : [];
   const customStubPathEnvironmentRoots = saved?.version === 3 ? saved.customStubPathEnvironmentRoots ?? [] :
     inspected.executionEnvironments.filter(environment => environment.hasExtraPaths && !hasCustomPath(environment.extraPaths) &&
       !(legacyEnvironmentRoots.includes(environment.root) && environment.extraPaths.length === 1 && environment.extraPaths[0] === MANAGED_PATH))
@@ -1087,11 +1141,11 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
   }
   if (saved?.version === 3 && (!saved.pythonStubPath || saved.customStubPathEnvironmentRoots === undefined)) {
     const current = pythonSettings.effective();
-    saved = { ...saved, customStubPathEnvironmentRoots,
+    saved = { ...saved!, customStubPathEnvironmentRoots,
       pythonStubPath: saved.pythonStubPath ?? { snapshot: initialPythonSnapshot, current: current || "" } };
-    await persistOwner(saved, ownerCurrent);
+    await persistOwner(saved!, ownerCurrent);
   }
-  let pythonOwner = saved?.pythonStubPath ?? { snapshot: initialPythonSnapshot, current: pythonSettings.effective() || "" };
+  let pythonOwner: PythonOwner = saved?.pythonStubPath ?? { snapshot: initialPythonSnapshot, current: pythonSettings.effective() || "" };
   let expectedPythonSnapshot = JSON.stringify(initialPythonSnapshot);
   const configurationCurrent = () => {
     if (pythonSettings.dirty()) throw new Error("Dirty workspace settings; preserved");
@@ -1099,7 +1153,7 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
     if (JSON.stringify(pythonSettings.snapshot()) !== expectedPythonSnapshot) throw new Error("Pylance Python stub settings changed; preserved");
     return true;
   };
-  const setPythonStubPath = async (value, expected = pythonOwner.current) => {
+  const setPythonStubPath = async (value: string, expected = pythonOwner.current) => {
     if (pythonSettings.dirty()) throw new Error("Dirty workspace settings; preserved");
     validatePythonStubPath(pythonSettings, expected);
     if (JSON.stringify(pythonSettings.snapshot()) !== expectedPythonSnapshot) throw new Error("Pylance Python stub settings changed; preserved");
@@ -1137,34 +1191,34 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
     }
     validatePythonStubPath(pythonSettings, effectiveOriginal || "");
   };
-  const legacyOwnership = saved?.version === 2 ? saved.ownership : saved?.version === 3 ? saved.legacyOwnership : null;
+  const legacyOwnership = saved?.version === 2 ? saved.ownership! : saved?.version === 3 ? saved.legacyOwnership : null;
   const restoreOwnership = { customStubPath, customStubPathAdded, removeExtraPathsKey,
     originalStubPathPresent, originalStubPath,
     ...(customStubPathEnvironmentRoots.length ? { executionEnvironmentRoots: customStubPathEnvironmentRoots } : {}) };
-  const managedAliases = config => configPaths(config).some(value => resolvesToManagedRoot(value));
-  const managedSearchAliases = config => [...config.extraPaths, ...config.executionEnvironments.flatMap(item => item.extraPaths)]
+  const managedAliases = (config: ConfigPaths) => configPaths(config).some(value => resolvesToManagedRoot(value));
+  const managedSearchAliases = (config: ConfigPaths) => [...config.extraPaths, ...config.executionEnvironments.flatMap(item => item.extraPaths)]
     .some(value => value !== MANAGED_PATH && (resolvesToManagedRoot(value) || typeof value === "string" &&
       normalized(path.resolve(configDirectory, value)).startsWith(`${managedRoot}${path.sep}`) &&
       isManagedGeneration(workspace, path.relative(workspace, path.resolve(configDirectory, value)).split(path.sep).join("/"), MANAGED_PATH)));
-  const inspectLatest = async () => {
+  const inspectLatest = async (): Promise<InspectedConfig> => {
     const latest = await readProjectConfig(vscode, folder, worker, routingTarget);
-    if (routingRelease && !latest.found) return latest;
+    if (routingRelease && !latest.found) return latest as InspectedConfig;
     if (!latest.found || path.resolve(latest.file) !== path.resolve(inspected.file)) {
       throw new Error("Effective Pyright config changed while GraphQL Desk owned stubPath; preserved");
     }
     return latest;
   };
-  const customPathPresent = config => config.extraPaths.includes(customStubPath);
-  const customEnvironmentPathsPresent = (config, requireCoverage = true) => (!requireCoverage || config.executionEnvironments.every(environment =>
+  const customPathPresent = (config: ConfigPaths) => config.extraPaths.includes(customStubPath);
+  const customEnvironmentPathsPresent = (config: ConfigPaths, requireCoverage = true) => (!requireCoverage || config.executionEnvironments.every(environment =>
     !environment.hasExtraPaths || hasCustomPath(environment.extraPaths))) && customStubPathEnvironmentRoots.every(root => {
     const environment = config.executionEnvironments.find(item => item.root === root);
     return environment?.hasExtraPaths && environment.extraPaths.filter(value => value === customStubPath).length === 1;
   });
-  const customEnvironmentPathsRemain = config => customStubPathEnvironmentRoots.some(root =>
+  const customEnvironmentPathsRemain = (config: ConfigPaths) => customStubPathEnvironmentRoots.some(root =>
     config.executionEnvironments.find(item => item.root === root)?.extraPaths.includes(customStubPath));
-  const isManagedSelection = value => value === MANAGED_PATH || typeof value === "string" &&
+  const isManagedSelection = (value: unknown) => value === MANAGED_PATH || typeof value === "string" &&
     normalized(path.resolve(configDirectory, value)).startsWith(`${managedRoot}${path.sep}`);
-  const genericOwner = workspaceState?.get?.(generationKeys.stateKey);
+  const genericOwner = workspaceState?.get?.<Selection>(generationKeys.stateKey);
 
   if (saved?.version === 3 && saved.phase === "release") {
     if (genericOwner !== undefined && (genericOwner?.base !== MANAGED_PATH ||
@@ -1218,9 +1272,9 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
         ...restoreOwnership, expectedStubPathPresent: latest.hasStubPath, expectedStubPath: latest.stubPath,
       }, MANAGED_PATH, onOwnedWrite, configFile, () => configurationCurrent() && cleanupCurrent(), routingTarget);
       cleanupCurrent();
-      if (released.hasStubPath !== saved.originalStubPathPresent ||
-          saved.originalStubPathPresent && released.stubPath !== saved.originalStubPath ||
-          saved.customStubPathAdded && customPathPresent(released) || customEnvironmentPathsRemain(released)) {
+      if (released!.hasStubPath !== saved.originalStubPathPresent ||
+          saved.originalStubPathPresent && released!.stubPath !== saved.originalStubPath ||
+          saved.customStubPathAdded && customPathPresent(released!) || customEnvironmentPathsRemain(released!)) {
         throw new Error("GraphQL Desk Pyright config cleanup could not be verified; preserved");
       }
     }
@@ -1231,7 +1285,7 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
         if (!sameConfigIdentity(current.identity, latest.identity) || current.hash !== latest.hash) throw new Error("Pyright routing recovery changed; preserved");
       } else {
         try { fs.lstatSync(inspected.file); throw new Error("Pyright routing target appeared; preserved"); }
-        catch (error) { if (error.code !== "ENOENT") throw error; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
       }
     }
     await restorePythonStubPath();
@@ -1239,16 +1293,16 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
     if (JSON.stringify(pythonSettings.snapshot()) !== JSON.stringify(pythonOwner.snapshot)) throw new Error("Pyright cleanup inputs changed; preserved");
     // Releasing a setting is not evidence that readers released its generation files.
     await updateManagedState(workspaceState, generationKeys.stateKey, undefined, () => cleanupCurrent() &&
-      JSON.stringify(workspaceState?.get?.(generationKeys.stateKey)) === JSON.stringify(genericOwner));
-    if (workspaceState?.get?.(generationKeys.stateKey) !== undefined) throw new Error("Pyright generation ownership changed during cleanup; preserved");
+      JSON.stringify(workspaceState?.get?.<Selection>(generationKeys.stateKey)) === JSON.stringify(genericOwner));
+    if (workspaceState?.get?.<Selection>(generationKeys.stateKey) !== undefined) throw new Error("Pyright generation ownership changed during cleanup; preserved");
     cleanupCurrent();
     await clearOwner();
     if (!routeCurrent()) throw new Error("Pyright routing recovery changed; preserved");
     return createManagedProjectConfig(vscode, folder, workspaceState, worker, { onOwnedWrite: originalOnOwnedWrite, onOwnership, configFile, ownerCurrent });
   }
 
-  let recoveredRollbackConfig;
-  let checkRecoveredRollback;
+  let recoveredRollbackConfig: InspectedConfig | undefined;
+  let checkRecoveredRollback: (() => void) | undefined;
   if (saved?.version === 3 && saved.phase === "rotate") {
     const pending = genericOwner;
     const previous = saved.currentStubPath;
@@ -1260,23 +1314,23 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
     const rollbackToBase = rollback && target === MANAGED_PATH;
     const proofSetting = rollbackToBase ? previous : target;
     if (saved.pythonStubPath?.current !== previous || (!rollback && !pendingSelectionIs(pending, previous, target)) || typeof target !== "string" ||
-        !isManagedGeneration(workspace, proofSetting, MANAGED_PATH)) {
+        !isManagedGeneration(workspace, proofSetting!, MANAGED_PATH)) {
       throw new Error("Interrupted Pylance generation rotation is incomplete; preserved");
     }
     let latest = await inspectLatest();
     const pythonCurrent = pythonSettings.effective() || "";
-    const settledOwner = { ...saved, phase: "active", currentStubPath: target,
+    const settledOwner: OwnerData = { ...saved, phase: "active", currentStubPath: target,
       pythonStubPath: { ...saved.pythonStubPath, current: target, pending: undefined } };
     let recoveryCurrent = ownerCurrent;
     let repairOwnerMemento;
-    let recoveredRollbackOwnerIdentity;
+    let recoveredRollbackOwnerIdentity: fs.BigIntStats | undefined;
     if (rollback) {
       // The original selection can be settled when its rollback reaches disk.
       const diskOwner = JSON.stringify(persisted?.value);
       const ownerAlreadySettled = pending.current === target && pythonCurrent === target &&
         diskOwner === JSON.stringify(settledOwner);
       const nativePending = latest.stubPath === previous;
-      if (!latest.hasStubPath || ![previous, target].includes(latest.stubPath) || previous === target ||
+      if (!latest.hasStubPath || ![previous, target].includes(latest.stubPath!) || previous === target ||
           ![previous, target].includes(pythonCurrent) || pending.current === target && pythonCurrent !== target ||
           nativePending && (pending.current !== previous || pythonCurrent !== previous) ||
           !persisted || !ownerAlreadySettled && diskOwner !== JSON.stringify(saved) ||
@@ -1284,23 +1338,23 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
           managedSearchAliases(latest)) {
         throw new Error("Interrupted Pylance rollback ownership changed; preserved");
       }
-      const proofSettings = [proofSetting, ...(nativePending && !rollbackToBase ? [previous] : [])];
+      const proofSettings = [proofSetting!, ...(nativePending && !rollbackToBase ? [previous] : [])];
       if (proofSettings.some(setting => !isManagedGeneration(workspace, setting, MANAGED_PATH) ||
-          !validHash(workspaceState?.get?.(generationKeys.generationStateKey)?.[path.basename(setting)]))) {
+          !validHash(workspaceState?.get?.<Record<string, string>>(generationKeys.generationStateKey)?.[path.basename(setting)]))) {
         throw new Error("Interrupted Pylance rollback proof changed; preserved");
       }
       const proofs = proofSettings.map(setting => generationFiles(vscode, workspace, path.resolve(workspace, setting)));
       const proof = proofs[0];
       const directory = proof.directory;
-      let checkBaseLayout;
+      let checkBaseLayout: (() => void) | undefined;
       if (rollbackToBase) {
         const generations = path.dirname(directory);
         const base = path.dirname(generations);
         const baseKey = normalized(base);
         const ancestors = [workspace, path.dirname(base), base, generations]
-          .map(folder => [folder, safeIdentity(folder, true, true)]);
+          .map((folder): Ancestor => [folder, safeIdentity(folder, true, true)]);
         const layoutError = "Interrupted Pylance rollback managed base changed; preserved";
-        const scan = (folder, limit, admit) => {
+        const scan = (folder: string, limit: number, admit: (name: string) => boolean) => {
           const entries = fs.opendirSync(folder);
           try {
             for (let count = 0; ; count += 1) {
@@ -1310,13 +1364,13 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
             }
           } finally { entries.closeSync(); }
         };
-        const exactEntries = (folder, names) => {
+        const exactEntries = (folder: string, names: string[]) => {
           const expected = new Set(names);
           scan(folder, expected.size, name => expected.delete(name));
           if (expected.size) throw new Error(layoutError);
         };
-        const registered = () => workspaceState?.get?.(generationKeys.generationStateKey);
-        const siblings = new Map();
+        const registered = () => workspaceState?.get?.<Record<string, string>>(generationKeys.generationStateKey);
+        const siblings = new Map<string, { sibling: string; identity: fs.BigIntStats; manifest: string; snapshot: FileSnapshot; fingerprint: string }>();
         let remaining = MAX_GENERATION_MANIFEST_BYTES;
         scan(generations, MAX_OWNER_DIRECTORY_ENTRIES, name => {
           if (name === proof.manifest.id) return true;
@@ -1365,18 +1419,18 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
       recoveredRollbackOwnerIdentity = ownerIdentity;
       let selection = JSON.stringify(pending);
       recoveryCurrent = () => {
-        if (ownerCurrent() !== true || JSON.stringify(workspaceState?.get?.(generationKeys.stateKey)) !== selection ||
+        if (ownerCurrent() !== true || JSON.stringify(workspaceState?.get?.<Selection>(generationKeys.stateKey)) !== selection ||
             managedSearchAliases(latest) ||
-            !isManagedGeneration(workspace, proofSetting, MANAGED_PATH)) {
+            !isManagedGeneration(workspace, proofSetting!, MANAGED_PATH)) {
           throw new Error("Interrupted Pylance rollback proof changed; preserved");
         }
         for (const captured of proofs) {
           const verified = captured.verify();
-          if (workspaceState?.get?.(generationKeys.generationStateKey)?.[captured.manifest.id] !== captured.manifestFingerprint ||
+          if (workspaceState?.get?.<Record<string, string>>(generationKeys.generationStateKey)?.[captured.manifest.id] !== captured.manifestFingerprint ||
               verified.manifestFingerprint !== captured.manifestFingerprint ||
               !same(verified.identity, captured.identity) || !same(verified.manifestIdentity, captured.manifestIdentity) ||
-              [...captured.files].some(([file, value]) => !verified.files.has(file) || !same(verified.files.get(file).identity, value.identity)) ||
-              [...captured.directories].some(([file, value]) => !verified.directories.has(file) || !same(verified.directories.get(file), value))) {
+              [...captured.files].some(([file, value]) => !verified.files.has(file) || !same(verified.files.get(file)!.identity, value.identity)) ||
+              [...captured.directories].some(([file, value]) => !verified.directories.has(file) || !same(verified.directories.get(file)!, value))) {
             throw new Error("Interrupted Pylance rollback proof changed; preserved");
           }
         }
@@ -1424,7 +1478,7 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
       };
       recoveredRollbackConfig = latest;
     } else {
-      if (![pending.previous, target].includes(latest.stubPath)) {
+      if (![pending.previous, target].includes(latest.stubPath!)) {
         throw new Error("Pyright stubPath changed during interrupted rotation; preserved");
       }
       if (![saved.pythonStubPath.current, saved.pythonStubPath.pending, target].includes(pythonCurrent)) {
@@ -1435,16 +1489,16 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
       if (pythonCurrent !== target) await setPythonStubPath(target, pythonCurrent);
     }
     saved = settledOwner;
-    pythonOwner = saved.pythonStubPath;
+    pythonOwner = saved.pythonStubPath!;
     if (repairOwnerMemento) await repairOwnerMemento();
     else {
-      const publication = await persistOwner(saved, recoveryCurrent);
+      const publication = await persistOwner(saved!, recoveryCurrent);
       if (rollback) recoveredRollbackOwnerIdentity = publication.stage.identity;
     }
     if (rollback) {
       const owner = JSON.stringify(settledOwner);
       checkRecoveredRollback = () => {
-        if (!sameConfigIdentity(recoveredRollbackOwnerIdentity, safeIdentity(ownerFile(workspace), false, true)) ||
+        if (!sameConfigIdentity(recoveredRollbackOwnerIdentity!, safeIdentity(ownerFile(workspace), false, true)) ||
             readPersistentOwner(workspace)?.hash !== ownerHash ||
             JSON.stringify(workspaceState?.get?.(key)) !== owner) {
           throw new Error("Interrupted Pylance rollback owner changed; preserved");
@@ -1464,18 +1518,18 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
     }
     if (managedSearchAliases(latest)) {
       if (recoveredRollbackConfig) throw new Error("Pyright search paths changed after interrupted rollback recovery; preserved");
-      latest = await updateProjectConfig(vscode, folder, "remove_stale_generations", worker, {}, MANAGED_PATH, onOwnedWrite, configFile, configurationCurrent);
+      latest = (await updateProjectConfig(vscode, folder, "remove_stale_generations", worker, {}, MANAGED_PATH, onOwnedWrite, configFile, configurationCurrent)) as InspectedConfig;
     }
     if (latest.stubPath !== saved.currentStubPath || !latest.hasStubPath ||
         saved.customStubPathAdded && !customPathPresent(latest) || !customEnvironmentPathsPresent(latest) ||
         managedAliases(latest) && !isManagedSelection(latest.stubPath) || managedSearchAliases(latest)) {
-      const pending = workspaceState?.get?.(generationKeys.stateKey);
+      const pending = workspaceState?.get?.<Selection>(generationKeys.stateKey);
       if (pending?.pending === true && pending.current === latest.stubPath && pending.previous === saved.currentStubPath && isManagedSelection(latest.stubPath)) {
-        saved = { ...saved, currentStubPath: latest.stubPath };
-        await persistOwner(saved, ownerCurrent);
+        saved = { ...saved!, currentStubPath: latest.stubPath! };
+        await persistOwner(saved!, ownerCurrent);
       } else if (pending?.release === true && latest.stubPath === (saved.originalStubPath ?? "")) {
-        saved = { ...saved, phase: "release", currentStubPath: latest.stubPath };
-        await persistOwner(saved, ownerCurrent);
+        saved = { ...saved!, phase: "release", currentStubPath: latest.stubPath! };
+        await persistOwner(saved!, ownerCurrent);
         return createManagedProjectConfig(vscode, folder, workspaceState, worker, { onOwnedWrite: originalOnOwnedWrite, onOwnership, configFile, ownerCurrent });
       } else {
         throw new Error("GraphQL Desk Pyright stubPath ownership changed; preserved");
@@ -1487,8 +1541,8 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
     if (saved?.version === 3) {
       const latest = await inspectLatest();
       if (latest.stubPath === MANAGED_PATH && (!saved.customStubPathAdded || customPathPresent(latest)) && customEnvironmentPathsPresent(latest)) {
-        saved = { ...saved, phase: "active", currentStubPath: MANAGED_PATH };
-        await persistOwner(saved, ownerCurrent);
+        saved = { ...saved!, phase: "active", currentStubPath: MANAGED_PATH };
+        await persistOwner(saved!, ownerCurrent);
       } else if ((latest.hasStubPath === saved.originalStubPathPresent) &&
           (!latest.hasStubPath || latest.stubPath === saved.originalStubPath)) {
         inspected.stubPath = latest.stubPath;
@@ -1499,12 +1553,12 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
     if (!saved || saved.version === 2 || saved.phase === "prepare") {
       const current = saved?.version === 3 ? await inspectLatest() : inspected;
       if (!saved && managedAliases(current)) throw new Error("Pyright config aliases the reserved GraphQL Desk path; preserved");
-      const legacy = saved?.version === 2 ? saved.ownership : saved?.version === 3 ? saved.legacyOwnership : null;
-      const owner = saved?.version === 3 ? saved : {
+      const legacy = saved?.version === 2 ? saved.ownership! : saved?.version === 3 ? saved.legacyOwnership : null;
+      const owner: OwnerData = saved?.version === 3 ? saved : {
         version: 3, file: fileKey, format: inspected.format, path: MANAGED_PATH,
         originalStubPathPresent, originalStubPath: originalStubPath ?? null,
         customStubPath, customStubPathAdded, customStubPathEnvironmentRoots, removeExtraPathsKey,
-        currentStubPath: current.hasStubPath ? current.stubPath : "", phase: "prepare",
+        currentStubPath: current.hasStubPath ? current.stubPath! : "", phase: "prepare",
         pythonStubPath: { snapshot: initialPythonSnapshot, current: pythonSettings.effective() || "" },
         legacyOwnership: legacy,
       };
@@ -1519,15 +1573,15 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
           legacyTopLevel: legacy?.topLevel === true,
           legacyExecutionEnvironmentRoots: Array.isArray(legacy?.executionEnvironmentRoots) ? legacy.executionEnvironmentRoots : [],
         }, MANAGED_PATH, onOwnedWrite, configFile, configurationCurrent);
-      if (prepared.stubPath !== MANAGED_PATH || !prepared.hasStubPath ||
-          customStubPathAdded && !prepared.extraPaths.includes(customStubPath) || !customEnvironmentPathsPresent(prepared)) {
+      if (prepared!.stubPath !== MANAGED_PATH || !prepared!.hasStubPath ||
+          customStubPathAdded && !prepared!.extraPaths.includes(customStubPath) || !customEnvironmentPathsPresent(prepared!)) {
         throw new Error("GraphQL Desk managed Pyright stubPath could not be verified; preserved");
       }
       const pythonCurrent = pythonSettings.effective() || "";
       if (pythonCurrent !== MANAGED_PATH) await setPythonStubPath(MANAGED_PATH, pythonCurrent);
       saved = { ...owner, currentStubPath: MANAGED_PATH, phase: "active",
         pythonStubPath: { ...pythonOwner, current: MANAGED_PATH } };
-      await persistOwner(saved, ownerCurrent);
+      await persistOwner(saved!, ownerCurrent);
     }
   }
 
@@ -1535,30 +1589,30 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
   const activeConfig = await inspectLatest();
   checkRecoveredRollback?.();
   activeConfigHash = activeConfig.hash;
-  const preflight = ensureWorkspaceRoot(workspace, Boolean(saved?.version === 2 || saved?.version === 3));
-  let currentSetting = saved.currentStubPath;
+  const preflight = ensureWorkspaceRoot(workspace, Boolean((saved as OwnerData | undefined)?.version === 2 || saved?.version === 3));
+  let currentSetting: string | undefined = saved.currentStubPath;
   let currentPresent = true;
   // Publish ownership before awaiting the generation root. The controller may
   // check an in-flight snapshot while the root is being initialized.
-  const notifyOwnership = () => onOwnership(inspected.format === "toml" ? inspected.file : null, currentSetting,
-    saved.originalStubPath, saved.originalStubPathPresent);
+  const notifyOwnership = () => onOwnership(inspected.format === "toml" ? inspected.file : null, currentSetting!,
+    saved!.originalStubPath, saved!.originalStubPathPresent);
   if (!checkRecoveredRollback) notifyOwnership();
   const assertEffectiveOwner = async (requireCustomCoverage = true) => {
     const latest = await inspectLatest();
     if (managedSearchAliases(latest)) throw new Error("Pyright search paths alias the reserved GraphQL Desk path; ownership preserved");
     if (!latest.hasStubPath || latest.stubPath !== currentSetting ||
-        saved.customStubPathAdded && !customPathPresent(latest) || !customEnvironmentPathsPresent(latest, requireCustomCoverage) ||
+        saved!.customStubPathAdded && !customPathPresent(latest) || !customEnvironmentPathsPresent(latest, requireCustomCoverage) ||
         managedAliases(latest) && !isManagedSelection(latest.stubPath)) {
       throw new Error("GraphQL Desk Pyright stubPath ownership changed; preserved");
     }
     return latest;
   };
   const config = {
-    get: (_key, fallback) => currentPresent ? currentSetting : fallback,
+    get: (_key: string, fallback: string) => currentPresent ? currentSetting! : fallback,
     inspect: () => currentPresent ? { workspaceValue: currentSetting } : {},
-    async update(_key, value, _target, generationCurrent = () => true) {
+    async update(_key: string, value: unknown, _target: ConfigurationTarget, generationCurrent = () => true) {
       const latest = await assertEffectiveOwner();
-      const restoring = saved.originalStubPathPresent ? value === saved.originalStubPath : value === undefined;
+      const restoring = saved!.originalStubPathPresent ? value === saved!.originalStubPath : value === undefined;
       const target = typeof value === "string" ? value : MANAGED_PATH;
       const restoringManagedBase = target === MANAGED_PATH;
       const ownership = { expectedStubPathPresent: latest.hasStubPath, expectedStubPath: latest.stubPath,
@@ -1566,12 +1620,12 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
       if (restoring) throw new Error("Project Pyright stubPath restoration is handled by GraphQL Desk cleanup; preserved");
       if (pythonSettings.dirty()) throw new Error("Dirty workspace settings; preserved");
       validatePythonStubPath(pythonSettings, pythonOwner.current || "");
-      const previousOwner = saved;
+      const previousOwner = saved!;
       const previousOwnerSnapshot = JSON.stringify(saved);
       const previousPython = pythonOwner;
       const pythonSnapshot = JSON.stringify(pythonSettings.snapshot());
-      const selectionSnapshot = JSON.stringify(workspaceState?.get?.(generationKeys.stateKey));
-      saved = { ...saved, phase: "rotate", pythonStubPath: { ...pythonOwner, pending: target } };
+      const selectionSnapshot = JSON.stringify(workspaceState?.get?.<Selection>(generationKeys.stateKey));
+      saved = { ...saved!, phase: "rotate", pythonStubPath: { ...pythonOwner, pending: target } };
       const intent = saved;
       const intentSnapshot = JSON.stringify(intent);
       let publication;
@@ -1604,7 +1658,7 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
             const current = readFileSafe(vscode, workspace, inspected.file);
             if (ownerCurrent() !== true || previousOwner.phase !== "active" || currentSetting !== previousSetting ||
                 pythonOwner !== previousPython || JSON.stringify(pythonSettings.snapshot()) !== pythonSnapshot ||
-                JSON.stringify(workspaceState?.get?.(generationKeys.stateKey)) !== selectionSnapshot ||
+                JSON.stringify(workspaceState?.get?.<Selection>(generationKeys.stateKey)) !== selectionSnapshot ||
                 !sameConfigIdentity(latest.identity, current.identity) || latest.hash !== current.hash ||
                 !sameDirectory(latest.snapshot.workspaceIdentity, current.workspaceIdentity)) {
               throw new Error("Unselected GraphQL Desk rotation changed; preserved");
@@ -1621,20 +1675,20 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
         }
         throw error;
       }
-      currentSetting = updated.hasStubPath ? updated.stubPath : "";
-      currentPresent = updated.hasStubPath;
-      activeConfigHash = updated.hash;
+      currentSetting = updated!.hasStubPath ? updated!.stubPath! : "";
+      currentPresent = updated!.hasStubPath;
+      activeConfigHash = updated!.hash;
       if ((pythonSettings.effective() || "") !== target) await setPythonStubPath(target, pythonOwner.current || "");
       validatePythonStubPath(pythonSettings, target);
       pythonOwner = { ...pythonOwner, current: target, pending: undefined };
-      const next = { ...saved, currentStubPath: currentSetting, phase: "active", pythonStubPath: pythonOwner };
+      const next: OwnerData = { ...saved!, currentStubPath: currentSetting!, phase: "active", pythonStubPath: pythonOwner };
       // Record the already-committed target before the manager decides whether
       // a superseded generation must be rolled back.
-      await persistOwner(next, () => ownerCurrent() === true && saved.phase === "rotate" &&
-        saved.pythonStubPath?.pending === target && currentPresent && currentSetting === target &&
+      await persistOwner(next, () => ownerCurrent() === true && saved!.phase === "rotate" &&
+        saved!.pythonStubPath?.pending === target && currentPresent && currentSetting === target &&
         pythonOwner.current === target && (pythonSettings.effective() || "") === target);
       saved = next;
-      onOwnership(inspected.format === "toml" ? inspected.file : null, currentSetting,
+      onOwnership(inspected.format === "toml" ? inspected.file : null, currentSetting!,
         previousSetting, true);
     },
   };
@@ -1653,14 +1707,14 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
     checkRecoveredRollback();
     notifyOwnership();
   }
-  const packageRootExists = (rootPath, topPackage) => {
+  const packageRootExists = (rootPath: string, topPackage: string) => {
     let currentPath = path.parse(rootPath).root;
     const relative = path.relative(currentPath, rootPath);
     for (const part of relative.split(path.sep).filter(Boolean)) {
       currentPath = path.join(currentPath, part);
       let stat;
       try { stat = fs.lstatSync(currentPath); }
-      catch (error) { if (error.code === "ENOENT") return false; throw error; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
       if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("Configured Pyright stub path contains a symbolic link or file; preserved");
     }
     for (const candidate of [path.join(rootPath, topPackage), `${path.join(rootPath, topPackage)}.py`]) {
@@ -1668,7 +1722,7 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
         const stat = fs.lstatSync(candidate);
         if (stat.isSymbolicLink()) throw new Error("Configured Pyright path contains a symbolic link; preserved");
         if (stat.isDirectory() || stat.isFile()) return true;
-      } catch (error) { if (error.code !== "ENOENT") throw error; }
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     }
     return false;
   };
@@ -1688,19 +1742,19 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
     },
     ownershipStatus() {
       return { configCurrent: configStillEffective(), managerCurrent: managed.stillOwnsSetting(),
-        managerOwned: managed.ownsSetting, managerSelection: managed.selectedSetting, projectSelection: currentSetting,
+        managerOwned: managed.ownsSetting, managerSelection: managed.selectedSetting, projectSelection: currentSetting!,
         pythonExpected: pythonOwner.current || "", pythonActual: pythonSettings.effective() || "",
-        pythonCurrent: (pythonSettings.effective() || "") === (pythonOwner.current || ""), phase: saved.phase,
+        pythonCurrent: (pythonSettings.effective() || "") === (pythonOwner.current || ""), phase: saved!.phase,
         rotationPending: pythonOwner.pending !== undefined };
     },
     cleanup() { managed.cleanup(); cleanupCreated([...preflight.created, ...ownerCreatedDirectories]); },
     projectConfig: true,
-    async validateGeneratedPackages(packages) {
+    async validateGeneratedPackages(packages: string[]) {
       const owned = await managed.checkSettingOwnership(async () => {
         const latest = await assertEffectiveOwner();
-        const roots = [saved.customStubPathAdded ? saved.customStubPath : null, ...latest.extraPaths,
+        const roots = [saved!.customStubPathAdded ? saved!.customStubPath : null, ...latest.extraPaths,
           ...latest.executionEnvironments.flatMap(item => item.extraPaths)].filter(Boolean)
-          .map(value => path.resolve(configDirectory, value)).filter(value => !isManagedSelection(path.relative(configDirectory, value).split(path.sep).join("/")));
+          .map(value => path.resolve(configDirectory, value!)).filter(value => !isManagedSelection(path.relative(configDirectory, value).split(path.sep).join("/")));
         const names = new Set(["graphql_desk-stubs", ...packages.map(value => value.split(".")[0])]);
         for (const rootPath of new Set(roots)) for (const name of names) {
           if (packageRootExists(rootPath, name)) throw new Error(`Configured Pyright path shadows GraphQL Desk's generated package ${name}; preserved`);
@@ -1715,23 +1769,23 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
       const completed = await managed.checkSettingOwnership(async () => {
         await assertEffectiveOwner(false);
         configurationCurrent();
-        let selection = JSON.stringify(workspaceState?.get?.(generationKeys.stateKey));
-        const selected = workspaceState?.get?.(generationKeys.stateKey);
+        let selection: string | undefined = JSON.stringify(workspaceState?.get?.<Selection>(generationKeys.stateKey));
+        const selected = workspaceState?.get?.<Selection>(generationKeys.stateKey);
         if (selected?.base !== MANAGED_PATH || selected.current !== currentSetting || selected.pending === true) {
           throw new Error("Pyright generation ownership changed during cleanup; preserved");
         }
         // A completed native config write can precede its Python mirror and owner commit.
-        const releasing = { ...saved, phase: "release", currentStubPath: currentSetting, pythonStubPath: pythonOwner };
+        const releasing: OwnerData = { ...saved!, phase: "release", currentStubPath: currentSetting!, pythonStubPath: pythonOwner };
         saved = releasing;
         await persistOwner(releasing, () => managed.ownsSetting && saved === releasing &&
-          JSON.stringify(workspaceState?.get?.(generationKeys.stateKey)) === selection);
+          JSON.stringify(workspaceState?.get?.<Selection>(generationKeys.stateKey)) === selection);
         const record = JSON.stringify(releasing);
         let pythonSnapshot = JSON.stringify(pythonSettings.snapshot());
         const check = () => {
           checkConfigWorkspace(vscode, folder, workspace, inspected.file);
           if (saved !== releasing || JSON.stringify(saved) !== record ||
               JSON.stringify(workspaceState?.get?.(key)) !== record ||
-              JSON.stringify(workspaceState?.get?.(generationKeys.stateKey)) !== selection ||
+              JSON.stringify(workspaceState?.get?.<Selection>(generationKeys.stateKey)) !== selection ||
               pythonSettings.dirty() || JSON.stringify(pythonSettings.snapshot()) !== pythonSnapshot) {
             throw new Error("Pyright cleanup inputs changed; preserved");
           }
@@ -1746,8 +1800,8 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
           expectedStubPathPresent: latest.hasStubPath, expectedStubPath: latest.stubPath, ...restoreOwnership,
         }, MANAGED_PATH, onOwnedWrite, configFile, () => configurationCurrent() && check());
         check();
-        if (released.hasStubPath !== originalStubPathPresent || originalStubPathPresent && released.stubPath !== originalStubPath ||
-            customStubPathAdded && released.extraPaths.includes(customStubPath) || customEnvironmentPathsRemain(released)) {
+        if (released!.hasStubPath !== originalStubPathPresent || originalStubPathPresent && released!.stubPath !== originalStubPath ||
+            customStubPathAdded && released!.extraPaths.includes(customStubPath) || customEnvironmentPathsRemain(released!)) {
           throw new Error("GraphQL Desk Pyright config cleanup could not be verified; preserved");
         }
         await restorePythonStubPath();
@@ -1779,14 +1833,14 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
         const latest = await readProjectConfig(vscode, folder, worker, inspected.file);
         check();
         if (latest.found && (!latest.hasStubPath || latest.stubPath !== currentSetting ||
-            saved.customStubPathAdded && !customPathPresent(latest) || !customEnvironmentPathsPresent(latest, false) ||
+            saved!.customStubPathAdded && !customPathPresent(latest) || !customEnvironmentPathsPresent(latest, false) ||
             managedSearchAliases(latest))) throw new Error("Pyright routing ownership changed; preserved");
         // A permanent user choice becomes the next manager's prior value. Never
         // briefly restore the superseded setting over that choice.
         if (pythonSnapshot !== expectedPythonSnapshot) {
           const expected = JSON.parse(expectedPythonSnapshot);
           const prior = { ...capturedPython };
-          for (const layer of ["folder", "workspace", "global"]) {
+          for (const layer of ["folder", "workspace", "global"] as const) {
             if (capturedPython[`${layer}Present`] === expected[`${layer}Present`] &&
                 capturedPython[`${layer}Value`] === expected[`${layer}Value`]) {
               prior[`${layer}Present`] = pythonOwner.snapshot[`${layer}Present`];
@@ -1795,8 +1849,8 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
           }
           pythonOwner = { snapshot: prior, current: pythonSettings.effective() || "" };
         }
-        saved = { ...saved, phase: "release", routing: true, pythonStubPath: pythonOwner };
-        await persistOwner(saved, check);
+        saved = { ...saved!, phase: "release", routing: true, pythonStubPath: pythonOwner };
+        await persistOwner(saved!, check);
         await managed.revokeForRouting();
         check();
         if (latest.found) {
@@ -1814,7 +1868,7 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
           if (!sameConfigIdentity(current.identity, latest.identity) || current.hash !== latest.hash) throw new Error("Pyright routing target changed; preserved");
         } else {
           try { fs.lstatSync(inspected.file); throw new Error("Pyright routing target appeared; preserved"); }
-          catch (error) { if (error.code !== "ENOENT") throw error; }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
         }
         check();
         await restorePythonStubPath();
@@ -1832,4 +1886,4 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
   };
 }
 
-module.exports = { MANAGED_PATH, parseJsonConfig, modifyJsonConfig, updateProjectConfig, inspectProjectConfigRoute, createManagedProjectConfig, acknowledgePendingConfigWrite, safeIdentity, normalized, stateKey };
+export = { MANAGED_PATH, parseJsonConfig, modifyJsonConfig, updateProjectConfig, inspectProjectConfigRoute, createManagedProjectConfig, acknowledgePendingConfigWrite, safeIdentity, normalized, stateKey };

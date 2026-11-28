@@ -1,25 +1,64 @@
-"use strict";
+import type { CancellationToken, CancellationTokenSource, ConfigurationChangeEvent, ExtensionContext, OutputChannel, TextEditor, WorkspaceFolder } from "vscode";
 
-const path = require("node:path");
-const fs = require("node:fs");
-const { createHash } = require("node:crypto");
-const { fileURLToPath } = require("node:url");
-const { TextDocument } = require("vscode-languageserver-textdocument");
+type VscodeHost = typeof import("vscode");
+type Current = () => boolean;
+type ArtifactFile = { relative_path: string; text: string };
+type Span = { start: number; end: number };
+type DependencyFact = { coordinate?: string; fingerprint?: string; kind?: string; name?: string; value?: unknown };
+type Publisher = ReturnType<typeof createAnalysisGenerations>;
+type OperationManifest = ReturnType<Publisher["current"]>[number]["manifest"]["operationManifest"];
+type OperationGroup = OperationManifest[number];
+type Operation = OperationGroup["operations"][number];
+type Owner = Operation["owner"];
+type Packages = Map<string, ArtifactFile[]>;
+type OwnedArtifacts = ReturnType<typeof createOwnedAnalysisArtifacts>;
+type Project = { project: string; generated_package: string; provenance: Operation[]; files: ArtifactFile[]; diagnostics: FactoryDiagnostic[] };
+type ArtifactResult = { id: string; projects: Project[]; parser_overlay: ArtifactFile[]; input_fingerprint: string; saved_source_fingerprint: string; isCurrent: Current };
+type Snapshot = { uri: string; version: number; text: string };
+type RealController = ReturnType<typeof import("./analysisController").createAnalysisController>;
+// The worker validates these replies before the controller exposes their fields.
+type Controller = Omit<RealController, "artifacts" | "quarantine" | "doctor"> & {
+  artifacts(snapshot: Snapshot, token: CancellationToken | undefined, skip: (reason: string) => void): Promise<ArtifactResult | null>;
+  quarantine(request: { workspace: string; projects: Omit<Project, "diagnostics">[]; invalidated_owners: Owner[]; preserve_current: boolean }): Promise<{ ok: boolean; projects: { project: string; files: ArtifactFile[] }[] } | null>;
+  doctor(snapshot: { uri: string }): Promise<{ id: string; report: unknown; isCurrent(): Promise<boolean> } | null>;
+};
+type ConfigDiagnostic = { uri: string; range: { start: { line: number; character: number }; end: { line: number; character: number } }; message: string; code: string };
+type FactoryDiagnostic = { module: { uri: string }; range: { utf16: Span }; message: string; code: string };
+type ManagedRoot = (Awaited<ReturnType<typeof createManagedStubPath>> | NonNullable<Awaited<ReturnType<typeof createManagedProjectConfig>>>) & {
+  projectConfig?: boolean; configurationFile?: string | null;
+  validateGeneratedPackages?(names: string[]): PromiseLike<void> | void;
+  ownershipStatus?(): unknown;
+};
+type Roots = Map<string, Promise<ManagedRoot>>;
+type RootOptions = { roots: Roots; folders: readonly WorkspaceFolder[] | (() => readonly WorkspaceFolder[]); create(folder: WorkspaceFolder): Promise<ManagedRoot>;
+  retire(root: string, managed: ManagedRoot, reroute?: boolean): Promise<void>; routeCurrent?(folder: WorkspaceFolder, current: ManagedRoot): Promise<boolean>; abandon?(managed: ManagedRoot): void };
+type Route = { file: string | null; isCurrent(): boolean; workspaceSettingsCurrent(): boolean };
+type Publication = { managedRoot: string; selectedSetting: string; operationManifest: OperationManifest; projects: Omit<Project, "diagnostics">[]; parserOverlay: ArtifactFile[];
+  inputFingerprint: string; savedSourceFingerprint: string | undefined; analysisId: unknown; typingFingerprint?: string; inPlace?: { managed: ManagedRoot; groups: Packages } | null };
+type QuarantineContext = { previousByFolder: Map<string, Publication>; refined: Set<string> };
+type QuarantineResult = { folderRoot: string; previous: Publication };
+type Lifecycle = { dispose(): Promise<void> };
+
+import path = require("node:path");
+import fs = require("node:fs");
+const { createHash }: typeof import("node:crypto") = require("node:crypto");
+const { fileURLToPath }: typeof import("node:url") = require("node:url");
+const { TextDocument }: typeof import("vscode-languageserver-textdocument") = require("vscode-languageserver-textdocument");
 require("./minimatchCompatibility");
-const { createAnalysisController } = require("./analysisController");
-const { registerLanguageFeatures } = require("./languageFeatures");
-const { createRenameLanguageClient } = require("./renameLanguageClient");
-const { registerHighlighting } = require("./highlighting");
-const { createManagedStubPath } = require("./managedStubPath");
-const { analysisPackageAbsent, createOwnedAnalysisArtifacts } = require("./ownedAnalysisArtifacts");
-const { createAnalysisGenerations } = require("./analysisGenerations");
-const { collectEditorDoctor } = require("./doctor");
-const { createManagedProjectConfig, inspectProjectConfigRoute, acknowledgePendingConfigWrite } = require("./projectPyrightConfig");
+const { createAnalysisController }: typeof import("./analysisController") = require("./analysisController");
+const { registerLanguageFeatures }: typeof import("./languageFeatures") = require("./languageFeatures");
+const { createRenameLanguageClient }: typeof import("./renameLanguageClient") = require("./renameLanguageClient");
+const { registerHighlighting }: typeof import("./highlighting") = require("./highlighting");
+const { createManagedStubPath }: typeof import("./managedStubPath") = require("./managedStubPath");
+const { analysisPackageAbsent, createOwnedAnalysisArtifacts }: typeof import("./ownedAnalysisArtifacts") = require("./ownedAnalysisArtifacts");
+const { createAnalysisGenerations }: typeof import("./analysisGenerations") = require("./analysisGenerations");
+const { collectEditorDoctor }: typeof import("./doctor") = require("./doctor");
+const { createManagedProjectConfig, inspectProjectConfigRoute, acknowledgePendingConfigWrite }: typeof import("./projectPyrightConfig") = require("./projectPyrightConfig");
 
-function operationDependencyImpact(previous, current) {
+function operationDependencyImpact(previous: OperationManifest | null | undefined, current: OperationManifest | null | undefined) {
   if (!Array.isArray(previous) || !Array.isArray(current)) return null;
   if ([...previous, ...current].some(group => !group || !Array.isArray(group.operations))) return null;
-  const location = value => {
+  const location = (value: unknown): unknown => {
     if (typeof value !== "string") return value;
     let filename = value;
     try { if (value.startsWith("file:")) filename = fileURLToPath(value); }
@@ -28,29 +67,29 @@ function operationDependencyImpact(previous, current) {
     try { filename = fs.realpathSync.native(filename); } catch { filename = path.resolve(filename); }
     return process.platform === "win32" ? filename.toLowerCase() : filename;
   };
-  const canonicalPaths = value => Array.isArray(value) ? value.map(canonicalPaths)
+  const canonicalPaths = (value: unknown): unknown => Array.isArray(value) ? value.map(canonicalPaths)
     : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([name, item]) =>
       [name, name === "uri" || name === "project" ? location(item) : canonicalPaths(item)])) : value;
-  const same = (left, right) => JSON.stringify(canonicalPaths(left)) === JSON.stringify(canonicalPaths(right));
-  const sameSchemaIdentity = (left, right) => left === null || right === null ? left === right
+  const same = (left: unknown, right: unknown) => JSON.stringify(canonicalPaths(left)) === JSON.stringify(canonicalPaths(right));
+  const sameSchemaIdentity = (left: unknown, right: unknown) => left === null || right === null ? left === right
     : Array.isArray(left) && Array.isArray(right) && left.length === 2 && right.length === 2
       ? location(left[0]) === location(right[0]) && left[1] === right[1] : same(left, right);
-  const key = item => {
+  const key = (item: Operation) => {
     const module = item?.owner?.module;
     return module && typeof item.binding === "string"
       ? JSON.stringify([location(module.project), module.module, location(module.uri), item.binding, item.selector, item.operation_name, item.operation_kind])
       : null;
   };
-  const flatten = manifest => manifest.flatMap(group => group.operations);
+  const flatten = (manifest: OperationManifest) => manifest.flatMap(group => group.operations);
   const before = flatten(previous);
   const after = flatten(current);
-  const previousKeyCounts = new Map();
+  const previousKeyCounts = new Map<string, number>();
   for (const item of before) {
     const identity = key(item);
     if (!identity) return null;
     previousKeyCounts.set(identity, (previousKeyCounts.get(identity) ?? 0) + 1);
   }
-  const byKey = new Map();
+  const byKey = new Map<string, Operation[]>();
   for (const item of after) {
     const identity = key(item);
     if (!identity) return null;
@@ -58,22 +97,22 @@ function operationDependencyImpact(previous, current) {
     matches.push(item);
     byKey.set(identity, matches);
   }
-  const impacted = [];
+  const impacted: Owner[] = [];
   const impactedKeys = new Set();
-  const markImpacted = owner => {
+  const markImpacted = (owner: Owner) => {
     const encoded = JSON.stringify(owner);
     if (!impactedKeys.has(encoded)) {
       impactedKeys.add(encoded);
       impacted.push(owner);
     }
   };
-  const factsChanged = (left, right, name) => {
+  const factsChanged = (left: Operation, right: Operation, name: "schema_dependencies" | "config_dependencies") => {
     const a = left[name];
     const b = right[name];
     if (!Array.isArray(a) || !Array.isArray(b)) return null;
-    const encode = value => JSON.stringify(canonicalPaths(value));
-    const leftMap = new Map(a.map(item => [name === "schema_dependencies" ? item.coordinate : `${item.kind}\0${item.name}`, name === "schema_dependencies" ? item.fingerprint : item.value]));
-    const rightMap = new Map(b.map(item => [name === "schema_dependencies" ? item.coordinate : `${item.kind}\0${item.name}`, name === "schema_dependencies" ? item.fingerprint : item.value]));
+    const encode = (value: unknown) => JSON.stringify(canonicalPaths(value));
+    const leftMap = new Map(a.map((item: DependencyFact) => [name === "schema_dependencies" ? item.coordinate : `${item.kind}\0${item.name}`, name === "schema_dependencies" ? item.fingerprint : item.value]));
+    const rightMap = new Map(b.map((item: DependencyFact) => [name === "schema_dependencies" ? item.coordinate : `${item.kind}\0${item.name}`, name === "schema_dependencies" ? item.fingerprint : item.value]));
     if (leftMap.size !== a.length || rightMap.size !== b.length) return null;
     const keys = new Set([...leftMap.keys(), ...rightMap.keys()]);
     return [...keys].some(item => encode(leftMap.get(item)) !== encode(rightMap.get(item)));
@@ -116,7 +155,7 @@ function operationDependencyImpact(previous, current) {
   return impacted;
 }
 
-function typingFingerprint(groups) {
+function typingFingerprint(groups: Packages) {
   const files = [...groups].flatMap(([packageName, artifacts]) =>
     artifacts.filter(file => file.relative_path.endsWith(".pyi") || file.relative_path.endsWith(".typed"))
       .map(file => [packageName, file.relative_path,
@@ -125,15 +164,15 @@ function typingFingerprint(groups) {
   return createHash("sha256").update(JSON.stringify(files)).digest("hex");
 }
 
-const rootReconfigurationQueues = new WeakMap();
-const stubPathChangeQueues = new WeakMap();
-function serializeStubPathChange(roots, operation) {
+const rootReconfigurationQueues = new WeakMap<Roots, Promise<void>>();
+const stubPathChangeQueues = new WeakMap<Roots, Promise<unknown>>();
+function serializeStubPathChange<T>(roots: Roots, operation: () => T | PromiseLike<T>) {
   const previous = stubPathChangeQueues.get(roots) ?? Promise.resolve();
   const next = previous.catch(() => {}).then(operation);
   stubPathChangeQueues.set(roots, next.catch(() => {}));
   return next;
 }
-function dispatchConfigurationChange(roots, event, stubPathChanged, projectChanged) {
+function dispatchConfigurationChange(roots: Roots, event: ConfigurationChangeEvent, stubPathChanged: () => Promise<boolean>, projectChanged: () => unknown) {
   return serializeStubPathChange(roots, async () => {
     await waitForRootReconfigurations(roots);
     let changed = false;
@@ -152,7 +191,7 @@ function dispatchConfigurationChange(roots, event, stubPathChanged, projectChang
     if (!refreshed && event.affectsConfiguration("graphqlDesk")) projectChanged();
   });
 }
-function reconfigureWorkspaceRoots(options) {
+function reconfigureWorkspaceRoots(options: RootOptions) {
   const previous = rootReconfigurationQueues.get(options.roots) ?? Promise.resolve();
   const next = previous.catch(() => {}).then(() => reconfigureWorkspaceRootsNow({
     ...options, folders: typeof options.folders === "function" ? options.folders() : options.folders,
@@ -160,7 +199,7 @@ function reconfigureWorkspaceRoots(options) {
   rootReconfigurationQueues.set(options.roots, next);
   return next;
 }
-async function waitForRootReconfigurations(roots) {
+async function waitForRootReconfigurations(roots: Roots) {
   let pending;
   do {
     pending = rootReconfigurationQueues.get(roots);
@@ -168,7 +207,7 @@ async function waitForRootReconfigurations(roots) {
   } while (rootReconfigurationQueues.get(roots) !== pending);
 }
 
-async function acquireManagedRoot(roots, folder, folderRoot, generatedPackages, create) {
+async function acquireManagedRoot(roots: Roots, folder: WorkspaceFolder, folderRoot: string, generatedPackages: string[], create: RootOptions["create"]) {
   await waitForRootReconfigurations(roots);
   let promise = roots.get(folderRoot);
   if (!promise) {
@@ -182,22 +221,22 @@ async function acquireManagedRoot(roots, folder, folderRoot, generatedPackages, 
   });
 }
 
-async function drainPublications(publications, cancel) {
+async function drainPublications(publications: Set<Promise<unknown>>, cancel: () => void) {
   await Promise.allSettled([...publications]);
   cancel();
 }
 
-function trackPublication(publications, promise) {
+function trackPublication<T>(publications: Set<Promise<unknown>>, promise: Promise<T>) {
   publications.add(promise);
   void promise.then(() => publications.delete(promise), () => publications.delete(promise));
   return promise;
 }
 
-function analysisRequestIsCurrent(ticket, generation, disposed, result) {
+function analysisRequestIsCurrent(ticket: number, generation: number, disposed: boolean, result: { isCurrent: Current }) {
   return !disposed && ticket === generation && result.isCurrent();
 }
 
-async function reconfigureWorkspaceRootsNow({ roots, folders, create, retire, routeCurrent = async () => true, abandon = () => {} }) {
+async function reconfigureWorkspaceRootsNow({ roots, folders, create, retire, routeCurrent = async () => true, abandon = () => {} }: Omit<RootOptions, "folders"> & { folders: readonly WorkspaceFolder[] }) {
   const errors = [];
   for (const [folderRoot, promise] of [...roots]) {
     let current;
@@ -253,15 +292,15 @@ async function reconfigureWorkspaceRootsNow({ roots, folders, create, retire, ro
   if (errors.length) throw new AggregateError(errors, "One or more workspace stub roots could not be reconfigured");
 }
 
-async function artifactsWithRetry(controller, snapshot, token, onFailure, canRetry) {
-  let failureReason;
-  const captureFailure = reason => { failureReason = reason; onFailure(reason); };
+async function artifactsWithRetry(controller: Pick<Controller, "artifacts">, snapshot: Snapshot, token: CancellationToken | undefined, onFailure: (reason: string) => void, canRetry: Current) {
+  let failureReason: string | undefined;
+  const captureFailure = (reason: string) => { failureReason = reason; onFailure(reason); };
   const result = await controller.artifacts(snapshot, token, captureFailure);
-  if (result || !canRetry() || !["worker-artifacts-failed", "worker-artifacts-stale"].includes(failureReason)) return result;
+  if (result || !canRetry() || !["worker-artifacts-failed", "worker-artifacts-stale"].includes(failureReason!)) return result;
   return controller.artifacts(snapshot, token, captureFailure);
 }
 
-async function verifyDoctorPublication(managed, publisher, publication, folderRoot, isCurrent, observe = () => {}) {
+async function verifyDoctorPublication(managed: ManagedRoot | null | undefined, publisher: Publisher | undefined, publication: Publication | undefined, folderRoot: string, isCurrent: Current, observe: (current: Current) => void = () => {}) {
   const unavailable = { ownership: false, current: false };
   // On-disk manifests alone cannot establish this session's native ownership.
   if (!managed || !publication || typeof publisher?.verification !== "function" ||
@@ -287,10 +326,10 @@ async function verifyDoctorPublication(managed, publisher, publication, folderRo
   return result;
 }
 
-async function verifyInPlaceDoctorPublication(managed, publication, outputs, folderRoot, inspectRoute, isCurrent, observe = () => {}) {
+async function verifyInPlaceDoctorPublication(managed: ManagedRoot, publication: Publication | undefined, outputs: Map<string, OwnedArtifacts>, folderRoot: string, inspectRoute: () => Promise<Route>, isCurrent: Current, observe: (current: Current) => void = () => {}) {
   const unavailable = { ownership: false, current: false };
   const proof = publication?.inPlace;
-  const current = () => isCurrent() && publication.inPlace === proof && managed.customSettingCurrent();
+  const current = () => isCurrent() && publication!.inPlace === proof && managed.customSettingCurrent();
   if (!proof || proof.managed !== managed || !current()) return unavailable;
   const route = await inspectRoute();
   if (!route.workspaceSettingsCurrent() || !current()) return unavailable;
@@ -310,8 +349,8 @@ async function verifyInPlaceDoctorPublication(managed, publication, outputs, fol
   return { ownership: true, current: true };
 }
 
-function presentDoctorReport(vscode, report, folder, isCurrent, output) {
-  if (vscode.workspace.isTrusted !== true || !vscode.workspace.workspaceFolders?.includes(folder) || !isCurrent()) {
+function presentDoctorReport(vscode: VscodeHost, report: Awaited<ReturnType<typeof collectEditorDoctor>>, folder: WorkspaceFolder | undefined, isCurrent: Current, output: OutputChannel) {
+  if (vscode.workspace.isTrusted !== true || !vscode.workspace.workspaceFolders?.includes(folder!) || !isCurrent()) {
     return { checks: [{ name: "live-bridge", status: "unavailable", message: "Editor state changed; run Doctor again.", project: null }],
       runtime: null, versions: { vscode: null, graphql_desk: null, python: null, pylance: null }, exitCode: 1 };
   }
@@ -322,34 +361,34 @@ function presentDoctorReport(vscode, report, folder, isCurrent, output) {
   return report;
 }
 
-let active;
-function activate(context) {
-  const vscode = require("vscode");
-  let language;
-  let highlighting;
-  let timer;
-  let pylanceRestartTimer;
+let active: Lifecycle | undefined;
+function activate(context: ExtensionContext) {
+  const vscode: VscodeHost = require("vscode");
+  let language: ReturnType<typeof registerLanguageFeatures>;
+  let highlighting: ReturnType<typeof registerHighlighting>;
+  let timer: NodeJS.Timeout | undefined;
+  let pylanceRestartTimer: NodeJS.Timeout | undefined;
   let disposed = false;
   let disposing = false;
-  let disposePromise;
+  let disposePromise: Promise<void> | undefined;
   let generation = 0;
-  let refreshCancellation;
-  let lastSkipReason;
-  const publications = new Set();
-  const outputs = new Map();
-  const generations = new Map();
-  const roots = new Map();
-  const supersededRoots = [];
-  const latestArtifacts = new Map();
+  let refreshCancellation: CancellationTokenSource | undefined;
+  let lastSkipReason: string | undefined;
+  const publications = new Set<Promise<unknown>>();
+  const outputs = new Map<string, OwnedArtifacts>();
+  const generations = new Map<string, Publisher>();
+  const roots: Roots = new Map();
+  const supersededRoots: ManagedRoot[] = [];
+  const latestArtifacts = new Map<string, Publication>();
   const factoryDiagnosticCollection = vscode.languages.createDiagnosticCollection("graphql-desk-factory");
-  const factoryDiagnosticsByWorkspace = new Map();
+  const factoryDiagnosticsByWorkspace = new Map<string, Map<string, import("vscode").Diagnostic[]>>();
   const invalidatedDiagnostics = vscode.languages.createDiagnosticCollection("graphql-desk-typing");
-  const invalidatedDiagnosticUris = new Map();
+  const invalidatedDiagnosticUris = new Map<string, Set<string>>();
   const configDiagnosticCollection = vscode.languages.createDiagnosticCollection("graphql-desk-config");
-  const configDiagnosticsByWorkspace = new Map();
-  function updateConfigDiagnostics(workspace, items) {
+  const configDiagnosticsByWorkspace = new Map<string, Map<string, import("vscode").Diagnostic[]>>();
+  function updateConfigDiagnostics(workspace: string, items: ConfigDiagnostic[]) {
     const previous = configDiagnosticsByWorkspace.get(workspace) ?? new Map();
-    const current = new Map();
+    const current = new Map<string, import("vscode").Diagnostic[]>();
     for (const item of items) {
       const diagnostics = current.get(item.uri) ?? [];
       const diagnostic = new vscode.Diagnostic(
@@ -368,10 +407,10 @@ function activate(context) {
       else configDiagnosticCollection.delete(vscode.Uri.parse(uri));
     }
   }
-  function updateFactoryDiagnostics(folderRoot, items) {
+  function updateFactoryDiagnostics(folderRoot: string, items: FactoryDiagnostic[]) {
     const previous = factoryDiagnosticsByWorkspace.get(folderRoot) ?? new Map();
-    const current = new Map();
-    const sourceCache = new Map();
+    const current = new Map<string, import("vscode").Diagnostic[]>();
+    const sourceCache = new Map<string, string | null>();
     for (const item of items) {
       const uri = controller.resolveUri(item.module.uri);
       const range = item.range.utf16;
@@ -389,7 +428,7 @@ function activate(context) {
       if (typeof text !== "string") continue;
       const textDocument = document ?? TextDocument.create(key, "python", 0, text);
       const diagnostic = new vscode.Diagnostic(
-        new vscode.Range(textDocument.positionAt(range.start), textDocument.positionAt(range.end)),
+        new vscode.Range(textDocument.positionAt(range.start) as import("vscode").Position, textDocument.positionAt(range.end) as import("vscode").Position),
         item.message, item.code === "factory-precision" || item.code === "source-not-static"
           ? vscode.DiagnosticSeverity.Warning : vscode.DiagnosticSeverity.Error);
       diagnostic.source = "GraphQL Desk";
@@ -408,7 +447,7 @@ function activate(context) {
     }
     if (!current.size) factoryDiagnosticsByWorkspace.delete(folderRoot);
   }
-  function clearFactoryDiagnostics(folderRoot) { updateFactoryDiagnostics(folderRoot, []); }
+  function clearFactoryDiagnostics(folderRoot: string) { updateFactoryDiagnostics(folderRoot, []); }
   function clearAllFactoryDiagnostics() {
     for (const folderRoot of factoryDiagnosticsByWorkspace.keys()) clearFactoryDiagnostics(folderRoot);
   }
@@ -418,16 +457,16 @@ function activate(context) {
     clearTimeout(pylanceRestartTimer);
     pylanceRestartTimer = setTimeout(() => {
       pylanceRestartTimer = undefined;
-      void vscode.commands.executeCommand("python.analysis.restartLanguageServer")
-        .catch(error => output.appendLine(`Pylance restart failed: ${String(error)}`));
+      void (vscode.commands.executeCommand("python.analysis.restartLanguageServer") as Promise<unknown>)
+        .catch((error: unknown) => output.appendLine(`Pylance restart failed: ${String(error)}`));
     }, 250);
   }
-  function traceSkip(reason) {
+  function traceSkip(reason: string) {
     if (reason === lastSkipReason) return;
     lastSkipReason = reason;
     output.appendLine(`Live typing skipped: ${reason}`);
   }
-  function createManagedRoot(folder) {
+  function createManagedRoot(folder: WorkspaceFolder) {
     if (!controller.isTrusted() || !(vscode.workspace.workspaceFolders ?? []).includes(folder) ||
         vscode.workspace.getWorkspaceFolder(folder.uri) !== folder) {
       return Promise.reject(new Error("Trusted current workspace folder required"));
@@ -438,8 +477,8 @@ function activate(context) {
           (vscode.workspace.workspaceFolders ?? []).includes(folder) && vscode.workspace.getWorkspaceFolder(folder.uri) === folder,
         configFile: (target, action, payload) => controller.configFile(target, action, payload),
         onOwnedWrite: (filename, fingerprint, operation) => operation
-          ? controller.trackOwnedProjectConfigWrite(filename, fingerprint, operation)
-          : controller.markOwnedProjectConfig(filename, fingerprint),
+          ? controller.trackOwnedProjectConfigWrite(filename, fingerprint!, operation)
+          : controller.markOwnedProjectConfig(filename, fingerprint!),
         onOwnership: (filename, value, previousValue, previousPresent) =>
           controller.setManagedProjectStubPath(folder.uri.fsPath, filename, value, previousValue, previousPresent),
       }) ??
@@ -448,11 +487,11 @@ function activate(context) {
         throw error;
       });
   }
-  async function managedRoot(folder, folderRoot, generatedPackages = []) {
+  async function managedRoot(folder: WorkspaceFolder, folderRoot: string, generatedPackages: string[] = []) {
     await reconfigureRoots();
     return acquireManagedRoot(roots, folder, folderRoot, generatedPackages, createManagedRoot);
   }
-  async function retireRoot(folderRoot, managed, reroute = false) {
+  async function retireRoot(folderRoot: string, managed: ManagedRoot, reroute = false) {
     const ticket = generation;
     latestArtifacts.delete(folderRoot);
     const prefix = `${folderRoot}\0${managed.root}\0`;
@@ -492,12 +531,12 @@ function activate(context) {
     }
     return true;
   }
-  function clearInvalidatedDiagnostics(folderRoot) {
+  function clearInvalidatedDiagnostics(folderRoot: string) {
     for (const uri of invalidatedDiagnosticUris.get(folderRoot) ?? []) invalidatedDiagnostics.delete(vscode.Uri.parse(uri));
     invalidatedDiagnosticUris.delete(folderRoot);
   }
-  function setInvalidatedDiagnostics(folderRoot, operations) {
-    const byUri = new Map();
+  function setInvalidatedDiagnostics(folderRoot: string, operations: Operation[]) {
+    const byUri = new Map<string, import("vscode").Diagnostic[]>();
     for (const operation of operations) {
       const uri = controller.resolveUri(operation.owner.module.uri);
       const document = vscode.workspace.textDocuments.find(item => item.uri.toString() === uri.toString());
@@ -515,12 +554,12 @@ function activate(context) {
     for (const [uri, diagnostics] of byUri) invalidatedDiagnostics.set(vscode.Uri.parse(uri), diagnostics);
     invalidatedDiagnosticUris.set(folderRoot, new Set(byUri.keys()));
   }
-  async function quarantinePublishedTyping(sourceUri, ticket, broad = false, sourceRanges = null,
-    previousOverride = null, ownersOverride = null, preserveCurrent = false) {
+  async function quarantinePublishedTyping(sourceUri: string | null | undefined, ticket: number, broad = false, sourceRanges: Span[] | null = null,
+    previousOverride: Publication | null = null, ownersOverride: { owner: Owner }[] | null = null, preserveCurrent = false): Promise<QuarantineResult[] | undefined> {
     if (!sourceUri && broad) {
       const results = await Promise.all((vscode.workspace.workspaceFolders ?? []).map(folder =>
         quarantinePublishedTyping(folder.uri.toString(), ticket, true, null, null, null, preserveCurrent)));
-      return results.flat().filter(Boolean);
+      return results.flat().filter(Boolean) as QuarantineResult[];
     }
     const parsed = sourceUri ? vscode.Uri.parse(sourceUri) : null;
     if (!parsed || parsed.scheme !== "file") return;
@@ -576,10 +615,10 @@ function activate(context) {
       return [];
     }
     const operationManifest = previous.operationManifest;
-    const normalizePath = value => process.platform === "win32" ? value.toLowerCase() : value;
+    const normalizePath = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
     const sourcePath = parsed.scheme === "file"
       ? (() => { try { return normalizePath(fs.realpathSync.native(parsed.fsPath)); } catch { return normalizePath(path.resolve(parsed.fsPath)); } })() : null;
-    const projectScope = new Set();
+    const projectScope = new Set<string>();
     const workspaceWide = broad && sourcePath === normalizePath(folderRoot);
     if (workspaceWide) {
       for (const group of operationManifest) projectScope.add(group.project);
@@ -588,7 +627,7 @@ function activate(context) {
         .filter(project => project.startsWith("file:"))
         .map(project => {
           try { return { project, config: normalizePath(vscode.Uri.parse(project).fsPath) }; } catch { return null; }
-        }).filter(Boolean);
+        }).filter(Boolean) as { project: string; config: string }[];
       const matching = candidates.filter(({ config }) => {
         const relative = path.relative(path.dirname(config), sourcePath);
         return normalizePath(config) === sourcePath || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`));
@@ -596,7 +635,7 @@ function activate(context) {
       const deepest = Math.max(0, ...matching.map(({ config }) => path.dirname(config).length));
       for (const item of matching) if (path.dirname(item.config).length === deepest) projectScope.add(item.project);
     }
-    const sameSource = uri => {
+    const sameSource = (uri: string) => {
       try {
         const candidate = vscode.Uri.parse(uri);
         if (candidate.scheme !== "file") return false;
@@ -607,9 +646,9 @@ function activate(context) {
     };
     const hasRanges = Array.isArray(sourceRanges) && sourceRanges.length > 0 && sourceRanges.every(range =>
       Number.isSafeInteger(range?.start) && range.start >= 0 && Number.isSafeInteger(range?.end) && range.end >= range.start);
-    const touches = identity => hasRanges && sourceIdentities(identity).some(span => sourceRanges.some(range =>
+    const touches = (identity: Owner) => hasRanges && sourceIdentities(identity).some(span => sourceRanges.some(range =>
       range.start === range.end ? range.start >= span.start && range.start <= span.end : range.start < span.end && range.end > span.start));
-    const sourceIdentities = identity => {
+    const sourceIdentities = (identity: Owner) => {
       const moduleUri = identity?.module?.uri;
       const span = identity?.utf16;
       return moduleUri && span && sameSource(moduleUri) ? [span] : [];
@@ -642,9 +681,9 @@ function activate(context) {
     const quarantinedOwners = operationManifest.flatMap(group => group.operations)
       .filter(item => canonicalKeys.has(JSON.stringify(item.canonical_owner ?? item.owner)));
     const quarantinedKeys = new Set(quarantinedOwners.map(item => JSON.stringify(item.owner)));
-    const nextManifest = operationManifest.map(group => ({ ...group, operations: group.operations.map(item =>
+    const nextManifest: OperationManifest = operationManifest.map(group => ({ ...group, operations: group.operations.map(item =>
       quarantinedKeys.has(JSON.stringify(item.owner)) ? { ...item, status: "unavailable" } : item) }));
-    const packages = new Map();
+    const packages = new Map<string, ArtifactFile[]>();
     for (const group of operationManifest) packages.set(group.generated_package, []);
     packages.set("graphql_desk-stubs", [{ relative_path: "graphql_desk-stubs/typed_document.pyi",
       text: "from dataclasses import dataclass as _dataclass\nfrom typing import Generic as _Generic, TypeVar as _TypeVar\nfrom graphql import DocumentNode as _DocumentNode\n_Result = _TypeVar('_Result')\n_Variables = _TypeVar('_Variables')\n@_dataclass(frozen=True)\nclass TypedDocument(_Generic[_Result, _Variables]):\n    def __init__(self, ast: _DocumentNode, operation_name: str | None = None, *, schema_name: str | None = None, persisted_id: str | None = None) -> None: ...\n    ast: _DocumentNode\n    operation_name: str | None\n    schema_name: str | None\n    persisted_id: str | None\n" },
@@ -660,7 +699,7 @@ function activate(context) {
       const quarantinedFiles = new Map(reply.projects.map(project => [project.project, new Map(project.files.map(file => [file.relative_path, file]))]));
       nextProjects = previous.projects.map(project => ({ ...project, files: project.files.map(file =>
         file.relative_path.endsWith(".pyi") ? quarantinedFiles.get(project.project)?.get(file.relative_path) ?? file : file) }));
-      for (const project of nextProjects) for (const file of project.files) packages.get(project.generated_package).push(file);
+      for (const project of nextProjects) for (const file of project.files) packages.get(project.generated_package)!.push(file);
     } else {
       // A failed quarantine drops every stub so no prior precise type remains selectable.
       for (const group of nextManifest) group.operations = group.operations.map(item =>
@@ -672,7 +711,7 @@ function activate(context) {
     try {
       if (disposing || disposed) return [];
       if (managed.ownsSetting) {
-        await publisher.publish(packages, `quarantine-${Date.now()}`, isCurrent, managed,
+        await publisher!.publish(packages, `quarantine-${Date.now()}`, isCurrent, managed,
           previous.inputFingerprint, previous.savedSourceFingerprint, nextManifest);
       } else {
         const published = latestArtifacts.get(folderRoot);
@@ -698,13 +737,13 @@ function activate(context) {
     }
     return broad && !previousOverride ? [{ folderRoot, previous }] : [];
   }
-  function retryStaleAnalysis(ticket, token, recoveryAttempt, reason) {
+  function retryStaleAnalysis(ticket: number, token: CancellationToken | undefined, recoveryAttempt: number, reason: string) {
     traceSkip(reason);
     if (!disposing && !disposed && ticket === generation && !token?.isCancellationRequested && recoveryAttempt === 0) {
       refreshVisible(null, true, null, 1);
     }
   }
-  async function publishTypes(editor, ticket, token, quarantineContext, recoveryAttempt = 0) {
+  async function publishTypes(editor: TextEditor, ticket: number, token: CancellationToken, quarantineContext: QuarantineContext | undefined, recoveryAttempt = 0) {
     const document = editor.document;
     const folder = vscode.workspace.getWorkspaceFolder(document.uri);
     if (!folder) { traceSkip("document-outside-workspace"); return; }
@@ -735,7 +774,7 @@ function activate(context) {
     if (quarantineContext?.previousByFolder.has(folderRoot) && !quarantineContext.refined.has(folderRoot)) {
       quarantineContext.refined.add(folderRoot);
       const previous = quarantineContext.previousByFolder.get(folderRoot);
-      const operations = operationDependencyImpact(previous.operationManifest, result.projects.map(
+      const operations = operationDependencyImpact(previous!.operationManifest, result.projects.map(
         ({ project, generated_package, provenance }) => ({ project, generated_package, operations: provenance })));
       if (operations?.length) {
         await quarantinePublishedTyping(document.uri.toString(), ticket, true, null, previous,
@@ -760,13 +799,13 @@ function activate(context) {
       return;
     }
     try {
-      const groups = new Map();
+      const groups = new Map<string, ArtifactFile[]>();
       const operationManifest = result.projects.map(({ project, generated_package, provenance }) =>
         ({ project, generated_package, operations: provenance }));
       for (const project of result.projects) {
         const files = project.files;
         if (!groups.has(project.generated_package)) groups.set(project.generated_package, []);
-        groups.get(project.generated_package).push(...files);
+        groups.get(project.generated_package)!.push(...files);
       }
       groups.set("graphql_desk-stubs", result.parser_overlay);
       const artifactTypingFingerprint = managed.ownsSetting ? undefined : typingFingerprint(groups);
@@ -847,7 +886,7 @@ function activate(context) {
       status.show();
     }
   }
-  const refreshVisible = (sourceUri, invalidateTypes = Boolean(sourceUri), sourceRanges = null, recoveryAttempt = 0) => {
+  const refreshVisible = (sourceUri?: string | null, invalidateTypes = Boolean(sourceUri), sourceRanges: Span[] | null = null, recoveryAttempt = 0) => {
     if (disposing || disposed) return;
     if (sourceUri) {
       const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.parse(sourceUri));
@@ -856,7 +895,7 @@ function activate(context) {
     const ticket = invalidateTypes ? ++generation : generation;
     const parsed = sourceUri ? vscode.Uri.parse(sourceUri) : null;
     const targetedSource = parsed?.scheme === "file" && path.extname(parsed.fsPath).toLowerCase() === ".py";
-    const quarantineContext = { previousByFolder: new Map(), refined: new Set() };
+    const quarantineContext: QuarantineContext = { previousByFolder: new Map(), refined: new Set() };
     const quarantine = trackPublication(publications, (invalidateTypes ? quarantinePublishedTyping(sourceUri, ticket, !targetedSource,
       sourceRanges, null, null, !sourceUri) : Promise.resolve([]))
       .then(results => { for (const item of results ?? []) quarantineContext.previousByFolder.set(item.folderRoot, item.previous); })
@@ -871,8 +910,8 @@ function activate(context) {
     timer = setTimeout(() => {
       if (disposing || disposed) return;
       const editors = vscode.window.visibleTextEditors.filter(editor => editor.document.languageId === "python");
-      const publishers = new Set();
-      const workspaceRoots = new Set();
+      const publishers = new Set<TextEditor>();
+      const workspaceRoots = new Set<string>();
       for (const editor of editors) {
         const folder = vscode.workspace.getWorkspaceFolder(editor.document.uri);
         if (!folder) continue;
@@ -901,11 +940,11 @@ function activate(context) {
       return refreshVisible(sourceUri, true, ranges);
     },
     trace: message => output.appendLine(`GraphQL Desk trace: ${message}`),
-    configurationDiagnostics: updateConfigDiagnostics,
+    configurationDiagnostics: updateConfigDiagnostics as (workspace: string, items: unknown[]) => void,
     status: message => {
       if (message) { status.text = `GraphQL Desk: ${message}`; status.show(); }
       else status.hide();
-    }, report: message => vscode.window.showInformationMessage(message) });
+    }, report: message => vscode.window.showInformationMessage(message) }) as Controller;
   language = registerLanguageFeatures(vscode, controller);
   const renameClient = createRenameLanguageClient(vscode, language);
   const renameStarted = renameClient.start().catch(error => {
@@ -939,7 +978,7 @@ function activate(context) {
     for (const workspace of configDiagnosticsByWorkspace.keys()) {
       if (!activeWorkspaces.has(workspace)) updateConfigDiagnostics(workspace, []);
     }
-    void reconfigureRoots().then(refreshVisible, () => {
+    void reconfigureRoots().then(refreshVisible as () => void, () => {
       status.text = "GraphQL Desk: managed typing unavailable";
       status.show();
       refreshVisible();
@@ -961,18 +1000,18 @@ function activate(context) {
         observation !== null && observation !== undefined && await observation.isCurrent(),
       verifyPublication: async () => {
         publicationCurrent = () => true;
-        const folderRoot = path.resolve(folder.uri.fsPath);
+        const folderRoot = path.resolve(folder!.uri.fsPath);
         await waitForRootReconfigurations(roots);
         const promise = roots.get(folderRoot);
         const managed = promise && await promise;
         const publication = latestArtifacts.get(folderRoot);
-        let settingsRoute;
+        let settingsRoute: Route | undefined;
         const current = () => !disposing && !disposed && ticket === generation &&
           roots.get(folderRoot) === promise && latestArtifacts.get(folderRoot) === publication &&
           publication?.analysisId === observation?.id && (!settingsRoute || settingsRoute.workspaceSettingsCurrent()) &&
-          vscode.workspace.getConfiguration("python", document?.uri.scheme === "file" ? document.uri : folder.uri)
-            .get("analysis.useNearestConfiguration", false) !== true;
-        const inspectRoute = () => inspectProjectConfigRoute(vscode, folder, (target, text, action, managedPath, ownership) =>
+          vscode.workspace.getConfiguration("python", document?.uri.scheme === "file" ? document.uri : folder!.uri)
+            .get<boolean>("analysis.useNearestConfiguration", false) !== true;
+        const inspectRoute = () => inspectProjectConfigRoute(vscode, folder!, (target, text, action, managedPath, ownership) =>
           controller.editPyrightConfig(target, text, action, managedPath, ownership));
         if (managed && !managed.ownsSetting && !managed.projectConfig) {
           return verifyInPlaceDoctorPublication(managed, publication, outputs, folderRoot, inspectRoute, current,
@@ -1035,5 +1074,5 @@ function activate(context) {
   refreshVisible(null, true);
 }
 async function deactivate() { await active?.dispose(); active = undefined; }
-module.exports = { activate, deactivate, acquireManagedRoot, analysisRequestIsCurrent, artifactsWithRetry, dispatchConfigurationChange, drainPublications, operationDependencyImpact, presentDoctorReport, reconfigureWorkspaceRoots, serializeStubPathChange, typingFingerprint, verifyDoctorPublication, verifyInPlaceDoctorPublication, waitForRootReconfigurations };
+export = { activate, deactivate, acquireManagedRoot, analysisRequestIsCurrent, artifactsWithRetry, dispatchConfigurationChange, drainPublications, operationDependencyImpact, presentDoctorReport, reconfigureWorkspaceRoots, serializeStubPathChange, typingFingerprint, verifyDoctorPublication, verifyInPlaceDoctorPublication, waitForRootReconfigurations };
 
