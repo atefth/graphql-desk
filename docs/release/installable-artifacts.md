@@ -252,16 +252,21 @@ generation files at deactivation. Rapid edits, retirement of older generations,
 and installed Pylance behavior on Linux and macOS remain open.
 [Windows fixture and artifact digests](https://github.com/atefth/graphql-desk/issues/78#issuecomment-7020977481)
 
-To repeat the installed Pylance check on Windows x64, pass
+To repeat the installed Pylance check on Windows x64, Ubuntu x64 or macOS
+Arm64, pass
 `--pylance-extensions <absolute-repository-cache>` to
 `python -m scripts.check_vsix --activate` and supply one `--code <Code.exe>`
-for each pinned editor. Use a cache of extracted VS Code extensions containing
+for each pinned editor on Windows, or the native desktop executable on Linux
+and macOS. To create a repository-local cache online, run
+`python -m scripts.check_vsix --provision-only` with that cache path and one
+pinned `--code`. The native VS Code CLI provisions exactly
 `ms-python.python@2026.10.0`, `ms-python.vscode-pylance@2026.4.1`,
 `ms-python.debugpy@2026.6.0`, and `ms-python.vscode-python-envs@1.40.0`.
-Use the Windows x64 distributions for platform-specific tools. The verifier
-copies them into a disposable profile and checks each installed extension’s ID,
-version and location. These tools are distributed separately from the GraphQL
-Desk VSIX.
+The verifier checks the installed target platform for native tools, copies
+the verified directories into a disposable profile, and checks each tool’s
+ID, version and location before and after the test. The Ubuntu and macOS jobs
+provision these tools before applying their existing network isolation.
+The GraphQL Desk VSIX contains its own extension and runtime dependencies.
 
 The release contract targets CPython 3.10–3.14, VS Code 1.141/1.142, Windows 11
 x64, Ubuntu 24.04 x64 and macOS 15 Arm64. Windows 11 editor checks require a
