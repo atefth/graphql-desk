@@ -91,6 +91,10 @@ class FactoryGenerationTests(unittest.TestCase):
         self.assertEqual(fragment.declaration_path, shared)
         self.assertNotEqual(operation.declaration_symbol, fragment.declaration_symbol)
         self.assertEqual(owners["B"].declaration_path, "generated/sources/sibling.pyi")
+        self.assertTrue(
+            any("GraphqlDeskFragment_Fields" in item.text for item in classic.files)
+        )
+        self.assertFalse(any("Fragment_Fields" in item.text for item in actual.files))
         self.assertEqual(
             [
                 (row.owner, row.status, row.direct_fragments)
@@ -164,7 +168,7 @@ class FactoryGenerationTests(unittest.TestCase):
             root = Path(directory)
             self.write(root, actual, modules)
             check = (
-                "from typing import Literal, cast\n"
+                "from typing import Literal, cast, get_type_hints\n"
                 "from typing_extensions import assert_type\n"
                 "from consumer import doc, fragment\n"
                 "from generated.sources.consumer import (\n"
@@ -184,6 +188,10 @@ class FactoryGenerationTests(unittest.TestCase):
                 "value: DocFixtureInput = {'item': {'id': 'example'}}\n"
                 "assert cast(object, unsafe_read_doc_result(value)) is value\n"
                 "assert_type(unsafe_read_result(doc, value), DocResult)\n"
+                "def read_selected(result: DocResult) -> FragmentResult:\n"
+                "    return read_fragment(result['item'])\n"
+                "masked_item = get_type_hints(DocResult)['item']\n"
+                "assert set(get_type_hints(masked_item)) == {'id', '_graphql_desk_φ'}\n"
                 "sibling_value: SiblingInput = {'item': {'id': 'example'}}\n"
                 "assert_type(unsafe_read_result(sibling, sibling_value), "
                 "SiblingResult)\n"
@@ -201,8 +209,6 @@ class FactoryGenerationTests(unittest.TestCase):
             (root / shared).write_text(after[shared], encoding="utf8")
             (root / "check.py").write_text(
                 check.replace(
-                    "DocFixtureInput, DocResult,", "DocFixtureInput,"
-                ).replace(
                     "unsafe_read_result(doc, value), DocResult",
                     "unsafe_read_result(doc, value), object",
                 ),
