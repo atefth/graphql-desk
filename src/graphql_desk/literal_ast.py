@@ -2,6 +2,8 @@
 
 import keyword
 import unicodedata
+from collections import ChainMap
+from collections.abc import MutableMapping
 from dataclasses import fields
 from typing import cast
 
@@ -65,7 +67,8 @@ def _append_document(
     root_name: str,
     node_prefix: str,
     declarations: list[str],
-    projections: dict[_Projection, str],
+    projections: MutableMapping[_Projection, str],
+    referenced: set[str] | None = None,
 ) -> str:
     if any(
         not isinstance(definition, (OperationDefinitionNode, FragmentDefinitionNode))
@@ -74,9 +77,14 @@ def _append_document(
         raise ValueError("Only executable GraphQL definitions are supported")
     names: dict[tuple[int, bool], str] = {}
 
-    def annotation(value: object, *, constant: bool = False) -> str:
+    def annotation(
+        value: object, dependencies: set[str] | None, *, constant: bool = False
+    ) -> str:
         if isinstance(value, Node):
-            return declaration(value, constant=constant)
+            symbol = declaration(value, constant=constant)
+            if dependencies is not None:
+                dependencies.add(symbol)
+            return symbol
         if isinstance(value, Location):
             return "_ast.Location"
         if isinstance(value, OperationType):
@@ -89,7 +97,9 @@ def _append_document(
             items = cast(tuple[object, ...], value)
             return (
                 "tuple["
-                + ", ".join(annotation(item, constant=constant) for item in items)
+                + ", ".join(
+                    annotation(item, dependencies, constant=constant) for item in items
+                )
                 + "]"
                 if items
                 else "tuple[()]"
@@ -106,6 +116,7 @@ def _append_document(
             else f"{node_prefix}{len(names)}"
         )
         names[identity] = class_name
+        dependencies: set[str] | None = set() if referenced is not None else None
         attributes = [f"    kind: _ClassVar[_Literal[{node.kind!r}]]"]
         for attribute in fields(node):
             value: object = getattr(node, attribute.name)
@@ -113,9 +124,8 @@ def _append_document(
                 isinstance(node, VariableDefinitionNode)
                 and attribute.name in ("default_value", "directives")
             )
-            attributes.append(
-                f"    {attribute.name}: {annotation(value, constant=const_attribute)}"
-            )
+            annotation_text = annotation(value, dependencies, constant=const_attribute)
+            attributes.append(f"    {attribute.name}: {annotation_text}")
         base = type(node).__name__
         # The parser uses ordinary node classes even in const-annotated positions.
         if constant and base in {
@@ -132,6 +142,8 @@ def _append_document(
                 names[identity] = projections[projection]
                 return names[identity]
             projections[projection] = class_name
+        if referenced is not None and dependencies is not None:
+            referenced.update(dependencies)
         declarations.append(
             f"class {class_name}(_ast.{base}):\n" + "\n".join(attributes)
         )
@@ -152,41 +164,59 @@ class EditorAstStubs:
         self._first: int | None = None
         self._declarations: list[str] = []
         self._projections: dict[_Projection, str] = {}
+        self._owners: dict[str, int] = {}
+        self._imports: set[str] = set()
         self._bytes = len(_HEADER) - 1
 
     def _finish_module(self) -> None:
         if self._first is not None:
             self._modules[self._first] = (
-                _HEADER + "\n\n".join(self._declarations) + "\n"
+                _HEADER
+                + "".join(sorted(self._imports))
+                + "\n\n".join(self._declarations)
+                + "\n"
             )
         self._first = None
         self._declarations.clear()
-        self._projections.clear()
+        self._imports.clear()
         self._bytes = len(_HEADER) - 1
 
     def add(self, number: int, document: DocumentNode) -> tuple[int, str]:
-        start = len(self._declarations)
+        first = number if self._first is None else self._first
+        declarations: list[str] = []
+        added: dict[_Projection, str] = {}
+        referenced: set[str] = set()
         root = _append_document(
             document,
             f"D{number}",
-            f"_N{number}_",
-            self._declarations,
-            self._projections,
+            f"N{number}_",
+            declarations,
+            ChainMap(added, self._projections),
+            referenced,
         )
-        size = sum(len(line.encode("utf-8")) + 2 for line in self._declarations[start:])
+        imports = {
+            f"from .d{owner}_ast import {name}\n"
+            for name in referenced
+            if (owner := self._owners.get(name)) is not None and owner != first
+        } - self._imports
+        size = sum(len(line.encode("utf-8")) + 2 for line in declarations) + sum(
+            map(len, imports)
+        )
         if self._bytes + size > self.max_bytes:
             if self._first is not None:
-                del self._declarations[start:]
                 self._finish_module()
                 return self.add(number, document)
             # Preserve the standalone representation at its exact size boundary.
             self._finish_module()
             self._modules[number] = render_document_ast_types(document, name="Exact")
             return number, "ExactDocument"
-        if self._first is None:
-            self._first = number
+        self._first = first
+        self._projections.update(added)
+        self._owners.update(dict.fromkeys(added.values(), first))
+        self._imports.update(imports)
+        self._declarations.extend(declarations)
         self._bytes += size
-        return self._first, root
+        return first, root
 
     def finish(self) -> dict[int, str]:
         self._finish_module()

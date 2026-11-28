@@ -49,12 +49,16 @@ class LiteralAstTests(unittest.TestCase):
         symbol, name = roots[largest]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "generated.pyi").write_text(modules[largest], encoding="utf-8")
-            (root / "generated.py").write_text("", encoding="utf-8")
+            package = root / "generated"
+            package.mkdir()
+            (package / "__init__.py").touch()
+            for number, text in modules.items():
+                (package / f"d{number}_ast.pyi").write_text(text, encoding="utf-8")
+                (package / f"d{number}_ast.py").touch()
             (root / "consumer.py").write_text(
                 "from typing import Literal, cast\n"
                 "from typing_extensions import assert_type\n"
-                f"from generated import {symbol}\n"
+                f"from generated.d{largest}_ast import {symbol}\n"
                 f"value = cast({symbol}, None)\n"
                 f"assert_type(value.definitions[0].name.value, Literal[{name!r}])\n",
                 encoding="utf-8",
@@ -102,6 +106,8 @@ class LiteralAstTests(unittest.TestCase):
         self.assertEqual(refs, [(0, "D0"), (0, "D1"), (2, "D2")])
         self.assertNotIn("class D2(", split[0])
         self.assertIn("class D2(", split[2])
+        self.assertIn("from .d0_ast import ", split[2])
+        self.assertNotIn("(_ast.FieldNode):", split[2])
         self.assertTrue(all(len(text.encode()) < limit for text in split.values()))
         refs, singletons = render(1)
         for number, doc in enumerate(docs):
@@ -119,6 +125,19 @@ class LiteralAstTests(unittest.TestCase):
         self.assertEqual(output.count("(_ast.NameNode):"), 4)
         self.assertEqual(output.count("class ExactDocument("), 1)
         self.assertIs(document.definitions, original)
+
+    def test_oversized_document_does_not_supply_symbols_to_later_stubs(self) -> None:
+        shared = parse("{ shared }")
+        oversized = parse("{ shared " + " ".join(f"extra{i}" for i in range(25)) + " }")
+        limit = len(render_document_ast_types(shared, name="Exact").encode())
+        stubs = EditorAstStubs(limit)
+        self.assertEqual(stubs.add(0, shared), (0, "D0"))
+        self.assertEqual(stubs.add(1, oversized), (1, "ExactDocument"))
+        self.assertEqual(stubs.add(2, parse("{ extra0 }")), (2, "D2"))
+        modules = stubs.finish()
+        self.assertEqual(modules[1], render_document_ast_types(oversized, name="Exact"))
+        self.assertNotIn("from .d1_ast", modules[2])
+        self.assertIn("_Literal['extra0']", modules[2])
 
     def test_shared_nodes_keep_distinct_const_and_ordinary_checker_bases(self) -> None:
         document = parse("query Q($v:[Int]=[1]) { field(arg:[1]) }")
