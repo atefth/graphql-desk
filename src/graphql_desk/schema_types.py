@@ -102,6 +102,34 @@ def mapped_type_declarations(
     return inputs, outputs, lines
 
 
+def schema_type_exports(
+    schema: GraphQLSchema,
+    scalars: tuple[ScalarMapping, ...],
+    enums: tuple[tuple[str, str], ...],
+) -> list[str]:
+    """Names available to retained documents from the shared declarations."""
+    return sorted(
+        {
+            "Literal",
+            "NotRequired",
+            "TypedDict",
+            *_BUILTINS,
+            *(name for name, _ in enums),
+            *(
+                name
+                for name, type_ in schema.type_map.items()
+                if not name.startswith("__")
+                and isinstance(type_, (GraphQLEnumType, GraphQLInputObjectType))
+            ),
+            *(
+                mapping.name + suffix
+                for mapping in scalars
+                for suffix in ("Input", "Output")
+            ),
+        }
+    )
+
+
 def _input_type(
     type_: GraphQLType, names: dict[str, str], *, nullable: bool = True
 ) -> str:

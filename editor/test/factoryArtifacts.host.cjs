@@ -571,6 +571,7 @@ exports.run = async () => {
     }, "managed project typing survives a lower-priority setting edit");
     if (!typingRestored) {
       const selected = selectedStubRoot();
+      const manifest = await fs.readFile(path.join(selected, "complete.json"), "utf8").then(JSON.parse).catch(() => null);
       results.lifecycle.projectPrecedenceProbe = {
         before: path.basename(previouslySelected),
         requested: path.basename(settings["python.analysis.stubPath"]),
@@ -579,9 +580,15 @@ exports.run = async () => {
         hover: restoredHover,
         selectedFields: (await fs.readFile(documentStubPath(), "utf8").catch(() => ""))
           .split("\n").filter(line => line.includes("'selected':")).slice(0, 2),
+        operationStatuses: manifest?.operationManifest?.flatMap(group => group.operations
+          .map(operation => [operation.binding, operation.status])).slice(0, 8),
         lastGenerations: results.lifecycle.coldTrace.filter(item => item.stage.startsWith("generation."))
           .slice(-4).map(item => ({ stage: item.stage, analysis: item.analysisId, error: item.error })),
+        routing: results.lifecycle.skipTraces.filter(value => typeof value === "string" &&
+          /ownership details|Managed stub root|Typing quarantine failed|stubPath event/.test(value))
+          .slice(-6).map(value => value.slice(0, 320)),
       };
+      console.error("GRAPHQL_DESK_PROJECT_PRECEDENCE", JSON.stringify(results.lifecycle.projectPrecedenceProbe));
     }
     assert.ok(typingRestored);
     stubRoot = selectedStubRoot();
