@@ -467,13 +467,15 @@ function activate(context: ExtensionContext) {
     output.appendLine(`Live typing skipped: ${reason}`);
   }
   function createManagedRoot(folder: WorkspaceFolder) {
-    if (!controller.isTrusted() || !(vscode.workspace.workspaceFolders ?? []).includes(folder) ||
+    if (disposing || disposed || !controller.isTrusted() || !(vscode.workspace.workspaceFolders ?? []).includes(folder) ||
         vscode.workspace.getWorkspaceFolder(folder.uri) !== folder) {
       return Promise.reject(new Error("Trusted current workspace folder required"));
     }
-    return (async () => await createManagedProjectConfig(vscode, folder, context.workspaceState,
+    let acquired = false;
+    return createManagedProjectConfig(vscode, folder, context.workspaceState,
       (target, text, action, managedPath, ownership) => controller.editPyrightConfig(target, text, action, managedPath, ownership), {
-        ownerCurrent: () => !disposing && !disposed && controller.isTrusted() &&
+        // Shutdown drains existing publications before revoking their ownership.
+        ownerCurrent: () => (acquired || !disposing) && !disposed && controller.isTrusted() &&
           (vscode.workspace.workspaceFolders ?? []).includes(folder) && vscode.workspace.getWorkspaceFolder(folder.uri) === folder,
         configFile: (target, action, payload) => controller.configFile(target, action, payload),
         onOwnedWrite: (filename, fingerprint, operation) => operation
@@ -481,8 +483,14 @@ function activate(context: ExtensionContext) {
           : controller.markOwnedProjectConfig(filename, fingerprint!),
         onOwnership: (filename, value, previousValue, previousPresent) =>
           controller.setManagedProjectStubPath(folder.uri.fsPath, filename, value, previousValue, previousPresent),
-      }) ??
-      await createManagedStubPath(vscode, folder, context.workspaceState))().catch(error => {
+      }).then(project => {
+        if (project) {
+          acquired = true;
+          return project;
+        }
+        if (disposing || disposed) throw new Error("GraphQL Desk is deactivating");
+        return createManagedStubPath(vscode, folder, context.workspaceState);
+      }).catch(error => {
         output.appendLine(`Managed stub root unavailable: ${String(error)}`);
         throw error;
       });

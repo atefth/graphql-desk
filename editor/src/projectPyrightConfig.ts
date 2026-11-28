@@ -718,7 +718,7 @@ function readFileSnapshot(workspace: string, file: string, maxBytes = MAX_CONFIG
   }
 }
 
-async function atomicReplaceOwnedConfig(vscode: ConfigHost, folder: WorkspaceFolder, workspace: string, file: string, text: string, snapshot: FileSnapshot, onOwnedWrite: OwnedWrite | undefined, configFile: ConfigFile | undefined, isCurrent: () => boolean) {
+async function atomicReplaceOwnedConfig(vscode: ConfigHost, folder: WorkspaceFolder, workspace: string, file: string, text: string, snapshot: FileSnapshot, onOwnedWrite: OwnedWrite | undefined, configFile: ConfigFile | undefined, isCurrent: () => boolean, onVerified?: () => void) {
   if (typeof configFile !== "function" || typeof onOwnedWrite !== "function") {
     throw new Error("Permission-preserving Pyright config writer and durable journal required; preserved");
   }
@@ -783,6 +783,7 @@ async function atomicReplaceOwnedConfig(vscode: ConfigHost, folder: WorkspaceFol
     if (!sameConfigIdentity(stagedIdentity, published.identity, true) || published.hash !== nextHash) {
       throw new Error("Pyright config update could not be verified; preserved");
     }
+    onVerified?.();
     await configPhase(configFile, folder, "finish", { token: proof!.token }, proof!.token);
     await onOwnedWrite(file, nextHash, { phase: "commit", temporaryPath: temporary,
       token: proof!.token, receipt: proof!.receipt, clearPending: true });
@@ -894,7 +895,8 @@ async function inspectProjectConfigRoute(vscode: ConfigHost, folder: WorkspaceFo
   return { file: inspected.found ? inspected.file : null, isCurrent, workspaceSettingsCurrent };
 }
 
-async function updateProjectConfig(vscode: ConfigHost, folder: WorkspaceFolder, action: string, worker: Worker, ownership: EditOwnership = {}, managedPath = MANAGED_PATH, onOwnedWrite?: OwnedWrite, configFile?: ConfigFile, isCurrent = () => true, targetFile?: string): Promise<(ConfigInspection & { text: string; file: string; format: "jsonc" | "toml"; workspace: string; identity?: fs.BigIntStats; hash?: string; snapshot?: FileSnapshot }) | null> {
+async function updateProjectConfig(vscode: ConfigHost, folder: WorkspaceFolder, action: string, worker: Worker, ownership: EditOwnership = {}, managedPath = MANAGED_PATH, onOwnedWrite?: OwnedWrite, configFile?: ConfigFile, isCurrent = () => true, targetFile?: string,
+  onVerified?: (file: string, format: "toml" | "jsonc", result: ConfigInspection) => void): Promise<(ConfigInspection & { text: string; file: string; format: "jsonc" | "toml"; workspace: string; identity?: fs.BigIntStats; hash?: string; snapshot?: FileSnapshot }) | null> {
   const inspected = await readProjectConfig(vscode, folder, worker, targetFile);
   if (!inspected.found) return null;
   const { workspace, file, format, snapshot } = inspected;
@@ -915,7 +917,8 @@ async function updateProjectConfig(vscode: ConfigHost, folder: WorkspaceFolder, 
     throw new Error("Custom stub execution environment coverage changed during setup; preserved");
   }
   const published = update.text !== snapshot.text
-    ? await atomicReplaceOwnedConfig(vscode, folder, workspace, file, update.text, snapshot, onOwnedWrite, configFile, isCurrent)
+    ? await atomicReplaceOwnedConfig(vscode, folder, workspace, file, update.text, snapshot, onOwnedWrite, configFile, isCurrent,
+      onVerified && (() => onVerified(file, format, update)))
     : snapshot;
   return { ...update, file, format, workspace, identity: published.identity, snapshot: published,
     hash: createHash("sha256").update(update.text, "utf8").digest("hex") };
@@ -1641,12 +1644,45 @@ async function createManagedProjectConfig(vscode: ConfigHost, folder: WorkspaceF
       }
       const previousSetting = currentSetting;
       let updated;
+      let reportedToml = false;
+      const routeCurrent = () => projectConfigFile(workspace) === latest.file;
+      const verifySelection = (file: string | undefined, format: string | undefined, result: ConfigInspection | null) => {
+        if (!routeCurrent() || file !== latest.file || format !== latest.format ||
+            !result!.hasStubPath || result!.stubPath !== target) {
+          throw new Error("Effective Pyright config selection changed during rotation; preserved");
+        }
+      };
       try {
         if (!publication.admitted) throw new Error("Superseded analysis");
         updated = await updateProjectConfig(vscode, folder, restoringManagedBase ? "restore_stub_path" : "set_stub_path",
           worker, ownership, target, onOwnedWrite, configFile,
-          () => configurationCurrent() && generationCurrent() === true);
+          () => routeCurrent() && configurationCurrent() && generationCurrent() === true, latest.file, (file, format, result) => {
+            verifySelection(file, format, result);
+            // Read-only freshness checks may run before the Python mirror and owner journal settle.
+            if (format === "toml") {
+              reportedToml = true;
+              onOwnership(file, result.stubPath, previousSetting, true);
+            }
+          });
+        verifySelection(updated?.file, updated?.format, updated);
+        currentSetting = updated!.hasStubPath ? updated!.stubPath! : "";
+        currentPresent = updated!.hasStubPath;
+        activeConfigHash = updated!.hash;
+        if ((pythonSettings.effective() || "") !== target) await setPythonStubPath(target, pythonOwner.current || "");
+        validatePythonStubPath(pythonSettings, target);
+        pythonOwner = { ...pythonOwner, current: target, pending: undefined };
+        const next: OwnerData = { ...saved!, currentStubPath: currentSetting!, phase: "active", pythonStubPath: pythonOwner };
+        // Record the already-committed target before the manager decides whether
+        // a superseded generation must be rolled back.
+        await persistOwner(next, () => routeCurrent() && ownerCurrent() === true && saved!.phase === "rotate" &&
+          saved!.pythonStubPath?.pending === target && currentPresent && currentSetting === target &&
+          pythonOwner.current === target && (pythonSettings.effective() || "") === target);
+        saved = next;
+        if (!reportedToml) onOwnership(updated!.format === "toml" ? updated!.file : null, currentSetting!,
+          previousSetting, true);
       } catch (error) {
+        if (reportedToml) onOwnership(null, null);
+        if (reportedToml || updated) throw error;
         if (generationCurrent() === true) throw error;
         try {
           if (saved !== intent || JSON.stringify(saved) !== intentSnapshot ||
@@ -1675,21 +1711,6 @@ async function createManagedProjectConfig(vscode: ConfigHost, folder: WorkspaceF
         }
         throw error;
       }
-      currentSetting = updated!.hasStubPath ? updated!.stubPath! : "";
-      currentPresent = updated!.hasStubPath;
-      activeConfigHash = updated!.hash;
-      if ((pythonSettings.effective() || "") !== target) await setPythonStubPath(target, pythonOwner.current || "");
-      validatePythonStubPath(pythonSettings, target);
-      pythonOwner = { ...pythonOwner, current: target, pending: undefined };
-      const next: OwnerData = { ...saved!, currentStubPath: currentSetting!, phase: "active", pythonStubPath: pythonOwner };
-      // Record the already-committed target before the manager decides whether
-      // a superseded generation must be rolled back.
-      await persistOwner(next, () => ownerCurrent() === true && saved!.phase === "rotate" &&
-        saved!.pythonStubPath?.pending === target && currentPresent && currentSetting === target &&
-        pythonOwner.current === target && (pythonSettings.effective() || "") === target);
-      saved = next;
-      onOwnership(inspected.format === "toml" ? inspected.file : null, currentSetting!,
-        previousSetting, true);
     },
   };
   const configStillEffective = () => {
