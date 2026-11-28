@@ -29,13 +29,10 @@ CONFIG = (
     'schema_output="graphql_desk_generated/default.pyi"\n'
 )
 PYLANCE_TOOLS = {
-    "ms-python.python": ("2026.10.0", "ms-python.python-2026.10.0-win32-x64"),
-    "ms-python.vscode-pylance": ("2026.4.1", "ms-python.vscode-pylance-2026.4.1"),
-    "ms-python.debugpy": ("2026.6.0", "ms-python.debugpy-2026.6.0-win32-x64"),
-    "ms-python.vscode-python-envs": (
-        "1.40.0",
-        "ms-python.vscode-python-envs-1.40.0-win32-x64",
-    ),
+    "ms-python.python": "2026.10.0",
+    "ms-python.vscode-pylance": "2026.4.1",
+    "ms-python.debugpy": "2026.6.0",
+    "ms-python.vscode-python-envs": "1.40.0",
 }
 PYLANCE_SOURCE = (
     "from graphql_desk import TypedDocument\n"
@@ -51,24 +48,44 @@ PYLANCE_SOURCE = (
 )
 
 
-def prepare_pylance_tools(
-    repository: Path, cache: Path, task: Path
-) -> dict[str, dict[str, str]]:
-    """Copy the explicit tool pins into a fresh profile, never into the VSIX."""
-    if sys.platform != "win32" or platform.machine().lower() not in {"amd64", "x86_64"}:
+def checked_pylance_sources(
+    repository: Path, cache: Path
+) -> list[tuple[str, str, Path]]:
+    machine = platform.machine().lower()
+    if sys.platform in {"win32", "linux"} and machine in {"amd64", "x86_64"}:
+        platform_suffix = f"{sys.platform}-x64"
+    elif sys.platform == "darwin" and machine in {"arm64", "aarch64"}:
+        platform_suffix = "darwin-arm64"
+    else:
         raise ValueError(
-            "Installed Pylance verification supports native Windows x64 only"
+            "Use Windows x64, Linux x64, or macOS Arm64 for this Pylance check"
         )
     check_repository_path(repository, cache)
-    sources: list[tuple[str, str, str, Path]] = []
-    for name, (version, directory) in PYLANCE_TOOLS.items():
-        source = cache / directory
+    published = cache / "extensions"
+    if os.path.lexists(published):
+        check_repository_path(repository, published)
+        cache = published
+    sources: list[tuple[str, str, Path]] = []
+    for name, version in PYLANCE_TOOLS.items():
+        universal = name == "ms-python.vscode-pylance"
+        suffix = "" if universal else f"-{platform_suffix}"
+        source = cache / f"{name}-{version}{suffix}"
         manifest_path = source / "package.json"
         check_repository_path(cache, manifest_path)
         manifest = json.loads(manifest_path.read_bytes())
+        target_platform = manifest.get("__metadata", {}).get("targetPlatform")
+        valid_platforms: tuple[str | None, ...]
+        if universal:
+            valid_platforms = (None, "undefined", "universal")
+        elif platform_suffix == "win32-x64":
+            # Existing manually extracted Windows caches may lack CLI metadata.
+            valid_platforms = (None, platform_suffix)
+        else:
+            valid_platforms = (platform_suffix,)
         if (
             f"{manifest['publisher']}.{manifest['name']}" != name
             or manifest["version"] != version
+            or target_platform not in valid_platforms
             or not set(
                 manifest.get("extensionPack", [])
                 + manifest.get("extensionDependencies", [])
@@ -81,10 +98,18 @@ def prepare_pylance_tools(
         for parent, directories, files in os.walk(source, followlinks=False):
             for child in directories + files:
                 check_repository_path(source, Path(parent) / child)
-        sources.append((name, version, directory, source))
+        sources.append((name, version, source))
+    return sources
+
+
+def prepare_pylance_tools(
+    repository: Path, cache: Path, task: Path
+) -> dict[str, dict[str, str]]:
+    """Copy the explicit tool pins into a fresh profile, never into the VSIX."""
+    sources = checked_pylance_sources(repository, cache)
     result: dict[str, dict[str, str]] = {}
-    for name, version, directory, source in sources:
-        target = task / "extensions" / directory
+    for name, version, source in sources:
+        target = task / "extensions" / source.name
         check_repository_path(task, target)
         shutil.copytree(source, target)
         result[name] = {"version": version, "directory": str(target)}
