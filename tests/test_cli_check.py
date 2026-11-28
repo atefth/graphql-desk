@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import stat
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -247,6 +248,46 @@ class CheckCLITests(unittest.TestCase):
         )
         self.assertNotIn("LEAKS", repr(diagnostics))
 
+    def test_oversized_standalone_document_is_never_opened(self) -> None:
+        self.schema.write_text(
+            'type Query { title: String old: String @deprecated(reason: "Use title") }',
+            encoding="utf-8",
+        )
+        large = self.root / "large.graphql"
+        large.write_text("query { title }", encoding="utf-8")
+        (self.root / "later.graphql").write_text("query { old }", encoding="utf-8")
+        (self.root / "operation.py").write_text(
+            'from graphql_desk import graphql\nquery = graphql("query { absent }")\n',
+            encoding="utf-8",
+        )
+        with self.config.open("a", encoding="utf-8") as config:
+            config.write('documents = ["large.graphql", "later.graphql"]\n')
+        original_lstat = Path.lstat
+
+        def large_stat(path: Path) -> os.stat_result:
+            current = original_lstat(path)
+            if path != large:
+                return current
+            fields = list(current)
+            fields[stat.ST_SIZE] = 8 * 1024 * 1024 + 1
+            return os.stat_result(fields)
+
+        with (
+            patch.object(Path, "lstat", large_stat),
+            patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened,
+        ):
+            diagnostics = check(config=self.config)
+        self.assertNotIn(large, [call.args[0] for call in opened.call_args_list])
+        self.assertEqual(
+            [(item.file, item.code) for item in diagnostics],
+            [
+                ("large.graphql", "document-too-large"),
+                ("later.graphql", "graphql-deprecation"),
+                ("operation.py", "graphql-validation"),
+            ],
+        )
+        self.assertIn("8 MiB", diagnostics[0].message)
+
     def test_standalone_file_outside_github_workspace_is_not_misannotated(self) -> None:
         (self.root / "query.graphql").write_text("query { absent }", encoding="utf-8")
         with self.config.open("a", encoding="utf-8") as config:
@@ -260,6 +301,63 @@ class CheckCLITests(unittest.TestCase):
             code, stdout, stderr = self.invoke(["check"], github_actions=True)
         self.assertEqual((code, stdout), (1, ""))
         self.assertIn("query.graphql:1:", stderr)
+
+    def test_explicit_outputs_preserve_standalone_document_for_another_schema(
+        self,
+    ) -> None:
+        self.config.write_text(
+            "[tool.graphql-desk]\n"
+            "[[tool.graphql-desk.schemas]]\n"
+            'name = "public"\nschema = "schema.graphql"\n'
+            'schema_output = "graphql_desk_generated/public.pyi"\n'
+            "[[tool.graphql-desk.schemas]]\n"
+            'name = "admin"\nschema = "admin-schema.graphql"\n'
+            'schema_output = "graphql_desk_generated/admin.pyi"\n'
+            'documents = ["admin.graphql"]\n',
+            encoding="utf-8",
+        )
+        (self.root / "admin-schema.graphql").write_text(
+            "type Query { adminOnly: String }", encoding="utf-8"
+        )
+        (self.root / "operation.py").write_text(
+            "from graphql_desk_generated.public import graphql\n"
+            'query = graphql("query Q { title }")\n'
+            'graphql.persisted("public-id", query)\n',
+            encoding="utf-8",
+        )
+        document = self.root / "admin.graphql"
+        original = b"query Admin { adminOnly }\r\n"
+        for args, destination_flag in (
+            (["generate-persisted"], "--output"),
+            (["scan"], "--output"),
+            (["generate-schema", "schema.graphql"], "--output"),
+            (["check"], "--annotations-output"),
+        ):
+            with self.subTest(command=args[0]):
+                document.write_bytes(original)
+                selected = [*args, "--schema", "public", destination_flag]
+                safe_output = self.root / f"{args[0]}.out"
+                self.assertEqual(self.invoke([*selected, safe_output.name])[0], 0)
+                self.assertTrue(safe_output.is_file())
+                self.assertEqual(self.invoke([*selected, document.name])[0], 1)
+                self.assertEqual(document.read_bytes(), original)
+
+    def test_annotation_output_cannot_truncate_a_standalone_document_hardlink(
+        self,
+    ) -> None:
+        document = self.root / "query.graphql"
+        document.write_text("query { title }", encoding="utf-8")
+        with self.config.open("a", encoding="utf-8") as config:
+            config.write('documents = ["query.graphql"]\n')
+        alias = self.root / "annotations.out"
+        try:
+            os.link(document, alias)
+        except (OSError, NotImplementedError):
+            self.skipTest("File hard links are unavailable")
+        self.assertEqual(
+            self.invoke(["check", "--annotations-output", alias.name])[0], 1
+        )
+        self.assertEqual(document.read_text(encoding="utf-8"), "query { title }")
 
     def test_valid_document_and_import_inert_project(self) -> None:
         (self.root / "operation.py").write_text(

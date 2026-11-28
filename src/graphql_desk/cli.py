@@ -118,6 +118,7 @@ class CheckDiagnostic:
     workflow_file: str | None = None
 
 
+_MAX_STANDALONE_DOCUMENT_BYTES = 8 * 1024 * 1024
 _WARNING_CODES = frozenset(
     {
         "invalid-python",
@@ -180,8 +181,11 @@ def _project_diagnostic(
     return CheckDiagnostic("error", code, message, schema=schema)
 
 
-def _read_standalone_document(path: Path) -> str:
-    before = path.lstat()
+def _declared_document_paths(config: ProjectConfig) -> set[Path]:
+    return {path.resolve() for schema in config.schemas for path in schema.documents}
+
+
+def _read_standalone_document(path: Path, before: os.stat_result) -> str:
     if not stat.S_ISREG(before.st_mode) or path.resolve(strict=True) != path:
         raise ValueError("The GraphQL document is redirected or unavailable.")
 
@@ -232,7 +236,16 @@ def _check_standalone_document(
                     message="The GraphQL document belongs to a different project.",
                 ),
             )
-        source = _read_standalone_document(path)
+        before = path.lstat()
+        if before.st_size > _MAX_STANDALONE_DOCUMENT_BYTES:
+            return (
+                replace(
+                    unavailable,
+                    code="document-too-large",
+                    message="The configured GraphQL document exceeds 8 MiB.",
+                ),
+            )
+        source = _read_standalone_document(path, before)
     except (OSError, RuntimeError, ValueError):
         return (unavailable,)
 
@@ -1069,6 +1082,23 @@ def _json_check_diagnostic(diagnostic: CheckDiagnostic) -> dict[str, str | int]:
     return {key: value for key, value in fields.items() if value is not None}
 
 
+def _check_annotation_destination(destination: Path, config_path: Path | None) -> None:
+    try:
+        selected = effective_project(Path.cwd(), explicit_config=config_path)
+    except (OSError, RuntimeError, ValueError):
+        # Check already reported the configuration failure. Keep its annotations.
+        return
+    if selected is None:
+        return
+    documents = _declared_document_paths(selected.config)
+    if documents and (
+        destination.resolve() in documents
+        or destination.exists()
+        and any(path.is_file() and destination.samefile(path) for path in documents)
+    ):
+        raise ValueError("Annotation output cannot overwrite a configured document")
+
+
 def _generate_persisted(
     config_path: Path | None,
     schema_name: str | None,
@@ -1116,6 +1146,7 @@ def _generate_persisted(
     )
     protected = {
         config.path.resolve(),
+        *_declared_document_paths(config),
         *(
             schema.origin.local_path.resolve()
             for schema in config.schemas
@@ -1327,6 +1358,7 @@ def _scan(
         resolved_destination = destination.resolve()
         protected = {
             project.path.resolve(),
+            *_declared_document_paths(project),
             *(
                 item.origin.local_path.resolve()
                 for item in project.schemas
@@ -1448,6 +1480,7 @@ def _generate_schema(
             protected.add(origin.local_path.resolve())
         if project is not None:
             protected.add(project.path.resolve())
+            protected.update(_declared_document_paths(project))
             package = project.root.joinpath(*project.generated_package.split("."))
             if destination.resolve().is_relative_to(package.resolve()):
                 raise ValueError("Schema output cannot modify the generated package")
@@ -2035,6 +2068,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 output_path = Path(arguments.annotations_output)
                 if not output_path.is_absolute():
                     output_path = Path.cwd() / output_path
+                _check_annotation_destination(output_path, config_path)
                 output_path.write_text(
                     "\n".join(annotations) + ("\n" if annotations else ""),
                     encoding="utf-8",
