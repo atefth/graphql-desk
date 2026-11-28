@@ -862,7 +862,8 @@ async function updateProjectConfig(vscode, folder, action, worker, ownership = {
     throw new Error("Custom stub execution environment coverage changed during setup; preserved");
   }
   const published = update.text !== snapshot.text
-    ? await atomicReplaceOwnedConfig(vscode, folder, workspace, file, update.text, snapshot, onOwnedWrite, configFile, isCurrent, onVerified)
+    ? await atomicReplaceOwnedConfig(vscode, folder, workspace, file, update.text, snapshot, onOwnedWrite, configFile, isCurrent,
+      onVerified && (() => onVerified(file, format, update)))
     : snapshot;
   return { ...update, file, format, workspace, identity: published.identity, snapshot: published,
     hash: createHash("sha256").update(update.text, "utf8").digest("hex") };
@@ -1589,17 +1590,26 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
       const previousSetting = currentSetting;
       let updated;
       let reportedToml = false;
+      const routeCurrent = () => projectConfigFile(workspace) === latest.file;
+      const verifySelection = (file, format, result) => {
+        if (!routeCurrent() || file !== latest.file || format !== latest.format ||
+            !result.hasStubPath || result.stubPath !== target) {
+          throw new Error("Effective Pyright config selection changed during rotation; preserved");
+        }
+      };
       try {
         if (!publication.admitted) throw new Error("Superseded analysis");
         updated = await updateProjectConfig(vscode, folder, restoringManagedBase ? "restore_stub_path" : "set_stub_path",
           worker, ownership, target, onOwnedWrite, configFile,
-          () => configurationCurrent() && generationCurrent() === true, undefined, () => {
+          () => routeCurrent() && configurationCurrent() && generationCurrent() === true, latest.file, (file, format, result) => {
+            verifySelection(file, format, result);
             // Read-only freshness checks may run before the Python mirror and owner journal settle.
-            if (inspected.format === "toml") {
+            if (format === "toml") {
               reportedToml = true;
-              onOwnership(inspected.file, target, previousSetting, true);
+              onOwnership(file, result.stubPath, previousSetting, true);
             }
           });
+        verifySelection(updated?.file, updated?.format, updated);
         currentSetting = updated.hasStubPath ? updated.stubPath : "";
         currentPresent = updated.hasStubPath;
         activeConfigHash = updated.hash;
@@ -1609,11 +1619,11 @@ async function createManagedProjectConfig(vscode, folder, workspaceState, worker
         const next = { ...saved, currentStubPath: currentSetting, phase: "active", pythonStubPath: pythonOwner };
         // Record the already-committed target before the manager decides whether
         // a superseded generation must be rolled back.
-        await persistOwner(next, () => ownerCurrent() === true && saved.phase === "rotate" &&
+        await persistOwner(next, () => routeCurrent() && ownerCurrent() === true && saved.phase === "rotate" &&
           saved.pythonStubPath?.pending === target && currentPresent && currentSetting === target &&
           pythonOwner.current === target && (pythonSettings.effective() || "") === target);
         saved = next;
-        if (!reportedToml) onOwnership(inspected.format === "toml" ? inspected.file : null, currentSetting,
+        if (!reportedToml) onOwnership(updated.format === "toml" ? updated.file : null, currentSetting,
           previousSetting, true);
       } catch (error) {
         if (reportedToml) onOwnership(null, null);

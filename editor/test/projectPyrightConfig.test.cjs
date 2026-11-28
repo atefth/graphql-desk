@@ -1554,6 +1554,28 @@ test("restart recovers durable config ownership and removes only verified genera
   assert.equal(fs.existsSync(path.join(f.root, ...MANAGED_PATH.split("/"), "project-config-owner.json")), false);
 });
 
+test("a higher-priority config appearing during TOML rotation preserves both files and the previous selection", async t => {
+  const f = fixture(t, { toml: '[tool.pyright]\nstubPath = "custom-stubs"\n' });
+  const notifications = [];
+  const managed = await createManagedProjectConfig(f.vscode, f.folder, stateStore(), f.worker, {
+    onOwnership: (file, value) => notifications.push([file, value]),
+  });
+  const toml = path.join(f.root, "pyproject.toml");
+  const json = path.join(f.root, "pyrightconfig.json");
+  const original = fs.readFileSync(toml, "utf8");
+  const preexisting = '{"stubPath":"user-override"}';
+  f.configFile.onRequest(action => { if (action === "verify") fs.writeFileSync(json, preexisting); });
+  const publisher = createAnalysisGenerations(f.vscode, f.root, managed.root);
+  const groups = new Map([["generated", [{ relative_path: "generated/default.pyi", text: "selected: str\n" }]]]);
+  await assert.rejects(publisher.publish(groups, "pick", () => true, managed, "a".repeat(64), "b".repeat(64), []),
+    /stale|routing|changed/i);
+  assert.equal(fs.readFileSync(toml, "utf8"), original);
+  assert.equal(fs.readFileSync(json, "utf8"), preexisting);
+  assert.equal(f.pythonStubPath, MANAGED_PATH);
+  assert.deepEqual(notifications, [[toml, MANAGED_PATH]]);
+  managed.cleanup();
+});
+
 test("real worker checks the verified TOML rotation before the Python setting and journal settle", async t => {
   const f = fixture(t, { toml: '[tool.graphql-desk]\nschema="schema.graphql"\nschema_output="graphql_desk_generated/default.pyi"\n[tool.pyright]\nstubPath="custom-stubs"\n' });
   const source = path.join(f.root, "consumer.py");
