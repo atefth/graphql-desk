@@ -64,6 +64,7 @@ MAX_LINE_BYTES = 8 * 1024 * 1024
 MAX_EDITOR_STUB_BYTES = 1024 * 1024
 REPLY_PAGE_BYTES = 4 * 1024 * 1024
 MAX_REPLY_PAGES = 16
+MAX_LEGACY_ARTIFACT_PROVENANCE_BYTES = 16 * 1024 * 1024
 MAX_PYRIGHT_CONFIG_BYTES = 1024 * 1024
 LIVE_STUB_ROOT = ".graphql-desk/live-typings"
 LIVE_GENERATION_STUB_PATH = re.compile(
@@ -1741,16 +1742,17 @@ def _float(value: str) -> float:
     return result
 
 
-def _encode_analysis_pages(result: dict[str, object]) -> tuple[bytes, ...]:
-    def identity(value: object) -> tuple[str, str, str, int]:
-        module = _object(value, {"project", "module", "uri", "version"})
-        return (
-            _string(module["project"]),
-            _string(module["module"]),
-            _string(module["uri"]),
-            _version(module["version"]),
-        )
+def _wire_module_identity(value: object) -> tuple[str, str, str, int]:
+    module = _object(value, {"project", "module", "uri", "version"})
+    return (
+        _string(module["project"]),
+        _string(module["module"]),
+        _string(module["uri"]),
+        _version(module["version"]),
+    )
 
+
+def _encode_analysis_pages(result: dict[str, object]) -> tuple[bytes, ...]:
     response = result.get("response")
     if not isinstance(response, dict):
         return ()
@@ -1758,7 +1760,9 @@ def _encode_analysis_pages(result: dict[str, object]) -> tuple[bytes, ...]:
     try:
         modules = _array(response.get("modules"))
         calls = _array(response.get("calls"))
-        indexes = {identity(module): index for index, module in enumerate(modules)}
+        indexes = {
+            _wire_module_identity(module): index for index, module in enumerate(modules)
+        }
         if len(indexes) != len(modules):
             return ()
 
@@ -1773,7 +1777,7 @@ def _encode_analysis_pages(result: dict[str, object]) -> tuple[bytes, ...]:
                 for item in _array(atoms):
                     atom = _object(item, {"decoded", "host", "linear"})
                     host = _object(atom["host"], {"module", "range"})
-                    owner = indexes.get(identity(host["module"]))
+                    owner = indexes.get(_wire_module_identity(host["module"]))
                     if owner is None:
                         raise ValueError("Unknown analysis map owner")
                     indexed[encoding].append(
@@ -1817,44 +1821,168 @@ def _encode_analysis_pages(result: dict[str, object]) -> tuple[bytes, ...]:
     return _reply_pages(compact, "gzip-analysis-page")
 
 
+def _compact_artifact_provenance(provenance: object) -> dict[str, object]:
+    modules: list[object] = []
+    module_indexes: dict[tuple[str, str, str, int], int] = {}
+    coordinates: list[dict[str, object]] = []
+    coordinate_indexes: dict[tuple[str, str], int] = {}
+
+    def module_ref(value: object) -> int:
+        index = module_indexes.setdefault(_wire_module_identity(value), len(modules))
+        if index == len(modules):
+            modules.append(value)
+        return index
+
+    def coordinate_ref(value: object) -> int:
+        coordinate = _object(value, {"coordinate", "fingerprint"})
+        key = (_string(coordinate["coordinate"]), _string(coordinate["fingerprint"]))
+        index = coordinate_indexes.setdefault(key, len(coordinates))
+        if index == len(coordinates):
+            coordinates.append(coordinate)
+        return index
+
+    def identity(value: object) -> dict[str, object]:
+        item = _object(value, {"module", "codepoint", "utf16"})
+        return {**item, "module": module_ref(item["module"])}
+
+    def dependency_items(value: object) -> tuple[object, ...] | list[object]:
+        # asdict preserves the tuple containers from OperationProvenance.
+        return (
+            cast(tuple[object, ...], value)
+            if isinstance(value, tuple)
+            else _array(value)
+        )
+
+    rows: list[dict[str, object]] = []
+    for value in _array(provenance):
+        if not isinstance(value, dict):
+            raise ValueError("Invalid artifact provenance")
+        row = cast(dict[str, object], value).copy()
+        row["owner"] = identity(row.get("owner"))
+        canonical = row.get("canonical_owner")
+        row["canonical_owner"] = None if canonical is None else identity(canonical)
+        for field_name in ("direct_fragments", "definition_owners"):
+            items = row.get(field_name)
+            row[field_name] = (
+                None if items is None else [identity(item) for item in _array(items)]
+            )
+        row["dependencies"] = [
+            module_ref(item) for item in _array(row.get("dependencies"))
+        ]
+        for field_name, index_ref in (
+            ("mapping_dependencies", module_ref),
+            ("schema_dependencies", coordinate_ref),
+        ):
+            items = row.get(field_name)
+            if items != "unknown":
+                row[field_name] = [index_ref(item) for item in dependency_items(items)]
+        rows.append(row)
+    return {"format": 1, "coordinates": coordinates, "modules": modules, "rows": rows}
+
+
 def _artifact_frames(result: dict[str, object]) -> tuple[bytes, ...]:
     encoder = json.JSONEncoder(separators=(",", ":"))
+    utf8_encoder = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False)
+    provenance_bytes = 0
 
-    def parts(value: object, depth: int = 0) -> Iterator[str]:
-        if depth == 3 and isinstance(value, list):
+    def parts(
+        value: object, depth: int = 0, *, provenance: bool = False
+    ) -> Iterator[str]:
+        nonlocal provenance_bytes
+        if depth >= 3 and isinstance(value, list):
             # Batch files and provenance to bound temporary serialization buffers.
             records = cast(list[object], value)
+            if provenance:
+                provenance_bytes += 2
             yield "["
             for start in range(0, len(records), 8):
                 if start:
+                    if provenance:
+                        provenance_bytes += 1
                     yield ","
-                yield encoder.encode(records[start : start + 8])[1:-1]
+                window = records[start : start + 8]
+                batch = encoder.encode(window)[1:-1]
+                if provenance:
+                    # The legacy manifest budget counts UTF-8 bytes.
+                    provenance_bytes += (
+                        len(
+                            utf8_encoder.encode(window).encode(
+                                "utf-8", "backslashreplace"
+                            )
+                        )
+                        - 2
+                        if "\\u" in batch
+                        else len(batch)
+                    )
+                yield batch
             yield "]"
-        elif depth < 3 and isinstance(value, list):
+        elif isinstance(value, list):
             yield "["
             for index, item in enumerate(cast(list[object], value)):
                 if index:
                     yield ","
                 yield from parts(item, depth + 1)
             yield "]"
-        elif depth < 3 and isinstance(value, dict):
+        elif depth <= 3 and isinstance(value, dict):
             yield "{"
             for index, (key, item) in enumerate(cast(dict[str, object], value).items()):
                 if index:
                     yield ","
                 yield encoder.encode(key) + ":"
-                yield from parts(item, depth + 1)
+                yield from parts(
+                    item, depth + 1, provenance=depth == 2 and key == "provenance"
+                )
             yield "}"
         else:
             yield encoder.encode(value)
 
-    content = bytearray()
     limit = REPLY_PAGE_BYTES * MAX_REPLY_PAGES
-    for token in parts(result):
-        if len(content) + len(token) >= limit:
+
+    def encode(value: dict[str, object]) -> bytearray:
+        nonlocal provenance_bytes
+        provenance_bytes = 0
+        content = bytearray()
+        for token in parts(value):
+            if (
+                len(content) + len(token) >= limit
+                or provenance_bytes > MAX_LEGACY_ARTIFACT_PROVENANCE_BYTES
+            ):
+                return bytearray()
+            content.extend(token.encode("ascii"))
+        content.append(10)
+        return content
+
+    content = encode(result)
+    if not content:
+        if provenance_bytes == 0:
             return ()
-        content.extend(token.encode("ascii"))
-    content.append(10)
+        # New envelopes are needed only where legacy artifact admission would fail.
+        try:
+            projects: list[dict[str, object]] = []
+            for value in _array(result.get("projects")):
+                project = _object(
+                    value,
+                    {
+                        "project",
+                        "generated_package",
+                        "files",
+                        "diagnostics",
+                        "provenance",
+                    },
+                )
+                projects.append(
+                    {
+                        **project,
+                        "provenance": _compact_artifact_provenance(
+                            project["provenance"]
+                        ),
+                    }
+                )
+            content = encode({**result, "projects": projects})
+        except (ValueError, RecursionError):
+            return ()
+        if not content:
+            return ()
     if len(content) <= MAX_LINE_BYTES:
         return (bytes(content),)
     return _reply_pages(content, "gzip-artifacts-page")

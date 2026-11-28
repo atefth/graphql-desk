@@ -1,6 +1,7 @@
 import fs = require("node:fs");
 import path = require("node:path");
 import type { ConfigurationTarget, WorkspaceFolder } from "vscode";
+const { MAX_GENERATION_MANIFEST_BYTES, isGenerationManifestFormat }: typeof import("./analysisGenerations") = require("./analysisGenerations");
 
 type StubPathHost = Pick<typeof import("vscode"), "workspace" | "ConfigurationTarget">;
 type StubLayers = { globalValue?: unknown; workspaceValue?: unknown; workspaceFolderValue?: unknown };
@@ -80,9 +81,9 @@ function isManagedGeneration(workspace: string, setting: string, baseSetting = "
     }
     const manifestPath = path.join(directory, "complete.json");
     const stat = fs.lstatSync(manifestPath);
-    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 18 * 1024 * 1024) return false;
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_GENERATION_MANIFEST_BYTES) return false;
     const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-    return manifest?.owner === "graphql-desk-analysis-generation" && manifest.format === 2 &&
+    return manifest?.owner === "graphql-desk-analysis-generation" && isGenerationManifestFormat(manifest.format) &&
       manifest.id === match[1] && Number.isSafeInteger(manifest.sequence) && Array.isArray(manifest.files) &&
       Array.isArray(manifest.operationManifest) && /^[a-f0-9]{64}$/.test(manifest.inputFingerprint) &&
       /^[a-f0-9]{64}$/.test(manifest.artifactFingerprint);
@@ -292,7 +293,7 @@ async function createManagedStubPath(
           const generations = path.join(root, "generations");
           if (!inside(generations, target) || target === generations) throw new Error("Invalid managed generation path");
           if (verification?.directory !== target || verification.manifest?.owner !== "graphql-desk-analysis-generation" ||
-              verification.manifest.format !== 2 || verification.manifest.id !== path.basename(target) ||
+              !isGenerationManifestFormat(verification.manifest.format) || verification.manifest.id !== path.basename(target) ||
               !this.ownsGeneration(target, verification.manifestFingerprint) || typeof verification.verify !== "function") throw new Error("Managed generation is not fully verified");
           const verifyGeneration = () => {
             const current = verification.verify();

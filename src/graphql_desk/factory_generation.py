@@ -1264,7 +1264,6 @@ def _generate_factory_artifacts(
         if editor_asts is not None:
             for ast_number, ast_text in editor_asts.finish().items():
                 ast_path = f"{base}/_documents/{context.schema_name}/d{ast_number}_ast"
-                put(ast_path + ".py", ast_runtime)
                 put(ast_path + ".pyi", ast_text)
 
         def document_alias(identity: DocumentIdentity) -> str:

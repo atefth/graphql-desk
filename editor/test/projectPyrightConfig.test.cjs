@@ -3075,7 +3075,7 @@ test("normal release drains a real rollback before journaling and survives inter
 });
 
 for (const scenario of ["needs-mirror", "settled", "durable-active", "foreign-setting", "changed-artifact", "changed-paths", "replaced-artifact",
-  "base-needs-mirror", "base-foreign-file", "base-retained", "base-late-edit", "base-unregistered",
+  "base-needs-mirror", "base-foreign-file", "base-retained", "base-large-retained", "base-late-edit", "base-unregistered",
   "base-proof-native-change", "base-proof-native-precedence", "base-native-edit-during-final-owner-read"]) test(`cold recovery checks a rollback interrupted after the native config write: ${scenario}`, async t => {
   const firstSelection = scenario.startsWith("base-");
   const h = await normalReleaseGeneration(t, true, { firstSelection, retainGeneration: scenario === "base-retained" });
@@ -3252,8 +3252,29 @@ for (const scenario of ["needs-mirror", "settled", "durable-active", "foreign-se
     return;
   }
   const generations = path.join(h.managed.root, "generations");
+  const largeSiblings = new Map();
+  if (scenario === "base-large-retained") {
+    const records = { ...recoveredState.get(h.keys.generationStateKey) };
+    for (const sequence of [2, 3]) {
+      const id = `g-${sequence}-${randomUUID()}`;
+      const directory = path.join(generations, id);
+      const manifest = path.join(directory, "complete.json");
+      const bytes = JSON.stringify({ owner: "graphql-desk-analysis-generation", format: 3, id, sequence,
+        files: [], operationManifest: [], inputFingerprint: "a".repeat(64),
+        artifactFingerprint: createHash("sha256").update("[]").digest("hex"),
+      }) + " ".repeat(9 * 1024 * 1024);
+      fs.mkdirSync(directory);
+      fs.writeFileSync(manifest, bytes, { flag: "wx" });
+      records[id] = createHash("sha256").update(bytes).digest("hex");
+      largeSiblings.set(manifest, records[id]);
+    }
+    await recoveredState.update(h.keys.generationStateKey, records);
+  }
   const retained = scenario === "base-retained" ? fs.readdirSync(generations).sort() : null;
   const reopened = await createManagedProjectConfig(h.f.vscode, h.f.folder, recoveredState, h.f.worker);
+  for (const [manifest, digest] of largeSiblings) {
+    assert.equal(createHash("sha256").update(fs.readFileSync(manifest)).digest("hex"), digest);
+  }
   if (retained) {
     assert.match(retained[0], /^g-1-/);
     assert.match(retained[1], /^g-2-/);
