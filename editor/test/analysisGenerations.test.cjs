@@ -263,22 +263,34 @@ test("operation manifests reject duplicate owners, foreign declarations, and ove
   assert.equal(f.publisher.current(f.managed).length, 0);
 });
 
-test("publishes the documented 2,000-operation manifest size", async t => {
+test("preflights the stored manifest and admits a compact 2,000-operation generation", async t => {
   const f = fixture(t);
   const base = operationManifest()[0].operations[0];
   const operations = Array.from({ length: 2000 }, (_, index) => ({ ...base,
     binding: `document_${index}`, operation_name: `Operation${index}`,
     owner: { ...base.owner, codepoint: { start: index * 2, end: index * 2 + 1 },
       utf16: { start: index * 2, end: index * 2 + 1 } },
-    schema_dependencies: Array.from({ length: 20 }, (_, field) => ({
+    schema_dependencies: Array.from({ length: 62 }, (_, field) => ({
       coordinate: `field:Type${String(field).padStart(2, "0")}.field${String(field).padStart(3, "0")}`,
       fingerprint: "a".repeat(64),
     })),
   }));
   const manifest = [{ project: "p", generated_package: "graphql_desk_generated", operations }];
-  assert.ok(Buffer.byteLength(JSON.stringify(manifest)) > 1024 * 1024);
+  assert.ok(Buffer.byteLength(JSON.stringify(manifest, null, 2)) > 18 * 1024 * 1024,
+    "indentation alone would exceed the owned manifest budget");
   assert.equal(await publish(f, files("str"), "large-manifest", () => true, fingerprint(files("str")), manifest), true);
-  assert.equal(f.publisher.current(f.managed).length, 1);
+  assert.deepEqual(f.publisher.current(f.managed)[0].manifest.operationManifest, manifest);
+
+  const current = f.managed.selectedSetting;
+  f.managed.recordStaging = async () => assert.fail("oversized manifest must fail before staging");
+  const longDirectory = Array(9).fill("a".repeat(190)).join("/");
+  const excess = Array.from({ length: 3500 }, (_, index) => ({
+    relative_path: `additional_package/${longDirectory}/part${index}.pyi`, text: "",
+  }));
+  const oversized = new Map([...files("str"), ["additional_package", excess]]);
+  await assert.rejects(publish(f, oversized, "oversized-manifest", () => true, "a".repeat(64), manifest),
+    /Oversized generation manifest/);
+  assert.equal(f.managed.selectedSetting, current);
 });
 
 test("accepts URI-backed project identities from the Python artifact manifest", () => {
@@ -360,6 +372,57 @@ test("incomplete publication leaves the active complete generation selected", as
   const generations = fs.readdirSync(path.join(f.root, "generations"));
   assert.equal(generations.length, 1, "uncommitted staging files are removed when ownership is still provable");
   assert.ok(fs.existsSync(path.join(f.root, "generations", generations[0], "complete.json")));
+});
+
+test("a later package cannot change the artifact digest admitted for an earlier package", async t => {
+  const f = fixture(t);
+  await publish(f, files("str"), "analysis-1");
+  const active = f.managed.selectedSetting;
+  const packages = new Map([
+    ["alpha", [{ relative_path: "alpha/value.pyi", text: "selected: str\n" }]],
+    ["zeta", [{ relative_path: "zeta/value.pyi", text: "other: int\n" }]],
+  ]);
+  const replacement = renderOwnedAnalysisArtifact("alpha", "value.pyi", "selected: bool\n");
+  let changed;
+  const link = fs.linkSync;
+  fs.linkSync = (source, destination) => {
+    const result = link(source, destination);
+    if (destination.endsWith(path.join("zeta", "value.pyi"))) {
+      changed = path.join(path.dirname(path.dirname(destination)), "alpha", "value.pyi");
+      fs.writeFileSync(changed, replacement);
+    }
+    return result;
+  };
+  try { await assert.rejects(publish(f, packages, "changed-after-admission", () => true, fingerprint(packages), [])); }
+  finally { fs.linkSync = link; }
+  assert.equal(f.managed.selectedSetting, active);
+  assert.deepEqual(fs.readFileSync(changed), replacement);
+});
+
+test("publication rejects a self-consistent replacement of the admitted manifest and artifact", async t => {
+  const f = fixture(t);
+  await publish(f, files("str"), "analysis-1");
+  const active = f.managed.selectedSetting;
+  let changed;
+  const replacement = renderOwnedAnalysisArtifact("graphql_desk_generated", "default.pyi", "selected: bool\n");
+  const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+  const rename = fs.renameSync;
+  fs.renameSync = (source, destination) => {
+    const result = rename(source, destination);
+    if (path.basename(destination) !== "complete.json") return result;
+    const manifest = JSON.parse(fs.readFileSync(destination, "utf8"));
+    const artifactPath = "graphql_desk_generated/default.pyi";
+    changed = path.join(path.dirname(destination), artifactPath);
+    fs.writeFileSync(changed, replacement);
+    manifest.files.find(item => item.path === artifactPath).sha256 = digest(replacement);
+    manifest.artifactFingerprint = digest(JSON.stringify(manifest.files));
+    fs.writeFileSync(destination, JSON.stringify(manifest) + "\n");
+    return result;
+  };
+  try { await assert.rejects(publish(f, files("int"), "replacement", () => true), /Generation manifest changed before registration/); }
+  finally { fs.renameSync = rename; }
+  assert.equal(f.managed.selectedSetting, active);
+  assert.deepEqual(fs.readFileSync(changed), replacement);
 });
 
 test("recovery never restores an older generation when the newest is changed", async t => {
