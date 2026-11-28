@@ -120,8 +120,8 @@ function setup(t, fake, options = {}) {
 }
 
 const analysisPageBytes = 4 * 1024 * 1024;
-const analysisPage = (index, count, bytes) =>
-  JSON.stringify(["gzip-analysis-page", index, count, gzipSync(bytes).toString("base64")]) + "\n";
+const analysisPage = (index, count, bytes, tag = "gzip-analysis-page") =>
+  JSON.stringify([tag, index, count, gzipSync(bytes).toString("base64")]) + "\n";
 const analyze = { op: "analyze", id: "job", schema_buffers: [] };
 const jsonLine = value => JSON.stringify(value) + "\n";
 
@@ -729,6 +729,26 @@ test("analysis artifacts require captured live and saved-source fingerprints", a
     const request = { ...message(workspace), op: "artifacts", id: "job", schema_buffers: [] };
     if (reply.input_fingerprint === "private" || reply.saved_source_fingerprint === "private") await assert.rejects(worker.request(request), generic);
     else assert.deepEqual(await worker.request(request), valid);
+  }
+  const files = Array.from({ length: 9 }, (_, i) => ({ relative_path: `gen/module${i}.pyi`, text: "#".repeat(1024 * 1024 - 1) + "\n" }));
+  const large = { ...valid, projects: [{ project: "p", generated_package: "gen", files, diagnostics: [], provenance: [] }] };
+  const body = Buffer.from(jsonLine(large));
+  assert.ok(body.length > MAX_FRAME_BYTES);
+  const count = Math.ceil(body.length / analysisPageBytes);
+  const frames = Array.from({ length: count }, (_, i) => analysisPage(i, count,
+    body.subarray(i * analysisPageBytes, (i + 1) * analysisPageBytes), "gzip-artifacts-page"));
+  const fake = fakeSpawn(child => frames.forEach(frame => child.stdout.write(frame)));
+  const { worker, workspace } = setup(t, fake);
+  const request = { ...message(workspace), op: "artifacts", id: "job", schema_buffers: [] };
+  assert.deepEqual(await worker.request(request), large);
+  for (const [frame, override] of [
+    [frames[0], analyze],
+    [analysisPage(0, 1, jsonLine(valid)), {}],
+    [analysisPage(0, 1, jsonLine({ ...valid, id: "stale" }), "gzip-artifacts-page"), {}],
+  ]) {
+    const invalid = fakeSpawn(child => child.stdout.write(frame));
+    const fixture = setup(t, invalid);
+    await assert.rejects(fixture.worker.request({ ...request, ...override }), generic);
   }
 });
 
