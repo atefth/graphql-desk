@@ -215,7 +215,11 @@ with both pinned VS Code versions. The check starts fresh trusted and
 restricted profiles using the local VSIX and the separately checked Python
 wheel. Trusted mode requires schema diagnostics and completion from the
 installed worker. Restricted mode requires lexical highlighting, zero GraphQL
-workers, and an unchanged fixture.
+workers, and an unchanged fixture. The restricted fixture configures a loopback
+schema origin and imports a workspace scalar module that records execution.
+Opening the source, requesting completion, and invoking Refresh must leave
+the origin untouched and the import marker absent. The test records whether
+its loopback connection control succeeded or an outbound policy denied it.
 
 The Ubuntu job prepares the locked uv and npm caches and downloads the pinned
 editors online. Wheel and VSIX builds, fresh installs, and packaged activation

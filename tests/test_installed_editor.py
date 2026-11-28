@@ -2,17 +2,63 @@
 
 import io
 import json
+import socket
+import subprocess
 import sys
 import unittest
 import zipfile
 from contextlib import ExitStack, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
+from graphql_desk.config import parse_project_config
 from scripts import check_installed_editor as installed
 from scripts import check_vsix
 from scripts.check_distributions import task_directory
 from scripts.check_vsix import install_vsix
+
+
+class RestrictedSchemaTests(unittest.TestCase):
+    def test_real_contact_and_workspace_import_are_detected(self) -> None:
+        repository = Path(__file__).resolve().parents[1]
+        for action, error in (
+            ("none", None),
+            ("connect", "contacted its configured schema origin"),
+            ("import", "imported a workspace scalar module"),
+        ):
+            with self.subTest(action=action), task_directory(repository) as workspace:
+                with ExitStack() as stack:
+                    if error:
+                        stack.enter_context(self.assertRaisesRegex(ValueError, error))
+                    control = stack.enter_context(
+                        installed.restricted_schema_probe(workspace)
+                    )
+                    self.assertEqual(control, "reachable")
+                    path = workspace / "pyproject.toml"
+                    config = parse_project_config(
+                        path.read_text("utf-8"), config_path=path
+                    )
+                    assert config is not None
+                    url = urlsplit(config.schemas[0].origin.url)
+                    self.assertEqual(url.hostname, "127.0.0.1")
+                    self.assertEqual(url.path, "/graphql")
+                    self.assertEqual(
+                        config.schemas[0].scalars[0].output,
+                        "desk_fixture_scalar.DeskText",
+                    )
+                    if action == "connect":
+                        assert url.port is not None
+                        with socket.create_connection(
+                            ("127.0.0.1", url.port), timeout=3
+                        ):
+                            pass
+                    elif action == "import":
+                        subprocess.run(
+                            [sys.executable, "-B", "-c", "import desk_fixture_scalar"],
+                            cwd=workspace,
+                            check=True,
+                        )
 
 
 class InstalledEditorTests(unittest.TestCase):

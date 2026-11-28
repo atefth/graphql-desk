@@ -268,7 +268,8 @@ jobs:
           echo "Online npm registry TCP control passed for $registry_ip port 443"
           runner_uid=$(id -u)
           runner_gid=$(id -g)
-          /usr/bin/sudo -n /usr/bin/unshare --net -- /usr/bin/setpriv \
+          /usr/bin/sudo -n /usr/bin/unshare --net -- /usr/bin/bash -euc \
+            '/usr/sbin/ip link set dev lo up; exec "$@"' isolated-loopback /usr/bin/setpriv \
             --reuid "$runner_uid" --regid "$runner_gid" --clear-groups \
             --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs \
             -- /usr/bin/env -i HOME="$HOME" PATH="$PATH" LANG=C.UTF-8 \

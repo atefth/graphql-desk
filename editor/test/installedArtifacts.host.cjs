@@ -57,8 +57,22 @@ async function run() {
       watcher = fs.watch(fixture.workspace, { recursive: true }, (event, name) => result.writes.push([event, name]));
       watcher.on("error", error => result.writes.push(["watcher-error", String(error)]));
       const productMain = canonical(path.join(fixture.product, "src/extension.js"));
+      const productDirectory = canonical(fixture.product) + path.sep;
+      const launches = new Set(["exec", "execFile", "execFileSync", "execSync", "fork", "spawn", "spawnSync"]);
+      result.processAttempts = [];
+      const guardedProcesses = new Proxy(childProcess, {
+        get(target, method, receiver) {
+          if (!launches.has(method)) return Reflect.get(target, method, receiver);
+          return () => {
+            result.processAttempts.push(method);
+            throw new Error("Restricted extension attempted to launch a process");
+          };
+        },
+      });
       Module._load = function (request, parent) {
         const loaded = beforeLoad.apply(this, arguments);
+        if (["child_process", "node:child_process"].includes(request) &&
+          parent?.filename && absolute(parent.filename).startsWith(productDirectory)) return guardedProcesses;
         if (request !== "./highlighting" || !parent?.filename || canonical(parent.filename) !== productMain) return loaded;
         return { ...loaded, registerHighlighting(...args) {
           const registration = loaded.registerHighlighting(...args);
@@ -74,6 +88,9 @@ async function run() {
           } };
         } };
       };
+      const productRequire = Module.createRequire(productMain);
+      assert.throws(() => productRequire("node:child_process").spawn(), /Restricted extension/);
+      assert.deepEqual(result.processAttempts.splice(0), ["spawn"]);
     }
 
     const document = await vscode.workspace.openTextDocument(vscode.Uri.file(path.join(fixture.workspace, "main.py")));
@@ -124,6 +141,7 @@ async function run() {
       await delay(500);
       assert.deepEqual(diagnostics(), []);
       assert.deepEqual(result.workers, []);
+      assert.deepEqual(result.processAttempts, []);
       assert.deepEqual(result.writes, []);
       result.decorations = [...new Set(result.decorations)];
     }
