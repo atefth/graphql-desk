@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
+from graphlib import CycleError, TopologicalSorter
 from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar, cast
 
 from graphql import (
@@ -155,23 +156,14 @@ def _construct(
     unknown = _spreads(ast) - by_name.keys()
     if unknown:
         raise ValueError(f"Unknown fragment spreads: {', '.join(sorted(unknown))}")
-    edges = {name: _spreads(fragment) for name, fragment in by_name.items()}
-    visited: set[str] = set()
-    active: set[str] = set()
-
-    def check_cycles(name: str) -> None:
-        if name in active:
-            raise ValueError(f"Fragment cycle includes {name!r}")
-        if name in visited:
-            return
-        active.add(name)
-        for dependency in sorted(edges[name]):
-            check_cycles(dependency)
-        active.remove(name)
-        visited.add(name)
-
-    for name in by_name:
-        check_cycles(name)
+    if by_name:
+        graph = TopologicalSorter(
+            {name: sorted(_spreads(fragment)) for name, fragment in by_name.items()}
+        )
+        try:
+            graph.prepare()
+        except CycleError as exc:
+            raise ValueError(f"Fragment cycle includes {exc.args[1][0]!r}") from exc
     if operations:
         if len(operations) > 1 and any(item.name is None for item in operations):
             raise ValueError("An anonymous operation must be the only operation")
