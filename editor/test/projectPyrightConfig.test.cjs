@@ -1554,6 +1554,52 @@ test("restart recovers durable config ownership and removes only verified genera
   assert.equal(fs.existsSync(path.join(f.root, ...MANAGED_PATH.split("/"), "project-config-owner.json")), false);
 });
 
+test("real worker checks the verified TOML rotation before the Python setting and journal settle", async t => {
+  const f = fixture(t, { toml: '[tool.graphql-desk]\nschema="schema.graphql"\nschema_output="graphql_desk_generated/default.pyi"\n[tool.pyright]\nstubPath="custom-stubs"\n' });
+  const source = path.join(f.root, "consumer.py");
+  fs.writeFileSync(source, 'from graphql_desk import gql\nquery = gql("query Pick { selected }")\n');
+  fs.writeFileSync(path.join(f.root, "schema.graphql"), "type Query { selected: String! }");
+  const python = process.env.GRAPHQL_DESK_PYTHON ?? path.join(path.resolve(__dirname, "../.."), ".venv",
+    process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
+  const worker = createAnalysisWorker({ python, workspace: f.root, isTrusted: () => true });
+  t.after(() => worker.dispose());
+  let selection;
+  const managed = await createManagedProjectConfig(f.vscode, f.folder, stateStore(), f.worker, {
+    onOwnership: (file, value, previous, present) => {
+      selection = file && { managed_pyright_config_path: "pyproject.toml", managed_pyright_stub_path: value,
+        managed_pyright_previous_stub_path: previous, managed_pyright_previous_stub_path_present: present };
+    },
+  });
+  const request = { workspace: f.root, candidates: [source], documents: [], buffers: [], editor_fallback: null, remote_revisions: [] };
+  const prepared = await worker.request({ op: "prepare", ...request, ...selection });
+  assert.equal(prepared.local_schemas.length, 1);
+  const snapshot = { ...request, id: prepared.id, schema_buffers: [] };
+  await worker.request({ op: "analyze", ...snapshot, ...selection });
+  const checks = [];
+  f.configFile.onRequest(async action => {
+    if (action !== "finish") return;
+    assert.equal(f.pythonStubPath, MANAGED_PATH, "The mirrored setting still selects the previous generation");
+    checks.push((await worker.request({ op: "current", ...snapshot, ...selection })).current);
+  });
+  const publisher = createAnalysisGenerations(f.vscode, f.root, managed.root);
+  const groups = new Map([["generated", [{ relative_path: "generated/default.pyi", text: "selected: str\n" }]]]);
+  assert.equal(await publisher.publish(groups, "pick", () => true, managed, "a".repeat(64), "b".repeat(64), []), true);
+  assert.deepEqual(checks, [true], "Publishing the owned stub path preserves the unchanged analysis");
+  fs.writeFileSync(path.join(f.root, "schema.graphql"), "type Query { selected: String }");
+  assert.equal((await worker.request({ op: "current", ...snapshot, ...selection })).current, false);
+  f.configFile.onRequest(action => {
+    if (action === "finish") {
+      assert.match(selection.managed_pyright_stub_path, /\/g-2-/);
+      throw new Error("interrupted config finalization");
+    }
+  });
+  groups.get("generated")[0].text = "selected: str | None\n";
+  await assert.rejects(publisher.publish(groups, "pick-nullable", () => true, managed, "c".repeat(64), "d".repeat(64), []),
+    /interrupted config finalization/);
+  assert.equal(selection, null, "An unfinished transaction withdraws its read-only normalization");
+  managed.cleanup();
+});
+
 test("real worker accepts rollback from the first generation to the managed base", async t => {
   const f = fixture(t, { toml: '[tool.pyright]\nstubPath = "custom-stubs"\n' });
   const python = process.env.GRAPHQL_DESK_PYTHON ?? path.join(path.resolve(__dirname, "../.."), ".venv",
