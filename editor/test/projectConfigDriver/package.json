@@ -1,0 +1,8 @@
+{
+  "name": "project-config-restart-driver",
+  "publisher": "graphql-desk-test",
+  "version": "0.0.0",
+  "engines": { "vscode": "^1.141.0" },
+  "activationEvents": ["*"],
+  "main": "./extension.cjs"
+}
