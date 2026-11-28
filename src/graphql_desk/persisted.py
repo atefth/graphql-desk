@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Iterable
 from dataclasses import replace
 from typing import cast
@@ -55,6 +56,16 @@ class _PersistedPrinter(PrintAstVisitor):
     def leave_object_value(node: PrintedNode, *_args: object) -> str:
         # Both pinned upstream paths print input objects without padding or wrapping.
         return "{" + ", ".join(node.fields) + "}"
+
+    @staticmethod
+    def leave_list_value(node: PrintedNode, *_args: object) -> str:
+        return "[" + join(node.values, ", ") + "]"
+
+    @staticmethod
+    def leave_string_value(node: PrintedNode, *_args: object) -> str:
+        if node.block:
+            return PrintAstVisitor.leave_string_value(node, *_args)
+        return json.dumps(node.value, ensure_ascii=False)
 
 
 def _print_persisted(node: Node) -> str:
