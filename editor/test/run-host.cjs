@@ -455,7 +455,7 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
     await fs.writeFile(artifacts, JSON.stringify(generated));
     console.log(`Captured ${generated.initial.length} initial and ${generated.nullable.length} nullable factory stub files.`);
   }
-  const isolation = [`--user-data-dir=${profile}`, `--extensions-dir=${extensions}`];
+  const isolation = [`--user-data-dir=${profile}`, `--extensions-dir=${extensions}`, `--shared-data-dir=${path.join(temporary, "shared")}`];
   let launchTarget = workspace;
   let precisionRemovedWorkspace;
   if (suite === "factoryPrecision") {
