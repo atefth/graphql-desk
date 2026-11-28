@@ -18,6 +18,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from email.parser import Parser
 from pathlib import Path, PurePosixPath
+from textwrap import dedent
 from typing import Any, cast
 
 if sys.version_info >= (3, 11):
@@ -373,6 +374,87 @@ def run(*arguments: str, cwd: Path, environment: dict[str, str]) -> None:
     subprocess.run(arguments, cwd=cwd, env=environment, check=True)
 
 
+def check_installed_project(
+    command: Path, python: Path, project: Path, environment: dict[str, str]
+) -> None:
+    """Exercise the installed CLI and generated document in an empty project."""
+    project.mkdir()
+    config = project / "pyproject.toml"
+    metadata = {"name": "installed-cli-example", "version": "0.0.0"}
+    config.write_text(
+        '[project]\nname = "installed-cli-example"\nversion = "0.0.0"\n',
+        encoding="utf-8",
+    )
+    (project / "schema.graphql").write_text(
+        "type Query { greeting: String! }\n", encoding="utf-8"
+    )
+    operation = project / "operation.py"
+    source = (
+        "from graphql_desk_generated.default import graphql\n"
+        'greeting = graphql("query Greeting { missing }")\n'
+    )
+    operation.write_text(source, encoding="utf-8")
+
+    def cli(
+        *arguments: str, stdin: str | None = None, status: int = 0
+    ) -> subprocess.CompletedProcess[str]:
+        result = subprocess.run(
+            (str(command), *arguments),
+            cwd=project,
+            env=environment,
+            input=stdin,
+            capture_output=True,
+            encoding="utf-8",
+        )
+        if result.returncode != status:
+            raise ValueError(
+                f"Installed CLI {arguments[0]} failed\n{result.stdout}{result.stderr}"
+            )
+        return result
+
+    cli("init", ".", stdin="schema.graphql\n\ny\n")
+    if tomllib.loads(config.read_text(encoding="utf-8"))["project"] != metadata:
+        raise ValueError("Installed init changed existing project metadata")
+    if operation.read_text(encoding="utf-8") != source:
+        raise ValueError("Installed init changed the authored operation")
+
+    rejected = json.loads(cli("check", "--format", "json", status=1).stdout)
+    if [(item["file"], item["severity"], item["code"]) for item in rejected] != [
+        ("operation.py", "error", "graphql-validation")
+    ]:
+        raise ValueError("Installed check missed the invalid field")
+    operation.write_text(source.replace("missing", "greeting"), encoding="utf-8")
+    cli("generate-output", "--output", "graphql_desk_generated/default.pyi")
+    if json.loads(cli("check", "--format", "json").stdout) != []:
+        raise ValueError("Installed check rejected the repaired project")
+    generated = project / "graphql_desk_generated" / "sources" / "operation.pyi"
+    if " as GreetingResult\n" not in generated.read_text(encoding="utf-8"):
+        raise ValueError("Installed generation missed the operation result alias")
+
+    run(
+        str(python),
+        "-E",
+        "-B",
+        "-c",
+        dedent("""
+            from pathlib import Path
+
+            from graphql import build_schema, execute_sync
+            from operation import greeting
+
+            schema = build_schema(Path("schema.graphql").read_text(encoding="utf-8"))
+            result = execute_sync(
+                schema, greeting.ast, operation_name=greeting.operation_name,
+                root_value={"greeting": "hello"},
+            )
+            assert result.errors is None, result.errors
+            assert result.data == {"greeting": "hello"}, result.data
+        """),
+        cwd=project,
+        environment=environment,
+    )
+
+
 @contextmanager
 def checked_distributions(root: Path) -> Generator[Path]:
     cache = os.environ.get("UV_CACHE_DIR")
@@ -546,13 +628,16 @@ def checked_distributions(root: Path) -> Generator[Path]:
                 cwd=work,
                 environment=environment,
             )
+            check_installed_project(
+                command, python, work / f"project-{index}", environment
+            )
         print(
             json.dumps(
                 {
                     "checked_wheels": [
                         hashlib.sha256(p.read_bytes()).hexdigest() for p in wheels
                     ],
-                    "scope": "internal wheel/sdist offline install; "
+                    "scope": "internal wheel/sdist offline install and CLI example; "
                     "release approval remains open",
                 }
             )
