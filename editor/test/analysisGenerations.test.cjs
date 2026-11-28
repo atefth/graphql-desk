@@ -6,7 +6,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
 const { createAnalysisGenerations, generationFiles, validOperationManifest } = require("../src/analysisGenerations");
-const { renderOwnedAnalysisArtifact } = require("../src/ownedAnalysisArtifacts");
+const { createOwnedAnalysisArtifacts, renderOwnedAnalysisArtifact } = require("../src/ownedAnalysisArtifacts");
 
 function fixture(t, onRemoved) {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "graphql-desk-generations-"));
@@ -133,6 +133,42 @@ test("publishes immutable complete generations and recovers the latest verified 
   assert.equal(await recover(afterRestart, restarted, files("int")), true);
   assert.equal(path.resolve(f.workspace, restarted.selectedSetting), second);
   assert.equal(fs.readFileSync(path.join(f.root, "user.txt"), "utf8"), "keep");
+});
+
+test("immutable generations admit one package above the classic package limit", async t => {
+  const f = fixture(t);
+  const packageName = "graphql_desk_generated";
+  const text = "#" + "x".repeat(1024 * 1024 - 2) + "\n";
+  const stubs = (name, count) => Array.from({ length: count }, (_, index) =>
+    ({ relative_path: `${name}/part${index}.pyi`, text }));
+  const nineMiB = stubs(packageName, 9);
+  assert.throws(() => createOwnedAnalysisArtifacts(f.vscode, f.workspace, f.root, packageName, nineMiB),
+    /Invalid analysis artifact set/);
+  const eightMiB = nineMiB.slice(0, 8);
+  const classic = createOwnedAnalysisArtifacts(f.vscode, f.workspace, f.root, packageName, eightMiB);
+  await assert.rejects(classic.publish(nineMiB, () => true), /Invalid analysis artifact set/);
+  assert.equal(classic.verifyExact(eightMiB), true);
+
+  const packages = new Map([[packageName, nineMiB]]);
+  assert.equal(await publish(f, packages, "large-package", () => true, fingerprint(packages), []), true);
+  const selected = path.resolve(f.workspace, f.managed.selectedSetting);
+  const generation = generationFiles(f.vscode, f.workspace, selected);
+  assert.equal(generation.files.size, 9);
+  for (const file of nineMiB) {
+    const bytes = renderOwnedAnalysisArtifact(packageName, path.posix.basename(file.relative_path), text);
+    assert.ok(generation.files.get(file.relative_path).bytes.equals(bytes));
+  }
+  assert.equal(fs.readFileSync(path.join(f.root, "user.txt"), "utf8"), "keep");
+
+  f.managed.recordStaging = async () => assert.fail("An oversized generation must fail before staging");
+  const tooLarge = new Map([...packages, ["other_generated", stubs("other_generated", 24)]]);
+  await assert.rejects(publish(f, tooLarge, "oversized", () => true, "a".repeat(64), []),
+    /Invalid or oversized generation artifact/);
+  const oversizedWithHeaders = new Map([[packageName, stubs(packageName, 32)]]);
+  await assert.rejects(publish(f, oversizedWithHeaders, "oversized-with-headers", () => true, "b".repeat(64), []),
+    /Invalid or oversized generation artifact/);
+  assert.equal(path.resolve(f.workspace, f.managed.selectedSetting), selected);
+  assert.deepEqual(fs.readdirSync(path.dirname(selected)), [path.basename(selected)]);
 });
 
 test("retention cleans owned legacy stub-package generations and preserves foreign entries", async t => {
