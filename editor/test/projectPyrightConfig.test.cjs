@@ -1577,6 +1577,58 @@ test("restart recovers durable config ownership and removes only verified genera
   assert.equal(fs.existsSync(path.join(f.root, ...MANAGED_PATH.split("/"), "project-config-owner.json")), false);
 });
 
+for (const boundary of ["verify", "finish"]) test(`restoring the prior Python setting during native ${boundary} reacquires the interrupted generation`, async t => {
+  const f = fixture(t, { json: '{"extraPaths":["vendor"]}', standaloneAliases: true });
+  const state = stateStore();
+  const acquire = () => createManagedProjectConfig(f.vscode, f.folder, state, f.worker);
+  const first = await acquire();
+  const publisher = createAnalysisGenerations(f.vscode, f.root, first.root);
+  const groups = text => new Map([["generated", [{ relative_path: "generated/default.pyi", text }]]]);
+  assert.equal(await publisher.publish(groups("selected: str\n"), "first", () => true, first,
+    "a".repeat(64), "b".repeat(64), []), true);
+  const previous = f.pythonStubPath;
+  const config = f.vscode.workspace.getConfiguration("python", f.folder.uri);
+  f.configFile.onRequest(async action => {
+    if (action === boundary) await config.update("analysis.stubPath", "custom_stubs", 2);
+  });
+  await assert.rejects(publisher.publish(groups("selected: str | None\n"), "second", () => true, first,
+    "c".repeat(64), "d".repeat(64), []), /stubPath changed outside|stub settings changed/);
+  assert.equal(f.pythonStubPath, "custom_stubs");
+  f.configFile.onRequest(() => {});
+  await config.update("analysis.stubPath", previous, 2);
+  const selected = state.get(stateKey(f.root)).pythonStubPath.pending;
+  const nativeSelection = () => JSON.parse(fs.readFileSync(path.join(f.root, "pyrightconfig.json"), "utf8")).stubPath;
+  assert.notEqual(selected, previous);
+  assert.equal(nativeSelection(), boundary === "finish" ? selected : previous);
+  assert.equal(state.get(stateKey(f.root)).phase, "rotate");
+  assert.equal(first.stillOwnsSetting(), false);
+  assert.equal(await first.checkSettingOwnership(), false);
+
+  const artifact = path.join(f.root, selected, "generated/default.pyi");
+  const original = fs.readFileSync(artifact);
+  const pendingState = state.snapshot();
+  fs.appendFileSync(artifact, "# independently edited\n");
+  await assert.rejects(acquire(), /Generation artifact changed/);
+  assert.deepEqual(state.snapshot(), pendingState);
+  assert.equal(f.pythonStubPath, previous);
+  assert.equal(nativeSelection(), boundary === "finish" ? selected : previous);
+  fs.writeFileSync(artifact, original);
+
+  const roots = new Map([[f.root, Promise.resolve(first)]]);
+  await reconfigureWorkspaceRoots({ roots, folders: [f.folder], create: acquire,
+    routeCurrent: async (folder, current) => (await inspectProjectConfigRoute(f.vscode, folder, f.worker)).file === current.configurationFile,
+    retire: () => assert.fail("A verified rotation on the same route recovers in place") });
+  const recovered = await roots.get(f.root);
+  assert.notEqual(recovered, first);
+  assert.equal(await recovered.checkSettingOwnership(), true);
+  assert.equal(f.pythonStubPath, selected);
+  assert.equal(state.get(stateKey(f.root)).phase, "active");
+  assert.match(fs.readFileSync(artifact, "utf8"), /selected: str \| None/);
+  await recovered.release();
+  recovered.cleanup();
+  first.cleanup();
+});
+
 test("a higher-priority config appearing during TOML rotation preserves both files and the previous selection", async t => {
   const f = fixture(t, { toml: '[tool.pyright]\nstubPath = "custom-stubs"\n' });
   const notifications = [];
