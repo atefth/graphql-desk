@@ -12,13 +12,14 @@ from graphql_desk.document_validation import (
     validate_registered_document,
 )
 from graphql_desk.fragments import FragmentIndex, SchemaContext, index_fragments
+from graphql_desk.operation_types import render_indexed_operation_types
 from graphql_desk.source_graph import (
     DocumentIdentity,
     ModuleSnapshot,
     ProjectBindings,
     resolve_project,
 )
-from graphql_desk.source_maps import build_source_map
+from graphql_desk.source_maps import SourceMapBuilder, build_source_map
 from graphql_desk.validation import validate_document
 
 
@@ -100,9 +101,6 @@ class DocumentValidationTests(unittest.TestCase):
             )
             for item in self.index.documents
         )
-        validate = registered_document_validator(
-            self.context, owners=owners, modules=self.modules, client_directives=()
-        )
         with (
             patch(
                 "graphql_desk.document_validation.parse", wraps=parse
@@ -116,6 +114,9 @@ class DocumentValidationTests(unittest.TestCase):
                 wraps=validate_document,
             ) as validate_closure,
         ):
+            validate = registered_document_validator(
+                self.context, owners=owners, modules=self.modules, client_directives=()
+            )
             self.assertEqual(tuple(map(validate, self.index.documents)), expected)
         self.assertEqual(parse_graphql.call_count, 2)
         self.assertEqual(map_source.call_count, 2)
@@ -128,6 +129,28 @@ class DocumentValidationTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "Decoded text does not match"):
             validate(self.document)
+
+    def test_producer_map_builder_preserves_imported_diagnostic_origins(self) -> None:
+        owners = {
+            DocumentIdentity(item.call.module, item.call.range): item
+            for item in self.index.documents
+        }
+        builder = SourceMapBuilder(self.modules)
+        validate = registered_document_validator(
+            self.context,
+            owners=owners,
+            modules=builder,
+            client_directives=(),
+        )
+        self.assertEqual(
+            validate(self.document),
+            validate_indexed_document(
+                self.context,
+                self.document,
+                fragment_index=self.index,
+                modules=self.modules,
+            ),
+        )
 
     def test_fields_arguments_and_variable_errors_use_shared_policy(self) -> None:
         for text, message in (
@@ -165,6 +188,58 @@ class DocumentValidationTests(unittest.TestCase):
                     self.assertTrue(
                         all(item.module.module == "query" for item in errors)
                     )
+
+    def test_positive_validation_is_bound_to_the_document_schema_and_policy(
+        self,
+    ) -> None:
+        module = replace(
+            self.modules[1],
+            source="from graphql_desk import graphql\n"
+            'read=graphql("query Read { user @local { id } }")\n',
+        )
+        resolved = resolve_project(
+            (module,), bindings=(ProjectBindings("p", ("main",), "main"),)
+        )
+        index = index_fragments(resolved, schemas={("p", "main"): self.context})
+        (document,) = index.documents
+        validate = registered_document_validator(
+            self.context,
+            owners={
+                DocumentIdentity(document.call.module, document.call.range): document
+            },
+            modules=(module,),
+            client_directives=("local",),
+        )
+        self.assertFalse(validate.covers(self.context, document, ("local",)))
+        self.assertEqual(validate(document), ())
+        self.assertTrue(validate.covers(self.context, document, ("local",)))
+        self.assertFalse(validate.covers(self.context, replace(document), ("local",)))
+        with self.assertRaisesRegex(ValueError, "Unknown directive '@local'"):
+            render_indexed_operation_types(
+                self.context, document, name="Read", _validation=validate
+            )
+        other = replace(
+            self.context, schema=build_schema("type Query { name: String }")
+        )
+        with self.assertRaisesRegex(ValueError, "Cannot query field 'user'"):
+            render_indexed_operation_types(
+                other,
+                document,
+                name="Read",
+                client_directives=("local",),
+                _validation=validate,
+            )
+        (fact,) = document.definitions
+        altered = replace(fact, printed=fact.printed.replace("id", "missing"))
+        forged = replace(document, selected_operation=altered, definitions=(altered,))
+        with self.assertRaisesRegex(ValueError, "Cannot query field 'missing'"):
+            render_indexed_operation_types(
+                self.context,
+                forged,
+                name="Read",
+                client_directives=("local",),
+                _validation=validate,
+            )
 
     def test_stale_source_owner_and_context_facts_reject(self) -> None:
         changed = replace(

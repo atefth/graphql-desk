@@ -5,7 +5,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
-const { acquireManagedRoot, analysisRequestIsCurrent, artifactsWithRetry, dispatchConfigurationChange, operationDependencyImpact, presentDoctorReport, reconfigureWorkspaceRoots, serializeStubPathChange, typingFingerprint, verifyDoctorPublication, verifyInPlaceDoctorPublication, waitForRootReconfigurations } = require("../src/extension");
+const { acquireManagedRoot, analysisRequestIsCurrent, artifactsWithRetry, dispatchConfigurationChange, operationDependencyImpact, planQuarantine, presentDoctorReport, readPublishedArtifacts, reconfigureWorkspaceRoots, serializeStubPathChange, typingFingerprint, verifyDoctorPublication, verifyInPlaceDoctorPublication, waitForRootReconfigurations } = require("../src/extension");
+const { renderOwnedAnalysisArtifact } = require("../src/ownedAnalysisArtifacts");
 const { createManagedStubPath } = require("../src/managedStubPath");
 
 for (const workspaceScheme of [null, "file", "untitled", "becomes-untitled"]) {
@@ -358,6 +359,60 @@ test("operation impact matches Windows paths that differ only by case", t => {
   const after = [{ ...before[0], operations: [operation(differentlyCased(source), differentlyCased(project))] }];
   assert.deepEqual(operationDependencyImpact(before, after), [],
     "path aliases for the same source and project must not force broad quarantine");
+});
+
+test("quarantine sends only the affected canonical declarations from a large generation", () => {
+  const operation = (project, binding, declaration = binding) => ({
+    owner: { module: { project, module: binding, uri: `file:///${binding}.py`, version: 1 },
+      codepoint: { start: 0, end: 1 }, utf16: { start: 0, end: 1 } },
+    binding, status: "precise", declaration_path: `${project}/${declaration}.pyi`,
+    canonical_owner: null,
+  });
+  const canonical = operation("generated", "pick");
+  const coalesced = { ...operation("generated", "alias"), canonical_owner: {
+    utf16: { start: 2, end: 3 }, codepoint: canonical.owner.codepoint, module: canonical.owner.module,
+  } };
+  const alternateOffsets = { ...operation("generated", "alternate"),
+    owner: { ...coalesced.owner, utf16: { start: 3, end: 4 } } };
+  const unavailable = { ...operation("generated", "unknown"), declaration_path: null, status: "unavailable" };
+  const unrelated = operation("generated", "other");
+  const external = { ...operation("another", "unrelated"), canonical_owner: canonical.owner };
+  const manifest = [
+    { project: "generated", generated_package: "generated", operations: [canonical, coalesced, alternateOffsets, unavailable, unrelated] },
+    { project: "another", generated_package: "another", operations: [external] },
+  ];
+  const target = { relative_path: canonical.declaration_path, text: "selected: int\n" };
+  const aliasTarget = { relative_path: coalesced.declaration_path, text: "selected: int\n" };
+  const alternateTarget = { relative_path: alternateOffsets.declaration_path, text: "selected: int\n" };
+  const large = "#".repeat(900 * 1024);
+  const projects = [
+    { project: "generated", generated_package: "generated", provenance: [], files: [
+      target, aliasTarget, alternateTarget, { relative_path: "generated/pick.py", text: "selected = 1" },
+      ...Array.from({ length: 5 }, (_, index) => ({ relative_path: `generated/other${index}.pyi`, text: large })),
+    ] },
+    { project: "another", generated_package: "another", provenance: [], files: [
+      { relative_path: external.declaration_path, text: large },
+    ] },
+  ];
+  assert.ok(projects[0].files.reduce((bytes, file) => bytes + Buffer.byteLength(file.text), 0) > 4 * 1024 * 1024);
+  assert.deepEqual(planQuarantine(projects, manifest, [coalesced, unavailable]), {
+    owners: [canonical, coalesced, alternateOffsets, unavailable],
+    projects: [{ project: "generated", generated_package: "generated",
+      provenance: [canonical, coalesced, alternateOffsets, unavailable], files: [target, aliasTarget, alternateTarget] }],
+  });
+  assert.equal(projects[0].files.length, 9, "unaffected files remain available to the publisher");
+});
+
+test("a rehydrated generation can preserve the exact owned bytes of its unchanged files", () => {
+  const files = [["generated", "sibling.pyi", "value: str\n"], ["graphql_desk-stubs", "py.typed", "partial\n"]];
+  const owned = new Map(files.map(([packageName, relative, text]) =>
+    [`${packageName}/${relative}`, { bytes: renderOwnedAnalysisArtifact(packageName, relative, text) }]));
+  const hydrated = readPublishedArtifacts(owned);
+  assert.deepEqual(hydrated, files.map(([packageName, relative, text]) =>
+    ({ relative_path: `${packageName}/${relative}`, text })));
+  hydrated.forEach((file, index) => {
+    assert.deepEqual(renderOwnedAnalysisArtifact(files[index][0], files[index][1], file.text), owned.get(file.relative_path).bytes);
+  });
 });
 
 test("a stubPath conflict retires only its workspace and reconfigures the remaining roots", async () => {

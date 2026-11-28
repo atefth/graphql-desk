@@ -3017,6 +3017,57 @@ test("Pyright config requests wait for in-flight worker analysis", async t => {
   assert.equal(configRequests, 1);
 });
 
+for (const scenario of ["inspect recovers", "inspect fails twice", "trust revoked", "update fails once"]) {
+  test(`TOML config worker interruption: ${scenario}`, async t => {
+    const fixture = await setup(t);
+    const folder = fixture.vscode.workspace.workspaceFolders[0];
+    const text = '[tool.pyright]\nstubPath = "custom-stubs"\n';
+    const action = scenario === "update fails once" ? "prepare_stub_path" : "inspect";
+    const requests = [];
+    let interrupt;
+    const interrupted = new Promise((_, reject) => { interrupt = () => reject(new Error("worker interrupted")); });
+    let started;
+    const firstStarted = new Promise(resolve => { started = resolve; });
+    const reply = { ok: true, found: true, stub_path: "custom-stubs" };
+    const controller = createAnalysisController(fixture.vscode, { workerFactory: () => ({
+      invalidate: interrupt,
+      dispose: interrupt,
+      async request(message) {
+        requests.push(message);
+        if (message.op === "quarantine") return { ok: true };
+        assert.equal(message.op, "pyright_config");
+        if (requests.length === 1) {
+          started();
+          return interrupted;
+        }
+        if (scenario === "inspect fails twice") throw new Error("replacement worker failed");
+        return reply;
+      },
+    }) });
+    t.after(() => controller.dispose());
+    const pending = controller.editPyrightConfig(folder, text, action)
+      .then(value => ({ value }), error => ({ error }));
+    await configRequestStarted(firstStarted, pending);
+    if (scenario === "trust revoked") {
+      fixture.vscode.workspace.isTrusted = false;
+      interrupt();
+    } else {
+      const quarantine = await controller.quarantine({ workspace: fixture.root, projects: [], invalidated_owners: [] });
+      assert.equal(quarantine?.ok, true);
+    }
+    const result = await pending;
+    if (scenario === "inspect recovers") assert.equal(result.value, reply);
+    else assert.match(result.error?.message, /worker action.*failed/);
+    if (scenario.startsWith("inspect")) {
+      assert.deepEqual(requests.map(request => request.op), ["pyright_config", "pyright_config", "quarantine"]);
+      assert.deepEqual(requests[0], requests[1], "the queued retry uses exactly the captured text");
+    } else {
+      assert.equal(requests.filter(request => request.op === "pyright_config").length, 1,
+        "do not retry after trust changes or while preparing config updates");
+    }
+  });
+}
+
 for (const scenario of ["source invalidation", "same-action requests", "trust revocation"]) {
   test(`Pyright config requests handle ${scenario} safely`, async t => {
     const fixture = await setup(t);

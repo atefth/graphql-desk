@@ -2254,8 +2254,8 @@ if TYPE_CHECKING:
             patch.multiple(
                 editor_worker,
                 MAX_LINE_BYTES=2048,
-                ANALYSIS_PAGE_BYTES=1024,
-                MAX_ANALYSIS_PAGES=4,
+                REPLY_PAGE_BYTES=1024,
+                MAX_REPLY_PAGES=4,
             ),
             patch("graphql_desk.editor_worker.uuid4", return_value=identity),
         ):
@@ -2336,8 +2336,8 @@ if TYPE_CHECKING:
                     patch.multiple(
                         editor_worker,
                         MAX_LINE_BYTES=frame_limit,
-                        ANALYSIS_PAGE_BYTES=page_bytes,
-                        MAX_ANALYSIS_PAGES=page_limit,
+                        REPLY_PAGE_BYTES=page_bytes,
+                        MAX_REPLY_PAGES=page_limit,
                     ),
                 ):
                     serve(reader, writer)
@@ -2372,6 +2372,47 @@ if TYPE_CHECKING:
                 self.assertEqual(
                     (json.dumps(reply, ensure_ascii=True) + "\n").encode("ascii"), raw
                 )
+
+    def test_artifact_replies_cross_frames_and_reject_oversize_without_partial_output(
+        self,
+    ) -> None:
+        result = {"ok": True, "projects": [{"text": "café 😀\r\n" * 100}]}
+        raw = (json.dumps(result, separators=(",", ":")) + "\n").encode("ascii")
+        count = (len(raw) + 511) // 512
+        for maximum in (count, count - 1):
+            writer = io.BytesIO()
+            with (
+                patch.object(EditorWorker, "handle", return_value=result),
+                patch.object(EditorWorker, "invalidate") as invalidate,
+                patch.multiple(
+                    editor_worker,
+                    MAX_LINE_BYTES=1024,
+                    REPLY_PAGE_BYTES=512,
+                    MAX_REPLY_PAGES=maximum,
+                ),
+            ):
+                serve(io.BytesIO(b'{"op":"artifacts"}\n'), writer)
+            if maximum < count:
+                self.assertEqual(
+                    json.loads(writer.getvalue()),
+                    {"ok": False, "error": "editor-request-failed"},
+                )
+                invalidate.assert_called_once_with()
+                continue
+            invalidate.assert_not_called()
+            lines = writer.getvalue().splitlines(keepends=True)
+            self.assertEqual(len(lines), count)
+            restored = bytearray()
+            for index, line in enumerate(lines):
+                tag, number, total, encoded = json.loads(line)
+                self.assertEqual(
+                    (tag, number, total), ("gzip-artifacts-page", index, count)
+                )
+                self.assertLessEqual(len(line), 1024)
+                restored.extend(
+                    gzip.decompress(base64.b64decode(encoded, validate=True))
+                )
+            self.assertEqual(restored, raw)
 
     def test_private_capture_repr_hides_fallback_credentials(self) -> None:
         capture = self.capture()

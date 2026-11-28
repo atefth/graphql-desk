@@ -7,11 +7,14 @@ import keyword
 import re
 import symtable
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import lru_cache, partial
 from typing import Any, Literal, cast
 
 import graphql.utilities as graphql_utilities
 from graphql import (
+    DocumentNode,
     FieldNode,
     FragmentDefinitionNode,
     FragmentSpreadNode,
@@ -44,7 +47,7 @@ from .document_validation import registered_document_validator
 from .fragment_helpers import render_fragment_helpers
 from .fragment_refs import fragment_identity_key
 from .fragments import DefinitionKind, FragmentIndex, IndexedDocument, SchemaContext
-from .literal_ast import render_document_ast_types
+from .literal_ast import EditorAstStubs, render_document_ast_types
 from .operation_types import (
     render_indexed_fragment_reader_types,
     render_indexed_operation_types,
@@ -52,7 +55,11 @@ from .operation_types import (
 from .project import project_bindings
 from .runtime import init_graphql
 from .scalar_types import render_scalar_method
-from .schema_types import mapped_type_declarations, render_schema_types
+from .schema_types import (
+    mapped_type_declarations,
+    render_schema_types,
+    schema_type_exports,
+)
 from .source import Span
 from .source_graph import (
     DocumentIdentity,
@@ -61,7 +68,12 @@ from .source_graph import (
     ModuleSnapshot,
     resolve_type_symbols,
 )
-from .source_maps import Position, build_source_map, position_to_offset
+from .source_maps import (
+    Position,
+    SourceMapBuilder,
+    build_source_map,
+    position_to_offset,
+)
 from .testing import render_unsafe_result_helper
 
 ast_from_value: Any = getattr(graphql_utilities, "ast_from_value")
@@ -761,6 +773,8 @@ def _generate_factory_artifacts(
     enums: tuple[tuple[str, str], ...] = (),
     client_directives: tuple[str, ...] = (),
     disable_masking: bool = False,
+    editor_stub_bytes: int | None = None,
+    editor_asts: EditorAstStubs | None = None,
 ) -> _SchemaArtifacts:
     """Generate one schema's retained runtime/stub files without writing them.
 
@@ -801,11 +815,12 @@ def _generate_factory_artifacts(
     active: set[DocumentIdentity] = set()
     signatures: dict[tuple[str, str | None, tuple[str, ...]], DocumentIdentity] = {}
     canonical_owners: dict[DocumentIdentity, DocumentIdentity] = {}
-    overloads: list[str] = []
+    overload_parameters: list[tuple[DocumentIdentity, str]] = []
     error_call = documents[0].call if documents else None
     document_aliases: dict[tuple[str, str], str] = {}
     exports: list[_SourceExport] = []
     public_names: dict[str, set[str]] = {}
+    ast_runtime = '"""Literal AST views exist only in the matching stub."""\n'
 
     def put(path: str, text: str) -> None:
         if path in files and files[path] != text:
@@ -880,8 +895,12 @@ def _generate_factory_artifacts(
                 generation_dependencies.update(resolution.dependencies)
         if "graphql" in context.schema.type_map:
             raise ValueError("Schema aliases collide with generated factory exports")
+        source_maps = SourceMapBuilder(modules)
         validate_originals = registered_document_validator(
-            context, owners=owners, modules=modules, client_directives=client_directives
+            context,
+            owners=owners,
+            modules=source_maps,
+            client_directives=client_directives,
         )
         rejected: set[DocumentIdentity] = set()
         for document in documents:
@@ -910,7 +929,7 @@ def _generate_factory_artifacts(
                     dependency_source.version,
                 ) != (dependency.uri, dependency.version):
                     raise ValueError("Indexed dependency source snapshot differs")
-            build_source_map(call, modules)
+            source_maps.build(call)
             diagnostics.extend(
                 _precision_diagnostics(document, snapshot, annotation_symbols)
             )
@@ -975,6 +994,22 @@ def _generate_factory_artifacts(
                 rejected != previous_rejected
                 or representatives != previous_representatives
             )
+        shared_schema = False
+        # Opaque owners can be imported even when a configured runtime type is missing.
+        if len(documents) - len(rejected) > 1 and not (rejected and (scalars or enums)):
+            exports_list = schema_type_exports(context.schema, scalars, enums)
+            shared_text = schema_text + f"\n__all__ = {exports_list!r}\n"
+            introduces_oversize_stub = editor_stub_bytes is not None and len(
+                schema_text.encode()
+            ) <= editor_stub_bytes < len(shared_text.encode())
+            # Importing a child module replaces the same name on its parent package.
+            if not introduces_oversize_stub and not any(
+                re.fullmatch(r"d[0-9]+(?:_ast)?", name) for name in exports_list
+            ):
+                shared_schema = True
+                shared_path = f"{base}/_documents/{context.schema_name}/__init__"
+                put(shared_path + ".py", shared_text)
+                put(shared_path + ".pyi", shared_text)
         for number, document in enumerate(documents):
             call = document.call
             error_call = call
@@ -1054,6 +1089,9 @@ def _generate_factory_artifacts(
                         disable_masking=disable_masking,
                         fragment_index=index,
                         fixture_input=True,
+                        _shared_schema=shared_schema,
+                        _share_result_shapes=editor_asts is not None,
+                        _validation=validate_originals,
                     )
                     helpers = render_fragment_helpers(
                         reader, name=name, identity_name=name + "Identity"
@@ -1101,6 +1139,9 @@ def _generate_factory_artifacts(
                         disable_masking=disable_masking,
                         fragment_index=index,
                         fixture_input=True,
+                        _shared_schema=shared_schema,
+                        _share_result_shapes=editor_asts is not None,
+                        _validation=validate_originals,
                     )
                 fixture_name = name + "ResultFixtureInput"
                 unsafe_helper = render_unsafe_result_helper(
@@ -1120,17 +1161,20 @@ def _generate_factory_artifacts(
                         f"{name}FragmentRef = __graphql_desk_Ref[{name}Identity]\n"
                     )
                 runtime = carrier(document)
-                ast_text = render_document_ast_types(runtime.ast, name="Exact")
+                if editor_asts is None:
+                    ast_number, ast_name = number, "ExactDocument"
+                    put(path + "_ast.py", ast_runtime)
+                    put(
+                        path + "_ast.pyi",
+                        render_document_ast_types(runtime.ast, name="Exact"),
+                    )
+                else:
+                    ast_number, ast_name = editor_asts.add(number, runtime.ast)
                 packages(path + ".py")
                 put(
                     path + ".py",
                     text + (helpers.runtime if helpers else "") + unsafe_helper.runtime,
                 )
-                put(
-                    path + "_ast.py",
-                    '"""Literal AST views exist only in the matching stub."""\n',
-                )
-                put(path + "_ast.pyi", ast_text)
                 fixture_base = (
                     f"__graphql_desk_FixtureDocument[{name}Result, "
                     f"{name}Variables, {fixture_name}]"
@@ -1157,8 +1201,8 @@ def _generate_factory_artifacts(
                     + "\n"
                     + superclass_import
                     + (
-                        f"from .d{number}_ast import "
-                        "ExactDocument as __graphql_desk_Ast\n"
+                        f"from .d{ast_number}_ast import {ast_name} "
+                        "as __graphql_desk_Ast\n"
                         f"\nclass {name}Document({base_type}):\n"
                         "    ast: __graphql_desk_Ast\n"
                         f"    operation_name: Literal[{runtime.operation_name!r}]\n"
@@ -1217,6 +1261,12 @@ def _generate_factory_artifacts(
                         )
                     )
 
+        if editor_asts is not None:
+            for ast_number, ast_text in editor_asts.finish().items():
+                ast_path = f"{base}/_documents/{context.schema_name}/d{ast_number}_ast"
+                put(ast_path + ".py", ast_runtime)
+                put(ast_path + ".pyi", ast_text)
+
         def document_alias(identity: DocumentIdentity) -> str:
             module, name, _ = declarations[identity]
             symbol = name + ("Unavailable" if identity in rejected else "Document")
@@ -1267,13 +1317,11 @@ def _generate_factory_artifacts(
                 if operation_name is not None:
                     selector = f"__graphql_desk_Literal[{operation_name!r}, None]"
                 selector += " = None"
-            overloads.append(
-                "    @__graphql_desk_overload\n"
-                "    def __call__(self, source: "
-                f"__graphql_desk_Literal[{document.call.source!r}], "
+            parameters = (
                 f"fragments: {fragments}{default}, *, "
                 f"operation: {selector}) -> {return_alias}: ...\n"
             )
+            overload_parameters.append((identity, parameters))
         path = f"{base}/{context.schema_name}"
         packages(path + ".py")
         put(
@@ -1299,7 +1347,7 @@ def _generate_factory_artifacts(
             "Literal as __graphql_desk_Literal, "
             "overload as __graphql_desk_overload"
         )
-        stub = (
+        header = (
             schema_text
             + (
                 "\n# Dynamic/nonmatching calls expose AST metadata only.\n"
@@ -1312,7 +1360,9 @@ def _generate_factory_artifacts(
                 f"from {module} import {symbol} as {alias}\n"
                 for (module, symbol), alias in document_aliases.items()
             )
-            + "\nclass __graphql_desk_UnresolvedDocument(__graphql_desk_Protocol):\n"
+        )
+        protocols = (
+            "\nclass __graphql_desk_UnresolvedDocument(__graphql_desk_Protocol):\n"
             "    @property\n"
             "    def ast(self) -> __graphql_desk_DocumentNode: ...\n"
             "    @property\n"
@@ -1333,10 +1383,9 @@ def _generate_factory_artifacts(
             "    '__graphql_desk_PersistedType', bound="
             "__graphql_desk_PersistedDocument)\n\n"
             "class __graphql_desk_Factory(__graphql_desk_Protocol):\n"
-            + "\n".join(overloads)
         )
-        stub += (
-            ("    @__graphql_desk_overload\n" if overloads else "")
+        footer = (
+            ("    @__graphql_desk_overload\n" if overload_parameters else "")
             + fallback
             + "\n"
             + "    def persisted(self, id: str, document: "
@@ -1346,6 +1395,45 @@ def _generate_factory_artifacts(
             + render_scalar_method(context.schema, scalars=scalars, enums=enums)
             + "\ngraphql: __graphql_desk_Factory\n"
         )
+
+        def render_factory(owner_aliases: dict[str, str] | None = None) -> str:
+            imports: list[str] = []
+            overloads: list[str] = []
+            symbol = "GraphqlDeskSourceLiteral"
+            while symbol in context.schema.type_map:
+                symbol += "Generated"
+            for identity, parameters in overload_parameters:
+                annotation = f"__graphql_desk_Literal[{owners[identity].call.source!r}]"
+                if owner_aliases is not None:
+                    module, _, _ = declarations[identity]
+                    owner_path = module.replace(".", "/") + ".pyi"
+                    owner_aliases[owner_path] = (
+                        "\nfrom typing import Literal as __graphql_desk_Literal\n"
+                        f"{symbol} = {annotation}\n"
+                    )
+                    annotation = f"__graphql_desk_Source{len(overloads)}"
+                    imports.append(f"from {module} import {symbol} as {annotation}\n")
+                overloads.append(
+                    "    @__graphql_desk_overload\n"
+                    f"    def __call__(self, source: {annotation}, {parameters}"
+                )
+            return header + "".join(imports) + protocols + "\n".join(overloads) + footer
+
+        stub = render_factory()
+        if (
+            editor_stub_bytes is not None
+            and len(stub.encode("utf-8")) > editor_stub_bytes
+        ):
+            owner_aliases: dict[str, str] = {}
+            compact = render_factory(owner_aliases)
+            if len(compact.encode("utf-8")) <= editor_stub_bytes and all(
+                len(files[owner].encode("utf-8")) + len(alias.encode("utf-8"))
+                <= editor_stub_bytes
+                for owner, alias in owner_aliases.items()
+            ):
+                for owner_path, alias in owner_aliases.items():
+                    files[owner_path] += alias
+                stub = compact
         put(path + ".pyi", stub)
     except (ValueError, RecursionError, KeyError) as error:
         if documents:
@@ -1364,6 +1452,9 @@ def _generate_factory_artifacts(
             )
         raise ValueError("Cannot generate schema factory artifacts") from None
     provenance: list[OperationProvenance] = []
+    # Nearby operations share fragment definitions. Keep their provenance parse
+    # cache bounded to this schema build and omit unused source locations.
+    parse_fragment = lru_cache(maxsize=128)(partial(parse, no_location=True))
     for document in documents:
         identity = DocumentIdentity(document.call.module, document.call.range)
         definition = document.selected_operation or document.primary_fragment
@@ -1389,6 +1480,7 @@ def _generate_factory_artifacts(
                     enums=enums,
                     client_directives=client_directives,
                     disable_masking=disable_masking,
+                    parse_fragment=parse_fragment,
                 )
             )
         mapping_dependencies_known = mapping_dependencies != "unknown"
@@ -1465,6 +1557,7 @@ def _operation_dependencies(
     enums: tuple[tuple[str, str], ...],
     client_directives: tuple[str, ...],
     disable_masking: bool,
+    parse_fragment: Callable[[str], DocumentNode],
 ) -> tuple[
     tuple[SchemaCoordinateDependency, ...] | Literal["unknown"],
     tuple[ConfigDependency, ...] | Literal["unknown"],
@@ -1476,7 +1569,14 @@ def _operation_dependencies(
     fail closed instead of treating an incomplete dependency set as complete.
     """
     try:
-        nodes = [parse(fact.printed).definitions[0] for fact in document.definitions]
+        nodes = [
+            (
+                parse_fragment(fact.printed)
+                if fact.kind == "fragment"
+                else parse(fact.printed, no_location=True)
+            ).definitions[0]
+            for fact in document.definitions
+        ]
         fragments = {
             node.name.value: node
             for node in nodes
@@ -2034,6 +2134,8 @@ def generate_project_factory_artifacts(
     *,
     modules: tuple[ModuleSnapshot, ...],
     project_id: str,
+    editor_stub_bytes: int | None = None,
+    editor_ast_module_bytes: int | None = None,
 ) -> FactoryArtifacts:
     """Assemble all configured schemas atomically from trusted captured facts.
 
@@ -2098,6 +2200,10 @@ def generate_project_factory_artifacts(
             enums=settings[name].enums,
             client_directives=config.client_directives,
             disable_masking=settings[name].disable_masking,
+            editor_stub_bytes=editor_stub_bytes,
+            editor_asts=EditorAstStubs(editor_ast_module_bytes)
+            if editor_ast_module_bytes is not None
+            else None,
         )
         for name in sorted(settings)
     )

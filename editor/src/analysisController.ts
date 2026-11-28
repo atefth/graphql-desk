@@ -817,8 +817,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
     if (!folder?.uri || folder.uri.scheme !== "file" || !trusted()) throw new Error("Trusted file workspace required");
     const state = await stateFor({ uri: folder.uri.toString() });
     if (!state || !trusted()) throw new Error("Python environment unavailable for Pyright config update");
-    let reply;
-    try { reply = await enqueue(state, () => state.worker.request({ op: "pyright_config", workspace: state.root, text, action,
+    const request = { op: "pyright_config" as const, workspace: state.root, text, action,
       managed_path: managedPath, ownership: { topLevel: ownership.topLevel === true,
         executionEnvironmentRoots: Array.isArray(ownership.executionEnvironmentRoots) ? ownership.executionEnvironmentRoots : [],
         expected_stub_path_present: ownership.expectedStubPathPresent,
@@ -832,8 +831,19 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
         original_stub_path: ownership.originalStubPath,
         remove_managed_paths: ownership.removeManagedPaths,
         legacy_top_level: ownership.legacyTopLevel,
-        legacy_execution_environment_roots: ownership.legacyExecutionEnvironmentRoots } }),
-    `pyright_config:${action}`, epoch, true); }
+        legacy_execution_environment_roots: ownership.legacyExecutionEnvironmentRoots } };
+    let reply;
+    try {
+      reply = await enqueue(state, async () => {
+        try { return await state.worker.request(request); }
+        catch (error: unknown) {
+          // Quarantine can invalidate the shared worker while it reads TOML.
+          if (action !== "inspect" || !trusted() || states.get(state.root) !== state ||
+              vscode.workspace.getWorkspaceFolder(folder.uri) !== folder || configuredPython(folder) !== state.setting) throw error;
+          return state.worker.request(request);
+        }
+      }, `pyright_config:${action}`, epoch, true);
+    }
     catch (error: unknown) { throw new Error(`Pyright config worker action '${action}' failed: ${String(error)}`); }
     if (!trusted() || states.get(state.root) !== state || !reply || reply.ok !== true) throw new Error("Pyproject Pyright config could not be edited safely");
     return reply;
