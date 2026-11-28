@@ -16,8 +16,18 @@ projectConfigModule.createManagedProjectConfig = (api, folder, state, ...rest) =
 const createWorker = workerModule.createAnalysisWorker;
 const interruptedArtifacts = [];
 let failuresRemaining = 0;
+let restartInspectionInterrupted = false;
 workerModule.createAnalysisWorker = options => new Proxy(createWorker(options), { get(target, property) {
   if (property === "request") return async (message, requestOptions) => {
+    if (!restartInspectionInterrupted && process.env.GRAPHQL_DESK_RESTART_PHASE === "after-restart" &&
+        process.env.GRAPHQL_DESK_TEST_SUITE === "projectConfigToml" &&
+        message.op === "pyright_config" && message.action === "inspect") {
+      restartInspectionInterrupted = true;
+      const pending = target.request(message, requestOptions);
+      target.invalidate();
+      await pending;
+      assert.fail("An interrupted project config inspection must fail");
+    }
     if (message.op === "artifacts" && failuresRemaining > 0) {
       failuresRemaining -= 1;
       const pending = target.request(message, requestOptions);
@@ -219,6 +229,8 @@ async function run() {
   } else {
     current = await until(generation, nullablePick,
       "Pylance recovers the selected project-config generation after a VS Code restart");
+    if (projectToml) assert.equal(restartInspectionInterrupted, true,
+      "The after-restart TOML fixture interrupted the first config inspection");
     initialType = current.text;
     refreshedType = current.text;
   }
