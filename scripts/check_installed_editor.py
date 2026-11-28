@@ -4,10 +4,16 @@ import json
 import os
 import platform
 import re
+import select
 import shutil
 import signal
+import socket
+import socketserver
 import subprocess
 import sys
+import threading
+from collections.abc import Generator
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from scripts.check_distributions import check_repository_path
@@ -183,6 +189,60 @@ def _launch(
     return status, (task / "host.log").read_text(encoding="utf-8", errors="replace")
 
 
+@contextmanager
+def restricted_schema_probe(workspace: Path) -> Generator[str, None, None]:
+    """Observe a configured loopback origin and a workspace scalar import."""
+    contact = threading.Event()
+
+    class ObserveConnection(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            contact.set()
+
+    host = "127.0.0.1"
+    with socketserver.TCPServer((host, 0), ObserveConnection) as server:
+        port = server.server_address[1]
+        monitor = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.05}
+        )
+        monitor.start()
+        try:
+            try:
+                with socket.create_connection((host, port), timeout=3):
+                    if not contact.wait(3):
+                        raise ValueError("Restricted schema monitor missed its control")
+                control = "reachable"
+            except PermissionError:
+                # The hosted outbound policies may deny even the loopback control.
+                if sys.platform not in {"darwin", "win32"}:
+                    raise
+                control = "loopback denied by OS"
+            contact.clear()
+            (workspace / "pyproject.toml").write_text(
+                f'[tool.graphql-desk]\nschema="http://{host}:{port}/graphql"\n'
+                'schema_output="graphql_desk_generated/default.pyi"\n'
+                'scalars={String="desk_fixture_scalar.DeskText"}\n',
+                encoding="utf-8",
+            )
+            (workspace / "desk_fixture_scalar.py").write_text(
+                "from pathlib import Path\n"
+                'Path(__file__).with_name("desk-scalar-imported").write_bytes(b"imported")\n'
+                "DeskText = str\n",
+                encoding="utf-8",
+            )
+            (workspace / "main.py").write_text(
+                "from desk_fixture_scalar import DeskText\n" + SOURCE,
+                encoding="utf-8",
+            )
+            yield control
+        finally:
+            server.shutdown()
+            monitor.join()
+        if contact.is_set() or select.select([server], [], [], 0)[0]:
+            raise ValueError("Restricted editor contacted its configured schema origin")
+    if (workspace / "desk-scalar-imported").exists():
+        raise ValueError("Restricted editor imported a workspace scalar module")
+
+
 def check_activation(
     repository: Path,
     desktop: Path,
@@ -238,7 +298,6 @@ def check_activation(
     (workspace / ".vscode/settings.json").write_bytes(
         json.dumps(settings, indent=2 if pylance_tools else None).encode()
     )
-    before = _workspace_contents(workspace)
     profile = task / "profile"
     settings_path = profile / "User/settings.json"
     settings = json.loads(settings_path.read_bytes())
@@ -321,7 +380,10 @@ def check_activation(
     ]
     if trusted:
         flags.append("--disable-workspace-trust")
-    status, log = _launch(desktop, flags, task, env)
+    probe_context = nullcontext(None) if trusted else restricted_schema_probe(workspace)
+    with probe_context as loopback_control:
+        before = _workspace_contents(workspace)
+        status, log = _launch(desktop, flags, task, env)
     evidence_file = task / "host-evidence.json"
     evidence: dict[str, object] = (
         json.loads(evidence_file.read_bytes()) if evidence_file.is_file() else {}
@@ -357,4 +419,10 @@ def check_activation(
             raise ValueError("Installed Pylance did not restore its config settings")
     if not trusted and after != before:
         raise ValueError("Restricted editor host created workspace files")
+    if not trusted:
+        evidence["restrictedSchema"] = {
+            "loopbackControl": loopback_control,
+            "connections": 0,
+            "workspaceScalarImported": False,
+        }
     print(json.dumps(evidence), flush=True)
