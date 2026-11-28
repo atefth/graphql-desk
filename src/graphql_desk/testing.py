@@ -41,7 +41,7 @@ class UnsafeResultHelperDeclarations:
 
 
 def render_unsafe_result_helper(
-    *, name: str, input_name: str, output_name: str
+    *, name: str, input_name: str, output_name: str, _runtime_import: bool = True
 ) -> UnsafeResultHelperDeclarations:
     """Format a bound identity helper for trusted generated fixture aliases."""
     identifiers = (name, input_name, output_name)
@@ -59,9 +59,13 @@ def render_unsafe_result_helper(
         )
     return UnsafeResultHelperDeclarations(
         runtime=(
-            "\nfrom graphql_desk.fragment_helpers import "
-            "identity_fragment as __graphql_desk_identity_fragment\n"
-            f"{function_name} = __graphql_desk_identity_fragment\n"
+            (
+                "\nfrom graphql_desk.fragment_helpers import "
+                "identity_fragment as __graphql_desk_identity_fragment\n"
+                if _runtime_import
+                else "\n"
+            )
+            + f"{function_name} = __graphql_desk_identity_fragment\n"
         ),
         stub=f"\ndef {function_name}(data: {input_name}) -> {output_name}: ...\n",
         function_name=function_name,

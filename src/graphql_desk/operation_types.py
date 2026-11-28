@@ -202,6 +202,8 @@ def _render_operation_types(
     _shared_schema: bool = False,
     _share_result_shapes: bool = False,
     _editor_types: EditorTypedDicts | None = None,
+    _companion_headers: dict[str, None] | None = None,
+    _schema_module: str | None = None,
     _validated: bool = False,
 ) -> str:
     """Render validated operation declarations, rejecting unsupported semantics.
@@ -221,6 +223,18 @@ def _render_operation_types(
         if _shared_schema
         else render_schema_types(schema, scalars=scalars, enums=enums)
     )
+    if _companion_headers is not None:
+        assert _schema_module is not None and _shared_schema
+        _companion_headers[f"from {_schema_module} import *\n"] = None
+        output = ""
+
+    def prelude(text: str) -> None:
+        nonlocal output
+        if _companion_headers is None:
+            output += text
+        else:
+            _companion_headers[text.lstrip("\n")] = None
+
     inputs, outputs, _ = mapped_type_declarations(schema, scalars, enums)
     for type_name, type_ in sorted(schema.type_map.items()):
         if (
@@ -229,7 +243,7 @@ def _render_operation_types(
             and type_name not in inputs
         ):
             values = ", ".join(repr(value) for value in sorted(type_.values))
-            output += f"{type_name} = Literal[{values}]\n"
+            prelude(f"{type_name} = Literal[{values}]\n")
     document = parse(source)
     if not disable_masking and fragment_keys is None:
         visit(document, _SupportedSyntax())
@@ -246,12 +260,16 @@ def _render_operation_types(
     }
     identities: dict[str, str] = {}
     if fragment_keys:
-        output += (
+        prelude(
             "from graphql_desk.fragment_refs import "
             "FragmentIdentity as __graphql_desk_FragmentIdentity\n"
         )
         for index, (fragment_name, key) in enumerate(sorted(fragment_keys.items())):
-            alias = f"__graphql_desk_fragment_identity_{index}"
+            alias = (
+                f"__graphql_desk_{name}_fragment_identity_{index}"
+                if _companion_headers is not None
+                else f"__graphql_desk_fragment_identity_{index}"
+            )
             identities[fragment_name] = alias
             output += f"{alias} = __graphql_desk_FragmentIdentity[Literal[{key!r}]]\n"
     fragment_choices: dict[tuple[str, str, bool], list[list[_Field]]] = {}
@@ -318,9 +336,12 @@ def _render_operation_types(
             ):
                 start = f"class {class_name}("
                 end = f"{ending}): ..."
-                import_bytes = (
-                    0 if imports_pool else len(_editor_types.module_import.encode())
+                module_import = (
+                    f"import {_schema_module} as _gd_leaves\n"
+                    if _companion_headers is not None
+                    else _editor_types.module_import
                 )
+                import_bytes = 0 if imports_pool else len(module_import.encode())
                 reference_budget = (
                     len(declaration.encode())
                     - len(start.encode())
@@ -926,27 +947,37 @@ def _render_operation_types(
             )
     if reader_branches is not None or fixture_input:
         if needs_reader_sequence:
-            output += (
+            prelude(
                 "\nfrom collections.abc import Sequence as __graphql_desk_Sequence\n"
             )
         if needs_reader_readonly and (
             not imports_pool
             or any("__graphql_desk_ReadOnly[" in line for line in declarations)
         ):
-            output += (
+            prelude(
                 "from typing_extensions import ReadOnly as __graphql_desk_ReadOnly\n"
             )
     if needs_fixture_mapping:
-        output += "from collections.abc import Mapping as __graphql_desk_Mapping\n"
+        prelude("from collections.abc import Mapping as __graphql_desk_Mapping\n")
     if needs_capabilities:
-        output += (
-            "\nfrom collections.abc import Callable as __graphql_desk_Callable\n"
-            "from typing_extensions import ReadOnly as __graphql_desk_ReadOnly\n"
-        )
+        if _companion_headers is not None:
+            prelude("from collections.abc import Callable as __graphql_desk_Callable\n")
+            prelude(
+                "from typing_extensions import ReadOnly as __graphql_desk_ReadOnly\n"
+            )
+        else:
+            prelude(
+                "\nfrom collections.abc import Callable as __graphql_desk_Callable\n"
+                "from typing_extensions import ReadOnly as __graphql_desk_ReadOnly\n"
+            )
     if needs_never:
-        output += "\nfrom typing_extensions import Never as __graphql_desk_Never\n"
+        prelude("\nfrom typing_extensions import Never as __graphql_desk_Never\n")
     if imports_pool and _editor_types is not None:
-        output += _editor_types.module_import
+        prelude(
+            f"import {_schema_module} as _gd_leaves\n"
+            if _companion_headers is not None
+            else _editor_types.module_import
+        )
     return output + "\n" + "\n\n".join(declarations) + "\n"
 
 
@@ -1020,6 +1051,8 @@ def render_indexed_operation_types(
     _shared_schema: bool = False,
     _share_result_shapes: bool = False,
     _editor_types: EditorTypedDicts | None = None,
+    _companion_headers: dict[str, None] | None = None,
+    _schema_module: str | None = None,
     unmasked_fragments: frozenset[str] = frozenset(),
     _validation: RegisteredDocumentValidator | None = None,
 ) -> str:
@@ -1059,6 +1092,8 @@ def render_indexed_operation_types(
         _shared_schema=_shared_schema,
         _share_result_shapes=_share_result_shapes,
         _editor_types=_editor_types,
+        _companion_headers=_companion_headers,
+        _schema_module=_schema_module,
         _validated=_validation is not None
         and _validation.covers(context, document, client_directives),
     )
@@ -1121,6 +1156,8 @@ def render_indexed_fragment_reader_types(
     _shared_schema: bool = False,
     _share_result_shapes: bool = False,
     _editor_types: EditorTypedDicts | None = None,
+    _companion_headers: dict[str, None] | None = None,
+    _schema_module: str | None = None,
     _validation: RegisteredDocumentValidator | None = None,
 ) -> FragmentReaderTypes:
     """Render mutable fragment results and readonly reader input projections."""
@@ -1153,6 +1190,8 @@ def render_indexed_fragment_reader_types(
         _shared_schema=_shared_schema,
         _share_result_shapes=_share_result_shapes,
         _editor_types=_editor_types,
+        _companion_headers=_companion_headers,
+        _schema_module=_schema_module,
         _validated=_validation is not None
         and _validation.covers(context, document, client_directives),
     )
