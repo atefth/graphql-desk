@@ -156,7 +156,7 @@ class UpstreamScanConformanceTests(unittest.TestCase):
                 self.assertEqual(_rule_facts(desk, rule), _rule_facts(upstream, rule))
         desk_edges = _graph_edges(json.loads(json_report(report, graph=True)))
         upstream_edges = _graph_edges(reference["graph"])
-        self.assertLessEqual(upstream_edges, desk_edges)
+        self.assertEqual(upstream_edges - desk_edges, set())
         self.assertEqual(
             desk_edges - upstream_edges,
             {

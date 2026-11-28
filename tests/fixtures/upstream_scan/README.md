@@ -13,9 +13,9 @@ graph. The upstream replay starts at the scan analyzer, after TypeScript
 document discovery. The Python test writes equivalent embedded Python calls
 and runs `scan_project()`. It checks coverage, all eight rule outputs,
 definition hashes and rendered variable defaults, and shared graph edges.
-The query matrix includes repeated aliases, nested input defaults, transitive
-fragments, deprecations, a disconnected import cycle, wide list defaults and
-UTF-16 print boundaries.
+The query matrix includes repeated aliases, nested input defaults, a transitive
+fragment with a nested input argument, deprecations, a disconnected import
+cycle, wide list defaults and UTF-16 print boundaries.
 
 The comparison uses logical names for language-specific IDs and measures reach
 lists by their counts. It keeps rule rank and ignores traversal order within

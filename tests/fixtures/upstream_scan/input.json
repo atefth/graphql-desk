@@ -1,5 +1,5 @@
 {
-  "schema": "directive @audit on FIELD | FRAGMENT_SPREAD\nenum Sort { NEWEST OLDEST }\ninput Filter { sort: Sort inner: Filter }\ntype Query { users(where: Filter): [User!]! status(text: String, items: [Int]): String }\ntype Mutation { change: Boolean }\ntype User { name: String! legacy: String @deprecated(reason: \"Use name\") friend: User }\n",
+  "schema": "directive @audit on FIELD | FRAGMENT_SPREAD\nenum Sort { NEWEST OLDEST }\ninput Filter { sort: Sort inner: Filter }\ntype Query { users(where: Filter): [User!]! status(text: String, items: [Int]): String }\ntype Mutation { change: Boolean }\ntype User { name: String! legacy: String @deprecated(reason: \"Use name\") friend(where: Filter): User }\n",
   "files": {
     "app.py": {
       "imports": [
@@ -43,7 +43,7 @@
         },
         {
           "name": "card",
-          "source": "fragment Card on User { name legacy friend { ...Identity } }",
+          "source": "fragment Card on User { name legacy friend(where: {sort: NEWEST, inner: {sort: OLDEST}}) { ...Identity } }",
           "fragments": [
             "shared/cards.py:identity"
           ]

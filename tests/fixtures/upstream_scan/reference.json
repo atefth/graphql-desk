@@ -146,7 +146,7 @@
         "fragmentSpreads": [
           "Identity"
         ],
-        "hash": "afcdeb29557428f2"
+        "hash": "f9e65e028f47f38e"
       },
       {
         "id": ":fragment:Orphan",
@@ -394,7 +394,19 @@
             "kind": "field",
             "coordinate": "Filter.sort"
           },
-          "message": "Filter.sort (input-field) used 2 time(s)",
+          "message": "Filter.sort (input-field) used 4 time(s)",
+          "weight": 4,
+          "data": {
+            "kind": "input-field",
+            "count": 4
+          }
+        },
+        {
+          "ref": {
+            "kind": "field",
+            "coordinate": "Filter.inner"
+          },
+          "message": "Filter.inner (input-field) used 2 time(s)",
           "weight": 2,
           "data": {
             "kind": "input-field",
@@ -404,25 +416,13 @@
         {
           "ref": {
             "kind": "field",
-            "coordinate": "Filter.inner"
-          },
-          "message": "Filter.inner (input-field) used 1 time(s)",
-          "weight": 1,
-          "data": {
-            "kind": "input-field",
-            "count": 1
-          }
-        },
-        {
-          "ref": {
-            "kind": "field",
             "coordinate": "Sort.NEWEST"
           },
-          "message": "Sort.NEWEST (enum-value) used 1 time(s)",
-          "weight": 1,
+          "message": "Sort.NEWEST (enum-value) used 2 time(s)",
+          "weight": 2,
           "data": {
             "kind": "enum-value",
-            "count": 1
+            "count": 2
           }
         },
         {
@@ -430,11 +430,11 @@
             "kind": "field",
             "coordinate": "Sort.OLDEST"
           },
-          "message": "Sort.OLDEST (enum-value) used 1 time(s)",
-          "weight": 1,
+          "message": "Sort.OLDEST (enum-value) used 2 time(s)",
+          "weight": 2,
           "data": {
             "kind": "enum-value",
-            "count": 1
+            "count": 2
           }
         }
       ],

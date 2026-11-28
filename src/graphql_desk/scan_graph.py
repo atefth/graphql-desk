@@ -15,6 +15,7 @@ from graphql import (
     GraphQLError,
     OperationDefinitionNode,
     parse,
+    print_ast,
 )
 from graphql.language import FragmentSpreadNode, Node, Visitor, visit
 from graphql.language.printer import (
@@ -483,7 +484,7 @@ def build_scan_graph(
             definition_span = Span(node.loc.start, node.loc.end)
             locations = _source_locations(source_map, definition_span, snapshots)
             host_ranges = source_map.to_host(definition_span)
-            printed = _print_scan(node)
+            scan_text = _print_scan(node)
             definition = ScanDefinition(
                 id="",
                 kind=kind,
@@ -496,7 +497,7 @@ def build_scan_graph(
                 if isinstance(node, OperationDefinitionNode)
                 else (),
                 fragment_spreads=_direct_spreads(node),
-                hash=hashlib.sha256(printed.encode("utf-8")).hexdigest()[:16],
+                hash=hashlib.sha256(scan_text.encode("utf-8")).hexdigest()[:16],
                 type_condition=(
                     node.type_condition.name.value
                     if isinstance(node, FragmentDefinitionNode)
@@ -512,6 +513,10 @@ def build_scan_graph(
             )
             definitions.append(definition)
             definition_contexts[id(definition)] = indexed_document
+            if not isinstance(node, FragmentDefinitionNode):
+                continue
+            # Fragment targets use the same AST spelling as the index facts.
+            printed = print_ast(node)
             definition_printed[id(definition)] = printed
             if host_ranges:
                 origins.append(
