@@ -68,22 +68,35 @@ class InstalledEditorTests(unittest.TestCase):
         repository = Path(__file__).resolve().parents[1]
         self.root = cleanup.enter_context(task_directory(repository))
         self.cache = self.root / "tool-cache"
-        for name, (version, directory) in installed.PYLANCE_TOOLS.items():
-            source = self.cache / directory
-            source.mkdir(parents=True)
-            publisher, extension = name.split(".", 1)
-            (source / "package.json").write_text(
-                json.dumps(
-                    {"publisher": publisher, "name": extension, "version": version}
-                ),
-                encoding="utf-8",
-            )
+        self.write_tools(self.cache, "win32-x64", native_metadata=False)
         cleanup.enter_context(patch.object(sys, "platform", "win32"))
         cleanup.enter_context(
             patch(
                 "scripts.check_installed_editor.platform.machine", return_value="AMD64"
             )
         )
+
+    @staticmethod
+    def write_tools(cache: Path, target: str, *, native_metadata: bool = True) -> None:
+        for name, version in installed.PYLANCE_TOOLS.items():
+            universal = name == "ms-python.vscode-pylance"
+            suffix = "" if universal else f"-{target}"
+            source = cache / f"{name}-{version}{suffix}"
+            source.mkdir(parents=True)
+            publisher, extension = name.split(".", 1)
+            manifest: dict[str, object] = {
+                "publisher": publisher,
+                "name": extension,
+                "version": version,
+            }
+            if native_metadata:
+                manifest["__metadata"] = {
+                    "targetPlatform": "undefined" if universal else target
+                }
+            (source / "package.json").write_text(
+                json.dumps(manifest),
+                encoding="utf-8",
+            )
 
     def test_copies_only_the_preprovisioned_pinned_tools(self) -> None:
         task = self.root / "case"
@@ -95,12 +108,47 @@ class InstalledEditorTests(unittest.TestCase):
             self.assertEqual(target.parent, task / "extensions")
             self.assertEqual(
                 json.loads((target / "package.json").read_bytes())["version"],
-                installed.PYLANCE_TOOLS[name][0],
+                installed.PYLANCE_TOOLS[name],
             )
+
+    def test_unix_pylance_tools_require_the_exact_native_target(self) -> None:
+        for host, machine, target in (
+            ("linux", "x86_64", "linux-x64"),
+            ("darwin", "arm64", "darwin-arm64"),
+        ):
+            cache = self.root / target
+            task = self.root / f"{target}-case"
+            self.write_tools(cache, target)
+            with (
+                self.subTest(target=target),
+                patch.object(sys, "platform", host),
+                patch(
+                    "scripts.check_installed_editor.platform.machine",
+                    return_value=machine,
+                ),
+            ):
+                tools = installed.prepare_pylance_tools(self.root, cache, task)
+                name = "ms-python.python"
+                directory = f"{name}-{installed.PYLANCE_TOOLS[name]}-{target}"
+                self.assertEqual(
+                    Path(tools[name]["directory"]), task / "extensions" / directory
+                )
+                path = cache / directory / "package.json"
+                manifest = json.loads(path.read_bytes())
+                manifest["__metadata"]["targetPlatform"] = "win32-x64"
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+                rejected = self.root / f"{target}-rejected"
+                with self.assertRaisesRegex(ValueError, "exact pinned"):
+                    installed.prepare_pylance_tools(self.root, cache, rejected)
+                self.assertFalse(rejected.exists())
 
     def test_rejects_changed_pins_and_unprovided_dependencies(self) -> None:
         name = "ms-python.python"
-        source = self.cache / installed.PYLANCE_TOOLS[name][1] / "package.json"
+        source = (
+            self.cache
+            / f"{name}-{installed.PYLANCE_TOOLS[name]}-win32-x64"
+            / "package.json"
+        )
         manifest = json.loads(source.read_bytes())
         for change in (
             {"version": "0.0.0"},
@@ -115,7 +163,9 @@ class InstalledEditorTests(unittest.TestCase):
                 self.assertFalse((self.root / "case").exists())
 
     def test_rejects_links_in_the_tool_cache(self) -> None:
-        source = self.cache / installed.PYLANCE_TOOLS["ms-python.python"][1]
+        source = self.cache / (
+            f"ms-python.python-{installed.PYLANCE_TOOLS['ms-python.python']}-win32-x64"
+        )
         link = source / "linked-file"
         target = self.root / "keep.txt"
         target.write_text("keep", encoding="utf-8")
@@ -130,7 +180,7 @@ class InstalledEditorTests(unittest.TestCase):
 
     def test_does_not_claim_an_unverified_pylance_platform(self) -> None:
         with patch.object(sys, "platform", "darwin"):
-            with self.assertRaisesRegex(ValueError, "Windows x64 only"):
+            with self.assertRaisesRegex(ValueError, "macOS Arm64"):
                 installed.prepare_pylance_tools(
                     self.root, self.cache, self.root / "case"
                 )
@@ -147,6 +197,94 @@ class InstalledEditorTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as failure:
                 check_vsix.main()
         self.assertEqual(failure.exception.code, 2)
+
+    def test_provisions_exact_extensions_into_an_exclusive_cache(self) -> None:
+        desktop = self.root / "Code.exe"
+        desktop.write_bytes(b"fixture")
+        cli = self.root / "resources/app/out/cli.js"
+        cli.parent.mkdir(parents=True)
+        cli.write_bytes(b"fixture")
+        cache = self.root / "provisioned"
+        pins = [
+            f"{name}@{version}" for name, version in installed.PYLANCE_TOOLS.items()
+        ]
+
+        def run(*command: str, cwd: Path, env: dict[str, str]) -> str:
+            if "--version" in command:
+                return "1.141.0\nfixture\nx64\n"
+            if "--install-extension" in command:
+                self.assertIn("--do-not-include-pack-dependencies", command)
+                self.assertCountEqual(
+                    [
+                        command[index + 1]
+                        for index, argument in enumerate(command)
+                        if argument == "--install-extension"
+                    ],
+                    pins,
+                )
+                self.assertIn(f"--extensions-dir={cwd / 'extensions'}", command)
+                self.write_tools(cwd / "extensions", "win32-x64")
+                return ""
+            self.assertIn("--list-extensions", command)
+            return "\n".join(pins)
+
+        rename = Path.rename
+        moves = 0
+
+        def fail_second_move(source: Path, target: Path) -> Path:
+            nonlocal moves
+            moves += 1
+            if moves == 2:
+                self.assertEqual(target.parent.name, "checked-tools")
+                self.assertFalse(cache.exists())
+                raise OSError("interrupted while staging Pylance tools")
+            return rename(source, target)
+
+        def fail_publication(source: Path, target: Path) -> Path:
+            if target == cache / "extensions":
+                raise OSError("interrupted while publishing Pylance tools")
+            return rename(source, target)
+
+        competing = self.root / "other-cache"
+        foreign = competing / "keep.txt"
+
+        def claim_competing_cache(source: Path, target: Path) -> Path:
+            if target.name.startswith("ms-python.vscode-python-envs-"):
+                competing.mkdir()
+                foreign.write_text("keep", encoding="utf-8")
+            return rename(source, target)
+
+        with (
+            patch.object(check_vsix, "_desktop_cli", return_value=desktop),
+            patch.object(check_vsix, "_run", side_effect=run) as calls,
+        ):
+            for fault in (fail_second_move, fail_publication):
+                with (
+                    patch.object(Path, "rename", fault),
+                    self.assertRaisesRegex(OSError, "interrupted"),
+                ):
+                    check_vsix.provision_pylance_tools(
+                        self.root, "node", desktop, cache, {}
+                    )
+                self.assertFalse(cache.exists())
+            with (
+                patch.object(Path, "rename", claim_competing_cache),
+                self.assertRaises(FileExistsError),
+            ):
+                check_vsix.provision_pylance_tools(
+                    self.root, "node", desktop, competing, {}
+                )
+            self.assertEqual(foreign.read_text(encoding="utf-8"), "keep")
+            self.assertEqual(list(competing.iterdir()), [foreign])
+            check_vsix.provision_pylance_tools(self.root, "node", desktop, cache, {})
+            self.assertEqual(calls.call_count, 12)
+            with self.assertRaisesRegex(ValueError, "new repository-local cache"):
+                check_vsix.provision_pylance_tools(
+                    self.root, "node", desktop, cache, {}
+                )
+            self.assertEqual(calls.call_count, 12)
+        self.assertEqual(list(cache.iterdir()), [cache / "extensions"])
+        self.assertEqual(len(installed.checked_pylance_sources(self.root, cache)), 4)
 
     def test_cli_requires_exact_product_and_tool_versions(self) -> None:
         code = self.root / "Code.exe"
