@@ -52,7 +52,11 @@ from .operation_types import (
 from .project import project_bindings
 from .runtime import init_graphql
 from .scalar_types import render_scalar_method
-from .schema_types import mapped_type_declarations, render_schema_types
+from .schema_types import (
+    mapped_type_declarations,
+    render_schema_types,
+    schema_type_exports,
+)
 from .source import Span
 from .source_graph import (
     DocumentIdentity,
@@ -985,6 +989,22 @@ def _generate_factory_artifacts(
                 rejected != previous_rejected
                 or representatives != previous_representatives
             )
+        shared_schema = False
+        # Opaque owners can be imported even when a configured runtime type is missing.
+        if len(documents) - len(rejected) > 1 and not (rejected and (scalars or enums)):
+            exports_list = schema_type_exports(context.schema, scalars, enums)
+            shared_text = schema_text + f"\n__all__ = {exports_list!r}\n"
+            introduces_oversize_stub = editor_stub_bytes is not None and len(
+                schema_text.encode()
+            ) <= editor_stub_bytes < len(shared_text.encode())
+            # Importing a child module replaces the same name on its parent package.
+            if not introduces_oversize_stub and not any(
+                re.fullmatch(r"d[0-9]+(?:_ast)?", name) for name in exports_list
+            ):
+                shared_schema = True
+                shared_path = f"{base}/_documents/{context.schema_name}/__init__"
+                put(shared_path + ".py", shared_text)
+                put(shared_path + ".pyi", shared_text)
         for number, document in enumerate(documents):
             call = document.call
             error_call = call
@@ -1064,6 +1084,8 @@ def _generate_factory_artifacts(
                         disable_masking=disable_masking,
                         fragment_index=index,
                         fixture_input=True,
+                        _shared_schema=shared_schema,
+                        _validation=validate_originals,
                     )
                     helpers = render_fragment_helpers(
                         reader, name=name, identity_name=name + "Identity"
@@ -1111,6 +1133,8 @@ def _generate_factory_artifacts(
                         disable_masking=disable_masking,
                         fragment_index=index,
                         fixture_input=True,
+                        _shared_schema=shared_schema,
+                        _validation=validate_originals,
                     )
                 fixture_name = name + "ResultFixtureInput"
                 unsafe_helper = render_unsafe_result_helper(
