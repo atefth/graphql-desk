@@ -679,6 +679,20 @@ async function runHost(version, suite, factorySuite, temporary, osTemp, cachePat
     assert.equal(await fs.readFile(path.join(workspace, ".graphql-desk", "keep.txt"), "utf8"), "preserve this user file");
     observed.lifecycle.userFilePreserved = true;
     await fs.writeFile(result, JSON.stringify(observed, null, 2));
+  } else if (suite === "workspaceRemoval") {
+    const project = JSON.parse(await fs.readFile(path.join(workspace, "pyrightconfig.json"), "utf8"));
+    const settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8"));
+    assert.equal(settings["python.analysis.stubPath"], project.stubPath);
+    assert.equal(settings["files.autoSave"], "off");
+    assert.deepEqual(project.extraPaths, ["vendor", "typings"]);
+    const selected = path.resolve(workspace, project.stubPath);
+    assert.equal(path.dirname(selected), path.join(stubRoot, "generations"));
+    await fs.access(path.join(selected, "complete.json"));
+    await fs.access(path.join(selected, "graphql_desk_generated", "default.pyi"));
+    assert.equal(await fs.readFile(path.join(workspace, ".graphql-desk", "keep.txt"), "utf8"), "preserve this user file");
+    observed.lifecycle.ownedArtifactsRemoved = true;
+    observed.lifecycle.userConfigurationPreserved = true;
+    await fs.writeFile(result, JSON.stringify(observed, null, 2));
   } else if (["typingMatrix", "mixedLists"].includes(suite)) {
     const project = JSON.parse(await fs.readFile(path.join(workspace, "pyrightconfig.json"), "utf8"));
     assert.match(project.stubPath.replaceAll("\\", "/"), /^\.graphql-desk\/live-typings\/generations\/g-/,

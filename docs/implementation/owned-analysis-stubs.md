@@ -185,6 +185,14 @@ change. The removal fixture uses a preconfigured
 stub root and starts in a two-folder workspace so no single-to-multi-folder
 transition or unsaved-workspace prompt is needed.
 
+The current two-folder regression checks both routing modes in one VS Code host.
+The first folder selects a complete generation through its Pyright configuration.
+The second folder uses an explicit workspace stub path. Its unchanged setting
+allows a publication in the first folder to finish. Changing that path in the
+second folder moves its generated package and preserves neighboring files.
+Removing the second folder then preserves the dirty source and the first
+folder’s selected generation. The Windows host matrix runs this regression.
+
 ### Managed project-config security (#356)
 
 Project-config replacement uses the same native permission checks as `init`.
