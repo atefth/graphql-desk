@@ -53,8 +53,8 @@ Issue #59 acceptance uses these existing and extended fixtures:
 | Pure URL configuration, modern/legacy negotiation, header precedence, redaction, HTTP/GraphQL/partial-introspection errors, framing, size and socket limits | `tests/test_schema_url.py` |
 | Real verified TLS with a trusted test CA; rejection of untrusted, expired and wrong-host certificates; HTTPS downgrade rejection before credentials reach HTTP | `tests/test_schema_url.py`, `tests/fixtures/tls/` |
 | Captured remote facts, stale rejection, unchanged-config retention, secret-safe metadata and last-good isolation across credentials/projects/configuration | `tests/test_editor_snapshot.py`, `tests/test_editor_worker.py` |
-| Trusted opt-in polling, explicit refresh, disabled polling, current credential capture, cancelled/retired requests and rejection of late replies | `editor/test/analysisController.test.cjs`, `editor/test/analysisWorker.test.cjs` |
-| Installed extension authenticated refresh, failure and recovery, credential rotation, opt-in polling and preservation of dirty buffers/disk files | `editor/test/activation.host.cjs` on both pinned VS Code hosts |
+| Trusted opt-in polling, explicit refresh, disabled polling, current credential capture, cancelled/retired requests and rejection of late replies | `editor/test/analysisController.test.cts`, `editor/test/analysisWorker.test.cts` |
+| Installed extension authenticated refresh, failure and recovery, credential rotation, opt-in polling and preservation of dirty buffers/disk files | `editor/test/activation.host.cts` on both pinned VS Code hosts |
 
 The socket loader intentionally has no ambient cache or asynchronous cancellation
 API; the editor owns retention, scheduling and worker cancellation. Completing this
