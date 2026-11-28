@@ -7,6 +7,7 @@ const path = require("node:path");
 const { createHash } = require("node:crypto");
 const { createAnalysisGenerations, generationFiles, validOperationManifest } = require("../src/analysisGenerations");
 const { createOwnedAnalysisArtifacts, renderOwnedAnalysisArtifact } = require("../src/ownedAnalysisArtifacts");
+const { isManagedGeneration } = require("../src/managedStubPath");
 
 function fixture(t, onRemoved) {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "graphql-desk-generations-"));
@@ -327,6 +328,45 @@ test("preflights the stored manifest and admits a compact 2,000-operation genera
   await assert.rejects(publish(f, oversized, "oversized-manifest", () => true, "a".repeat(64), manifest),
     /Oversized generation manifest/);
   assert.equal(f.managed.selectedSetting, current);
+});
+
+test("publishes and recovers compact provenance beyond the legacy operation budget", async t => {
+  const f = fixture(t);
+  const [group] = operationManifest();
+  const [base] = group.operations;
+  const facts = Array.from({ length: 112 }, (_, index) => ({
+    coordinate: `field:Query.field${String(index).padStart(3, "0")}`,
+    fingerprint: "a".repeat(64),
+  }));
+  const operations = Array.from({ length: 2000 }, (_, index) => ({
+    ...base,
+    owner: { ...base.owner, codepoint: { start: index * 2, end: index * 2 + 1 },
+      utf16: { start: index * 2, end: index * 2 + 1 } },
+    dependencies: [base.owner.module], mapping_dependencies: "unknown",
+    schema_dependencies: index === 0 ? "unknown" : facts,
+  }));
+  const manifest = [{ ...group, operations }];
+  assert.equal(validOperationManifest(manifest), false, "legacy wire requests still enforce their old byte budget");
+  const packages = files("str");
+  assert.equal(await publish(f, packages, "legacy"), true);
+  const previous = f.managed.selectedSetting;
+  assert.equal(await publish(f, packages, "compact", () => true, fingerprint(packages), manifest), true);
+  const selected = f.managed.selectedSetting;
+  const directory = path.resolve(f.workspace, selected);
+  const { operationManifest: packed, format } = JSON.parse(fs.readFileSync(path.join(directory, "complete.json"), "utf8"));
+  assert.equal(format, 3);
+  assert.equal(packed[0].operations.coordinates.length, facts.length);
+  assert.equal(packed[0].operations.modules.length, 1);
+  assert.equal(isManagedGeneration(f.workspace, selected), true);
+  assert.deepEqual(f.publisher.current(f.managed)[0].manifest.operationManifest, manifest);
+  assert.equal(await publish(f, packages, "duplicate", () => true, fingerprint(packages), manifest), false);
+
+  const restarted = createAnalysisGenerations(f.vscode, f.workspace, f.root);
+  f.managed.selectedSetting = previous;
+  assert.equal(await recover(restarted, f.managed, packages, () => true, manifest), true);
+  assert.equal(f.managed.selectedSetting, selected);
+  assert.equal(await recover(restarted, f.managed, packages), true, "a format-2 predecessor is still recoverable");
+  assert.equal(f.managed.selectedSetting, previous);
 });
 
 test("accepts URI-backed project identities from the Python artifact manifest", () => {
