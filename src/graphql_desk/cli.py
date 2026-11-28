@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Literal, NoReturn, cast
 
 import tomlkit
-from graphql import GraphQLError, print_schema
+from graphql import GraphQLError, GraphQLSyntaxError, parse, print_schema
 
 from . import config_files
 from .config import (
@@ -65,7 +65,9 @@ from .source_graph import (
     ModuleSnapshot,
     resolve_project,
 )
+from .source_maps import offset_to_position
 from .source_selection import project_python_candidates, select_project_sources
+from .validation import validate_deprecations, validate_document
 
 
 class _Parser(argparse.ArgumentParser):
@@ -176,6 +178,118 @@ def _project_diagnostic(
     code: str, message: str, *, schema: str | None = None
 ) -> CheckDiagnostic:
     return CheckDiagnostic("error", code, message, schema=schema)
+
+
+def _read_standalone_document(path: Path) -> str:
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or path.resolve(strict=True) != path:
+        raise ValueError("The GraphQL document is redirected or unavailable.")
+
+    def unchanged(current: os.stat_result) -> bool:
+        return (
+            os.path.samestat(before, current)
+            and current.st_mode == before.st_mode
+            and current.st_size == before.st_size
+            and current.st_mtime_ns == before.st_mtime_ns
+        )
+
+    with path.open("rb") as stream:
+        if not unchanged(os.fstat(stream.fileno())):
+            raise ValueError("The GraphQL document changed while opening.")
+        data = stream.read(before.st_size + 1)
+        if not unchanged(os.fstat(stream.fileno())):
+            raise ValueError("The GraphQL document changed while reading.")
+    if (
+        len(data) != before.st_size
+        or path.resolve(strict=True) != path
+        or not unchanged(path.lstat())
+    ):
+        raise ValueError("The GraphQL document changed while reading.")
+    return data.decode("utf-8-sig")
+
+
+def _check_standalone_document(
+    path: Path, config: ProjectConfig, context: SchemaContext, workspace: Path
+) -> tuple[CheckDiagnostic, ...]:
+    unavailable = CheckDiagnostic(
+        "error",
+        "document-unavailable",
+        "The configured GraphQL document could not be read.",
+        range=Span(0, 0),
+        schema=context.schema_name,
+        file=path.relative_to(config.root).as_posix(),
+        workflow_file=path.relative_to(workspace).as_posix()
+        if path.is_relative_to(workspace)
+        else None,
+    )
+    try:
+        owner = find_project(path.parent, workspace=config.root, selected_config=config)
+        if owner is not None and owner.path != config.path:
+            return (
+                replace(
+                    unavailable,
+                    code="document-project-mismatch",
+                    message="The GraphQL document belongs to a different project.",
+                ),
+            )
+        source = _read_standalone_document(path)
+    except (OSError, RuntimeError, ValueError):
+        return (unavailable,)
+
+    try:
+        issues: list[tuple[str, GraphQLError]] = []
+        try:
+            document = parse(source)
+        except GraphQLSyntaxError as error:
+            issues.append(("graphql-syntax", error))
+        else:
+            issues.extend(
+                ("graphql-validation", error)
+                for error in validate_document(
+                    context.schema, document, client_directives=config.client_directives
+                )
+            )
+            issues.extend(
+                ("graphql-deprecation", warning)
+                for warning in validate_deprecations(context.schema, document)
+            )
+
+        diagnostics: list[CheckDiagnostic] = []
+        for code, issue in issues:
+            spans = [
+                Span(node.loc.start, node.loc.end)
+                for node in issue.nodes or ()
+                if node.loc is not None
+            ] or [Span(offset, offset) for offset in issue.positions or (0,)]
+            for span in spans:
+                start = offset_to_position(source, span.start, encoding="codepoint")
+                end = (
+                    offset_to_position(source, span.end - 1, encoding="codepoint")
+                    if span.end > span.start
+                    else None
+                )
+                diagnostics.append(
+                    replace(
+                        unavailable,
+                        severity="warn" if code in _WARNING_CODES else "error",
+                        code=code,
+                        message=issue.message,
+                        range=span,
+                        line=start.line + 1,
+                        column=start.character + 1,
+                        end_line=end.line + 1 if end else None,
+                        end_column=end.character + 1 if end else None,
+                    )
+                )
+        return tuple(diagnostics)
+    except (GraphQLError, RuntimeError, TypeError, ValueError):
+        return (
+            replace(
+                unavailable,
+                code="analysis-unavailable",
+                message="The configured GraphQL document could not be checked.",
+            ),
+        )
 
 
 def _version(distribution: str) -> str:
@@ -482,6 +596,15 @@ def check(
         sources, calls=calls, diagnostics=(), persisted=persisted
     )
     try:
+        for schema_config in selected_schemas:
+            context = schema_contexts.get((project_id, schema_config.name))
+            if context is not None:
+                for path in schema_config.documents:
+                    diagnostics.extend(
+                        _check_standalone_document(
+                            path, project_config, context, workspace_root
+                        )
+                    )
         index = index_fragments(selected_sources, schemas=schema_contexts)
         diagnostics.extend(check_diagnostic(item) for item in index.diagnostics)
         diagnostics.extend(
@@ -550,6 +673,7 @@ def check(
             item.code,
             item.message,
             item.module,
+            item.file,
             item.range,
             item.schema,
         )
@@ -558,7 +682,7 @@ def check(
         sorted(
             unique.values(),
             key=lambda item: (
-                item.module.module if item.module else "",
+                item.module.module if item.module else item.file or "",
                 item.range.start if item.range else -1,
                 item.schema or "",
                 item.code,
@@ -860,10 +984,14 @@ def _report_check_diagnostics(
 ) -> None:
     for diagnostic in _visible_check_diagnostics(diagnostics, level=level):
         location = ""
-        if diagnostic.module is not None and diagnostic.range is not None:
-            location = (
-                f"{diagnostic.module.module}:{diagnostic.line}:{diagnostic.column}: "
+        name = diagnostic.module.module if diagnostic.module else diagnostic.file
+        if name is not None and diagnostic.range is not None:
+            position = (
+                f":{diagnostic.line}:{diagnostic.column}"
+                if diagnostic.line is not None
+                else ""
             )
+            location = f"{name}{position}: "
         elif diagnostic.schema is not None:
             location = f"schema {diagnostic.schema}: "
         print(
@@ -890,9 +1018,10 @@ def _escape_workflow_value(value: str, *, property_value: bool = False) -> str:
 
 def _workflow_annotation(diagnostic: CheckDiagnostic) -> str | None:
     annotation_file = diagnostic.workflow_file
-    if diagnostic.module is not None and annotation_file is None:
-        return None
-    if diagnostic.module is None:
+    if diagnostic.module is not None or diagnostic.range is not None:
+        if annotation_file is None:
+            return None
+    else:
         annotation_file = diagnostic.file
     command = {"error": "error", "warn": "warning", "info": "notice"}[
         diagnostic.severity

@@ -40,6 +40,71 @@ class ConfigTests(unittest.TestCase):
         self.root = Path(self.temporary.name).resolve()
         self.path = self.root / "pyproject.toml"
 
+    def test_standalone_document_paths_are_explicit_and_schema_scoped(self) -> None:
+        default = parse_project_config(_BASE, config_path=self.path)
+        assert default is not None
+        self.assertEqual(default.schemas[0].documents, ())
+        config = parse_project_config(
+            _BASE + 'documents = ["queries/get.graphql"]\n', config_path=self.path
+        )
+        assert config is not None
+        self.assertEqual(
+            config.schemas[0].documents, (self.root / "queries" / "get.graphql",)
+        )
+        for path in (
+            "/query.graphql",
+            "C:query.graphql",
+            "../query.graphql",
+            "queries/**/*.graphql",
+            "queries/get.gql",
+        ):
+            with (
+                self.subTest(path=path),
+                self.assertRaisesRegex(ValueError, "exact project-relative"),
+            ):
+                parse_project_config(
+                    _BASE + f'documents = ["{path}"]\n', config_path=self.path
+                )
+
+    def test_standalone_document_routes_cannot_collide(self) -> None:
+        named = (
+            "[tool.graphql-desk]\n"
+            "[[tool.graphql-desk.schemas]]\n"
+            'name = "default"\nschema = "schema.graphql"\n'
+            'schema_output = "graphql_desk_generated/default.pyi"\n'
+            'documents = ["queries/get.graphql"]\n'
+            "[[tool.graphql-desk.schemas]]\n"
+            'name = "admin"\nschema = "admin.graphql"\n'
+            'schema_output = "graphql_desk_generated/admin.pyi"\n'
+        )
+        for text in (
+            _BASE + 'documents = ["schema.graphql"]\n',
+            _BASE + 'documents = ["graphql_desk_generated/query.graphql"]\n',
+            _BASE + 'documents = ["build/graphql-desk/query.graphql"]\n',
+            _BASE + 'documents = ["query.graphql", "./query.graphql"]\n',
+            _BASE
+            + 'documents = ["query.graphql"]\npersisted_output = "query.graphql"\n',
+            named + 'documents = ["./queries/get.graphql"]\n',
+            named.replace('"queries/get.graphql"', '"admin.graphql"'),
+        ):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "collide"):
+                parse_project_config(text, config_path=self.path)
+
+    def test_standalone_document_symlink_cannot_escape_the_project(self) -> None:
+        with tempfile.TemporaryDirectory(dir=self.root.parent) as directory:
+            external = Path(directory) / "query.graphql"
+            external.write_text("query { title }", encoding="utf-8")
+            try:
+                (self.root / "alias.graphql").symlink_to(external)
+            except (OSError, NotImplementedError):
+                self.skipTest("File symlinks are unavailable")
+            with self.assertRaisesRegex(ValueError, "owning directory"):
+                parse_project_config(
+                    _BASE + 'documents = ["alias.graphql"]\n',
+                    config_path=self.path,
+                    source_scope="explicit_cli",
+                )
+
     def test_local_origin_retains_lexical_path_and_canonical_identity(self) -> None:
         config = parse_project_config(
             _BASE.replace("schema.graphql", "${configDir}/schemas/../schema.graphql"),
