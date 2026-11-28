@@ -19,4 +19,16 @@ editor/test/recoveryHost.cjs
 editor/test/restartRecovery.host.cjs
 editor/test/malformedRecovery.host.cjs
 editor/test/workspaceRemoval.host.cjs
+editor/test/discovery.host.cjs
+editor/test/featureFixtures.cjs
+editor/test/crashDuringGeneration.cjs
+editor/test/projectConfigDriver/extension.cjs
+editor/test/doctor.test.cjs
+editor/test/highlighting.test.cjs
+editor/test/minimatchCompatibility.test.cjs
+editor/test/activation.host.cjs
+editor/test/features.host.cjs
+editor/test/configExtraPaths.host.cjs
+editor/test/provision-vscode.cjs
+editor/test/run-config-extra-paths.cjs
 tests/host-temp/

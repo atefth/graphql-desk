@@ -1,10 +1,42 @@
-"use strict";
+import assert = require("node:assert/strict");
+import { test } from "node:test";
+import type { CancellationToken } from "vscode";
+import highlighting = require("../src/highlighting");
+import languageFeatures = require("../src/languageFeatures");
+import { bundle as analyzedFixture, document, options as fixtureOptions } from "./featureFixtures.cjs";
 
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const { createHighlighting, registerHighlighting, lexicalCandidates, tokens } = require("../src/highlighting");
-const { positionAt } = require("../src/languageFeatures");
-const { bundle, document, options } = require("./featureFixtures.cjs");
+const { createHighlighting, registerHighlighting, lexicalCandidates, tokens } = highlighting;
+const { positionAt } = languageFeatures;
+
+type HighlightingOptions = Parameters<typeof createHighlighting>[0];
+type Analysis = NonNullable<Awaited<ReturnType<HighlightingOptions["analyze"]>>>;
+type HighlightingHost = Parameters<typeof registerHighlighting>[0];
+type HighlightingEditor = Parameters<ReturnType<typeof registerHighlighting>["refresh"]>[0];
+type DecorationStyle = Parameters<HighlightingHost["window"]["createTextEditorDecorationType"]>[0];
+type Position = ReturnType<typeof positionAt>;
+
+function bundle(...args: Parameters<typeof analyzedFixture>) {
+  const value = analyzedFixture(...args);
+  return { ...value, response: value.response as Analysis["response"] };
+}
+
+function options(value: ReturnType<typeof bundle>, overrides: Partial<HighlightingOptions> = {}): HighlightingOptions {
+  return fixtureOptions(value, overrides) as HighlightingOptions;
+}
+
+function candidateSource(text: string, candidate: ReturnType<typeof lexicalCandidates>[number]) {
+  const last = candidate.source.at(-1);
+  assert.ok(last);
+  return text.slice(candidate.start, candidate.start + last.end);
+}
+
+class FixtureThemeColor {
+  constructor(readonly id: string) {}
+}
+
+class FixtureRange {
+  constructor(readonly start: Position, readonly end: Position) {}
+}
 
 test("resolved highlighting uses real maps with escapes, Unicode, CRLF and adjacent literals", async () => {
   const source = "# 😀\r\nfrom graphql_desk import gql\r\nq=gql('''query Read {\r\n user(id: \"😀\", color: RED, filter: { color: BLUE }) { na\\u006de ''' 'id } }')";
@@ -260,7 +292,7 @@ test("configured factory candidates accept exact direct/qualified aliases and pr
     const text = `# 😀\r\n${imported}\r\nq=${callee}(source=r'query Read { title`;
     const candidates = lexicalCandidates(text, factories);
     assert.equal(candidates.length, 1, text);
-    assert.equal(text.slice(candidates[0].start, candidates[0].end), "query Read { title");
+    assert.equal(candidateSource(text, candidates[0]), "query Read { title");
     assert.equal(candidates[0].mode, "lexical");
     assert.deepEqual(lexicalCandidates(text), [], "Configured identities are never assumed by the untrusted default");
   }
@@ -286,12 +318,12 @@ test("incomplete Python recognizes parenthesized imports without promoting lexic
     ["from graphql_desk import (\n    gql as query, # comment\n)", "query", []],
     ["from graphql_desk import(\n    gql as\n        query,\n)", "query", []],
     ["from generated.default import (\n    graphql as query,\n)", "query", [{ module: "generated.default", export: "graphql" }]],
-  ]) {
+  ] as const) {
     const text = `${imported}\nresult=${callee}(source='''query Read { user`;
     const candidates = lexicalCandidates(text, factories);
     assert.equal(candidates.length, 1, text);
     assert.equal(candidates[0].mode, "lexical");
-    assert.equal(text.slice(candidates[0].start, candidates[0].end), "query Read { user");
+    assert.equal(candidateSource(text, candidates[0]), "query Read { user");
     assert.deepEqual(lexicalCandidates(text), factories.length ? [] : candidates);
   }
   const text = "from graphql_desk import (\n    gql as query,\n)\nresult=query(source='''query Read { user";
@@ -309,7 +341,7 @@ test("incomplete lexical calls cannot borrow an imported callee suffix", async (
     ["import graphql_desk as desk", "desk.gql", []],
     ["from generated.default import graphql as query", "query", [{ module: "generated.default", export: "graphql" }]],
     ["import generated.default as documents", "documents.graphql", [{ module: "generated.default", export: "graphql" }]],
-  ]) {
+  ] as const) {
     for (const prefix of ["other . ", "other.\t", "λ", "a\u0301", "𐐀"]) {
       const text = `# 😀\r\n${imported}\r\nq=${prefix}${callee}('''query Read { user`;
       assert.deepEqual(lexicalCandidates(text, factories), [], text);
@@ -337,11 +369,15 @@ test("cancelled, stale, changed or newly untrusted semantic results cannot highl
   const value = bundle("from graphql_desk import gql\nq=gql('{user{name}}')");
   assert.deepEqual(await createHighlighting(options(value, { isCurrent: async () => false })).highlight(document(value)), []);
   assert.deepEqual(await createHighlighting(options(value)).highlight({ ...document(value), version: 2 }), []);
-  const token = { isCancellationRequested: false };
+  let cancelled = false;
+  const token: CancellationToken = {
+    get isCancellationRequested() { return cancelled; },
+    onCancellationRequested: () => ({ dispose() {} }),
+  };
   let checks = 0;
   const highlighter = createHighlighting(options(value, { isCurrent: async () => {
     checks += 1;
-    if (checks === 2) token.isCancellationRequested = true;
+    if (checks === 2) cancelled = true;
     return true;
   } }));
   assert.deepEqual(await highlighter.highlight(document(value), token), []);
@@ -351,17 +387,17 @@ test("VS Code decoration ranges preserve emoji and CRLF host positions", async (
   const sourceText = "# 😀\r\nfrom graphql_desk import gql\r\nq=gql('query { user { name } }')";
   const value = bundle(sourceText);
   const source = document(value);
-  const published = [];
+  const published: FixtureRange[] = [];
   const vscode = {
-    ThemeColor: class { constructor(id) { this.id = id; } },
-    Range: class { constructor(start, end) { this.start = start; this.end = end; } },
+    ThemeColor: FixtureThemeColor,
+    Range: FixtureRange,
     window: { createTextEditorDecorationType() { return { dispose() {} }; } },
   };
   const document_ = { languageId: "python", uri: { toString: () => source.uri }, version: source.version,
-    getText: () => sourceText, positionAt: offset => positionAt(sourceText, offset) };
-  const editor = { document: document_, setDecorations(_decoration, ranges) { published.push(...ranges); } };
-  const highlighting = registerHighlighting(vscode, options(value));
-  await highlighting.refresh(editor);
+    getText: () => sourceText, positionAt: (offset: number) => positionAt(sourceText, offset) };
+  const editor = { document: document_, setDecorations(_decoration: unknown, ranges: FixtureRange[]) { published.push(...ranges); } };
+  const highlighting = registerHighlighting(vscode as unknown as HighlightingHost, options(value));
+  await highlighting.refresh(editor as unknown as HighlightingEditor);
   const start = sourceText.indexOf("query");
   const expectedStart = positionAt(sourceText, start);
   const range = published.find(item => item.start.line === expectedStart.line && item.start.character === expectedStart.character);
@@ -374,22 +410,23 @@ test("VS Code decoration ranges preserve emoji and CRLF host positions", async (
 test("VS Code decorations stay read-only and disposal prevents late publication", async () => {
   const value = bundle("from graphql_desk import gql\nq=gql('{user{name}}')");
   const source = document(value);
-  let release;
+  let release: (() => void) | undefined;
   let disposed = 0;
-  const publications = [];
+  const publications: unknown[][] = [];
   const vscode = {
-    ThemeColor: class { constructor(id) { this.id = id; } },
-    Range: class { constructor(start, end) { this.start = start; this.end = end; } },
-    window: { createTextEditorDecorationType(style) { return { style, dispose() { disposed += 1; } }; } },
+    ThemeColor: FixtureThemeColor,
+    Range: FixtureRange,
+    window: { createTextEditorDecorationType(style: DecorationStyle) { return { style, dispose() { disposed += 1; } }; } },
   };
   const document_ = { languageId: "python", uri: { toString: () => source.uri }, version: source.version,
-    getText: () => source.text, positionAt: (offset) => positionAt(source.text, offset) };
-  const editor = { document: document_, setDecorations(...args) { publications.push(args); } };
-  const highlighting = registerHighlighting(vscode, options(value, { analyze: async () => {
-    await new Promise((resolve) => { release = resolve; }); return value;
+    getText: () => source.text, positionAt: (offset: number) => positionAt(source.text, offset) };
+  const editor = { document: document_, setDecorations(...args: unknown[]) { publications.push(args); } };
+  const highlighting = registerHighlighting(vscode as unknown as HighlightingHost, options(value, { analyze: async () => {
+    await new Promise<void>((resolve) => { release = resolve; }); return value;
   } }));
-  const pending = highlighting.refresh(editor);
+  const pending = highlighting.refresh(editor as unknown as HighlightingEditor);
   highlighting.dispose();
+  assert.ok(release);
   release();
   await pending;
   assert.equal(publications.length, 0);

@@ -1,21 +1,20 @@
-"use strict";
-
-const assert = require("node:assert/strict");
-const fs = require("node:fs/promises");
-const path = require("node:path");
-const { execFileSync, spawnSync } = require("node:child_process");
-const vscode = require("vscode");
+import assert = require("node:assert/strict");
+import fs = require("node:fs/promises");
+import path = require("node:path");
+import { execFileSync, spawnSync } from "node:child_process";
+import vscode = require("vscode");
+import { requiredEnv } from "./recoveryHost.cjs";
 
 const config = '[tool.graphql-desk]\nschema="schema.graphql"\nschema_output="graphql_desk_generated/default.pyi"\n';
 const source = 'raise RuntimeError("Discovery must never execute project Python")\n';
 
-async function run() {
-  const workspace = process.env.GRAPHQL_DESK_TEST_WORKSPACE;
-  const resultPath = process.env.GRAPHQL_DESK_RESULT_PATH;
-  const python = process.env.GRAPHQL_DESK_PYTHON;
-  for (const value of [workspace, resultPath, python]) assert.ok(value && path.isAbsolute(value));
+export async function run() {
+  const workspace = requiredEnv("GRAPHQL_DESK_TEST_WORKSPACE");
+  const resultPath = requiredEnv("GRAPHQL_DESK_RESULT_PATH");
+  const python = requiredEnv("GRAPHQL_DESK_PYTHON");
+  for (const value of [workspace, resultPath, python]) assert.ok(path.isAbsolute(value));
   const root = vscode.Uri.file(workspace);
-  const write = async (name, text) => {
+  const write = async (name: string, text: string) => {
     const target = path.join(workspace, name);
     await fs.mkdir(path.dirname(target), { recursive: true });
     await fs.writeFile(target, text, { encoding: "utf8", flag: "wx" });
@@ -28,21 +27,31 @@ async function run() {
   await write(".gitignore", "git_ignored/\n");
   await write(".ignore", "ignore_ignored/\n");
   for (const name of names) await write(name, source);
-  execFileSync("git", ["-c", "init.templateDir=", "-c", "core.hooksPath=", "init", "--quiet", workspace], { windowsHide: true });
-  assert.equal(execFileSync("git", ["-C", workspace, "ls-files", "--others", "--exclude-standard", "untracked.py"], { encoding: "utf8", windowsHide: true }).trim(), "untracked.py");
+  const emptyTemplate = path.join(workspace, ".empty-git-template");
+  await fs.mkdir(emptyTemplate);
+  // Keep inherited repository paths and incomplete Git overrides out of this fixture.
+  const localSelectors = new Set(["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]);
+  const gitEnv = Object.fromEntries(Object.entries(process.env)
+    .filter(([name]) => !localSelectors.has(name.toUpperCase())));
+  const fixtureGit = (args: string[]) => execFileSync("git", args, {
+    encoding: "utf8", windowsHide: true, env: gitEnv,
+  });
+  fixtureGit(["-c", `core.hooksPath=${emptyTemplate}`, "init", "--quiet", `--template=${emptyTemplate}`, workspace]);
+  assert.equal(fixtureGit(["-C", workspace, "ls-files", "--others", "--exclude-standard", "untracked.py"]).trim(), "untracked.py");
   for (const [section, key, value] of [
     ["files", "exclude", { "**/file_excluded/**": true }],
     ["search", "exclude", { "**/search_excluded/**": true }],
     ["files", "watcherExclude", { "**/watcher_excluded/**": true }],
     ["search", "useIgnoreFiles", true],
     ["search", "experimental.useIgnoreFilesInFindFiles", true],
-  ]) await vscode.workspace.getConfiguration(section, root).update(key, value, vscode.ConfigurationTarget.Workspace);
+  ] as const) await vscode.workspace.getConfiguration(section, root).update(key, value, vscode.ConfigurationTarget.Workspace);
   const pattern = new vscode.RelativePattern(root, "**/*.py");
-  const relative = (uri) => path.relative(workspace, uri.fsPath).split(path.sep).join("/");
-  const find = async (exclude) => (await vscode.workspace.findFiles(pattern, exclude)).map(relative).sort();
+  const relative = (uri: vscode.Uri) => path.relative(workspace, uri.fsPath).split(path.sep).join("/");
+  const find = async (exclude: vscode.GlobPattern | null | undefined) => (await vscode.workspace.findFiles(pattern, exclude)).map(relative).sort();
   const found = await find(null);
   for (const name of names) assert.ok(found.includes(name), `null exclusions must retain ${name}`);
-  let defaults;
+  let defaults: string[] = [];
   for (let attempt = 0; attempt < 20; attempt += 1) {
     defaults = await find(undefined);
     if (!["file_excluded/query.py", "git_ignored/query.py", "ignore_ignored/query.py"].some(name => defaults.includes(name))) break;
@@ -51,7 +60,7 @@ async function run() {
   for (const name of ["file_excluded/query.py", "git_ignored/query.py", "ignore_ignored/query.py"]) assert.ok(!defaults.includes(name), `default finder excludes ${name}`);
   assert.ok(defaults.includes("search_excluded/query.py"), "search.exclude is not the default findFiles filter");
 
-  const events = [];
+  const events: string[] = [];
   const watcher = vscode.workspace.createFileSystemWatcher(pattern);
   const subscription = watcher.onDidCreate(uri => events.push(relative(uri)));
   try {
@@ -74,14 +83,15 @@ async function run() {
   await write("symlink_project/schema.graphql", "type Query { value: String }\n");
   await write("symlink_project/src/inside.py", source);
   await write("symlink_project/outside/query.py", source);
-  let symlink = { supported: false };
+  let symlink: { supported: boolean; skipReason?: string } = { supported: false };
   try {
     await fs.symlink(path.join(workspace, "symlink_project/src/inside.py"), path.join(workspace, "symlink_project/src/alias_inside.py"), "file");
     await fs.symlink(path.join(workspace, "symlink_project/outside/query.py"), path.join(workspace, "symlink_project/src/alias_escape.py"), "file");
     symlink = { supported: true };
   } catch (error) {
-    if (!["EPERM", "EACCES", "ENOTSUP", "ENOSYS"].includes(error.code)) throw error;
-    symlink.skipReason = error.code;
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (!code || !["EPERM", "EACCES", "ENOTSUP", "ENOSYS"].includes(code)) throw error;
+    symlink.skipReason = code;
   }
   const program = `import json,sys
 from pathlib import Path
@@ -126,5 +136,3 @@ print(json.dumps(result,ensure_ascii=False))`;
     unsaved: { callerKnownAssociation: true, finderReturned: false, explicitlyAdded: true, remainsDirty: true, diskAbsent: true },
     core, sourceFilesUnchanged: true }, null, 2), { encoding: "utf8", flag: "wx" });
 }
-
-module.exports = { run };

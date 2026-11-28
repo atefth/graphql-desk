@@ -1,8 +1,6 @@
-"use strict";
-
-const fs = require("node:fs");
-const path = require("node:path");
-const { downloadAndUnzipVSCode } = require("@vscode/test-electron");
+import fs = require("node:fs");
+import path = require("node:path");
+import { downloadAndUnzipVSCode } from "@vscode/test-electron";
 
 const editor = fs.realpathSync(path.resolve(__dirname, ".."));
 const cache = path.join(editor, ".cache");
