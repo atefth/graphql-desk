@@ -197,6 +197,17 @@ if TYPE_CHECKING:
                 "generated/_documents/beta/d0_ast.pyi",
             },
         )
+        self.assertFalse(any(path.endswith("_ast.py") for path in files))
+        saved = generate_project_factory_artifacts(
+            config, contexts, index, modules=modules, project_id="p"
+        )
+        saved_paths = {item.relative_path for item in saved.files}
+        saved_ast_stubs = {path for path in saved_paths if path.endswith("_ast.pyi")}
+        self.assertEqual(len(saved_ast_stubs), len(index.documents))
+        self.assertEqual(
+            {path for path in saved_paths if path.endswith("_ast.py")},
+            {path.removesuffix("i") for path in saved_ast_stubs},
+        )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.write(root, artifacts, modules)
@@ -207,8 +218,18 @@ if TYPE_CHECKING:
                     " assert_type(a[0].name.value, Literal['A'])\n"
                     " assert_type(b[0].name.value, Literal['B'])\n"
                     " assert_type(a[1].name.value, Literal['Fields'])\n"
+                    "assert alpha_query.ast.definitions[0].name.value == 'A'\n"
+                    "assert beta_query.ast.definitions[1].name.value == 'Fields'\n"
                 )
             self.check(root)
+            runtime = subprocess.run(
+                [sys.executable, "-B", "main.py"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(runtime.returncode, 0, runtime.stdout + runtime.stderr)
 
     def test_schema_alias_named_like_an_owner_keeps_its_local_definition(self) -> None:
         config, contexts, modules, index = self.multi_schema()
