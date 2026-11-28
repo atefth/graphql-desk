@@ -1,6 +1,6 @@
 # Editor discovery host probe
 
-`editor/test/discovery.host.cjs` is an isolated measurement suite, not production
+`editor/test/discovery.host.cts` is an isolated measurement suite, not production
 activation or an analysis adapter. The host runner supplies a fresh disposable
 workspace, result path and absolute trusted Python interpreter. Run each pinned
 host with `npm run test:host -- 1.141.0 discovery` and

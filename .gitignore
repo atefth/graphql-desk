@@ -19,4 +19,8 @@ editor/test/recoveryHost.cjs
 editor/test/restartRecovery.host.cjs
 editor/test/malformedRecovery.host.cjs
 editor/test/workspaceRemoval.host.cjs
+editor/test/discovery.host.cjs
+editor/test/featureFixtures.cjs
+editor/test/crashDuringGeneration.cjs
+editor/test/projectConfigDriver/extension.cjs
 tests/host-temp/
