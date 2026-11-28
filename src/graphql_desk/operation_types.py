@@ -932,7 +932,9 @@ def _render_operation_types(
         [(root, node) for node in root_nodes],
         f"{name}Result",
     )
-    if fragment_keys is not None:
+    # Standalone renderers expose every payload. Packed editor companions use
+    # each fragment's declaration from its owning source.
+    if fragment_keys is not None and _companion_headers is None:
         for fragment_name, definition in sorted(fragments.items()):
             if fragment_name == selected_fragment:
                 continue
