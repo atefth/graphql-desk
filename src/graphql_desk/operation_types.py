@@ -148,6 +148,7 @@ def _render_operation_types(
     selected_fragment: str | None = None,
     reader_branches: list[FragmentReaderBranch] | None = None,
     fixture_input: bool = False,
+    _shared_schema: bool = False,
 ) -> str:
     """Render validated operation declarations, rejecting unsupported semantics.
 
@@ -161,7 +162,11 @@ def _render_operation_types(
         or unicodedata.normalize("NFKC", name) != name
     ):
         raise ValueError(f"Unsafe Python operation name: {name!r}")
-    output = render_schema_types(schema, scalars=scalars, enums=enums)
+    output = (
+        "from . import *\n"
+        if _shared_schema
+        else render_schema_types(schema, scalars=scalars, enums=enums)
+    )
     inputs, outputs, _ = mapped_type_declarations(schema, scalars, enums)
     for type_name, type_ in sorted(schema.type_map.items()):
         if (
@@ -895,6 +900,7 @@ def render_indexed_operation_types(
     disable_masking: bool = False,
     fragment_index: FragmentIndex | None = None,
     fixture_input: bool = False,
+    _shared_schema: bool = False,
     unmasked_fragments: frozenset[str] = frozenset(),
 ) -> str:
     """Render trusted index facts with their selected operation and context.
@@ -930,6 +936,7 @@ def render_indexed_operation_types(
         fragment_keys=keys,
         unmasked_fragments=unmasked_fragments,
         fixture_input=fixture_input,
+        _shared_schema=_shared_schema,
     )
 
 
@@ -987,6 +994,7 @@ def render_indexed_fragment_reader_types(
     disable_masking: bool = False,
     fragment_index: FragmentIndex | None = None,
     fixture_input: bool = False,
+    _shared_schema: bool = False,
 ) -> FragmentReaderTypes:
     """Render mutable fragment results and readonly reader input projections."""
     keys = _indexed_fragment_keys(context, document, fragment_index, disable_masking)
@@ -1015,6 +1023,7 @@ def render_indexed_fragment_reader_types(
         selected_fragment=primary.name,
         reader_branches=branches,
         fixture_input=fixture_input,
+        _shared_schema=_shared_schema,
     )
     return FragmentReaderTypes(
         text, name + "ResultInput", name + "Result", tuple(branches)

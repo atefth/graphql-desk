@@ -149,6 +149,74 @@ if TYPE_CHECKING:
         self.assertIn("generated/sources/first/shared.pyi", paths)
         self.assertIn("generated/sources/second/shared.pyi", paths)
 
+    def test_schema_alias_named_like_an_owner_keeps_its_local_definition(self) -> None:
+        config, contexts, modules, index = self.multi_schema()
+        alpha, beta = contexts
+        alpha = replace(
+            alpha, schema=extend_schema(alpha.schema, parse("enum d0 { VALUE }"))
+        )
+        artifacts = generate_project_factory_artifacts(
+            config, (alpha, beta), index, modules=modules, project_id="p"
+        )
+        self.assertEqual(artifacts.diagnostics, ())
+        files = {f.relative_path: f.text for f in artifacts.files}
+        self.assertIn("d0 = Literal", files["generated/_documents/alpha/d1.py"])
+        self.assertIn("from . import *", files["generated/_documents/beta/d1.py"])
+
+    def test_documents_share_private_schema_input_and_enum_declarations(self) -> None:
+        context = SchemaContext(
+            "main",
+            build_schema(
+                "enum _Mode { ON OFF } input _Filter { mode: _Mode! } "
+                "type Query { search(filter: _Filter!): _Mode! }"
+            ),
+            "v1",
+        )
+        source = """from typing import TYPE_CHECKING, Literal
+from typing_extensions import assert_type
+from generated.main import graphql
+from generated.sources.main import FirstResult, FirstVariables, SecondResult
+first = graphql('query A($f: _Filter!) { search(filter: $f) }')
+second = graphql('query B { __schema { types { kind } } }')
+if TYPE_CHECKING:
+ def check(v: FirstVariables, r: FirstResult, introspection: SecondResult) -> None:
+  assert_type(v['f']['mode'], Literal['OFF', 'ON'])
+  assert_type(r['search'], Literal['OFF', 'ON'])
+  assert_type(introspection['__schema']['types'][0]['kind'], str)
+"""
+        module = ModuleSnapshot("p", "main", "file:///main.py", 1, source)
+        resolved = resolve_project(
+            (module,),
+            bindings=(
+                ProjectBindings(
+                    "p",
+                    ("main",),
+                    factories=(FactoryBinding("generated.main", "graphql", "main"),),
+                ),
+            ),
+        )
+        artifacts = generate_factory_artifacts(
+            context,
+            index_fragments(resolved, schemas={("p", "main"): context}),
+            modules=(module,),
+            project_id="p",
+            generated_package="generated",
+            enums=(("__TypeKind", "builtins.str"),),
+        )
+        self.assertEqual(artifacts.diagnostics, ())
+        files = {f.relative_path: f.text for f in artifacts.files}
+        for suffix in ("py", "pyi"):
+            base = "generated/_documents/main"
+            self.assertIn("_Filter = TypedDict", files[f"{base}/__init__.{suffix}"])
+            for number in (0, 1):
+                owner = files[f"{base}/d{number}.{suffix}"]
+                self.assertNotIn("_Filter = TypedDict", owner)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write(root, artifacts, (module,))
+            self.check(root)
+            subprocess.run([sys.executable, "main.py"], cwd=root, check=True)
+
     def test_oversized_editor_factory_keeps_exact_source_and_fragment_types(
         self,
     ) -> None:
@@ -179,6 +247,20 @@ if TYPE_CHECKING:
             config, contexts, index, modules=modules, project_id="p"
         )
         before = {item.relative_path: item.text for item in saved.files}
+        shared_path = "generated/_documents/alpha/__init__.pyi"
+        tight = generate_project_factory_artifacts(
+            config,
+            contexts,
+            index,
+            modules=modules,
+            project_id="p",
+            editor_stub_bytes=len(before[shared_path].encode()) - 1,
+        )
+        tight_files = {item.relative_path: item.text for item in tight.files}
+        self.assertEqual(tight_files[shared_path], "")
+        self.assertIn(
+            "Filter = TypedDict", tight_files["generated/_documents/alpha/d0.pyi"]
+        )
         budget = len(before["generated/alpha.pyi"].encode()) - 1
         self.assertEqual(
             generate_project_factory_artifacts(
@@ -784,6 +866,13 @@ BadResult() # error
         )
         self.assertTrue(result.files)
         self.assertTrue(result.diagnostics)
+        initializers = {item.relative_path: item.text for item in result.files}
+        self.assertNotIn(
+            "TokenInput", initializers["generated/_documents/alpha/__init__.py"]
+        )
+        self.assertIn(
+            "TokenInput", initializers["generated/_documents/beta/__init__.py"]
+        )
         permuted = generate_project_factory_artifacts(
             replace(config, schemas=tuple(reversed(config.schemas))),
             tuple(reversed(contexts)),
