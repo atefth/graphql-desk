@@ -436,6 +436,8 @@ test("standalone discovery honors the deepest workspace without losing external 
   const { root, vscode, main, document, candidates } = await setup(t);
   const nested = path.join(root, "nested");
   await fs.mkdir(nested);
+  const resolvedNested = fsSync.realpathSync.native(nested);
+  const nestedWorkspace = process.platform === "win32" ? resolvedNested.toLowerCase() : resolvedNested;
   vscode.workspace.workspaceFolders.push({ uri: Uri.file(nested) });
   candidates([]);
   const aliasTarget = path.join(root, "notes.txt");
@@ -445,9 +447,11 @@ test("standalone discovery honors the deepest workspace without losing external 
   const alias = document("notes.graphql");
   const externalSchema = document("nested/schema.graphql", "type Query { field: Int }");
   const child = document("nested/viewer.graphql", "{ field }");
+  await fs.writeFile(externalSchema.uri.fsPath, externalSchema.text);
+  await fs.writeFile(child.uri.fsPath, child.text);
   const messages: WorkerMessage[] = [];
   const controller = createAnalysisController(vscode, { workerFactory: ({ workspace }) => {
-    const isChild = workspace.toLowerCase() === nested.toLowerCase();
+    const isChild = workspace === nestedWorkspace;
     return { async request(message) {
       messages.push(message);
       if (message.op === "prepare") return {
@@ -465,8 +469,7 @@ test("standalone discovery honors the deepest workspace without losing external 
   assert.ok(await controller.analyze({ uri: child.uri.toString() }));
   const [outer, inner] = messages.filter(message => message.op === "prepare");
   assert.deepEqual(outer.standalone_candidate_ids, []);
-  const nestedRoot = await fs.realpath(nested);
-  assert.deepEqual(outer.standalone_excluded_roots, [process.platform === "win32" ? nestedRoot.toLowerCase() : nestedRoot]);
+  assert.deepEqual(outer.standalone_excluded_roots, [nestedWorkspace]);
   assert.equal(path.extname(outer.documents.find(item => item.id === alias.uri.toString())!.path), ".txt");
   assert.ok(outer.documents.some(item => item.id === externalSchema.uri.toString()));
   assert.deepEqual(messages.find(message => message.op === "analyze")?.schema_buffers.map(buffer => buffer.text), [externalSchema.text]);
