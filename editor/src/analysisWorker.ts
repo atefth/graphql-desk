@@ -204,7 +204,19 @@ function validReply(reply: unknown, request: WorkerRequest) {
     const extended = Object.hasOwn(request, "remote_revisions");
     const expected = ["ok", "id", "local_schemas", "remote_schemas", "required_buffers", "configuration_diagnostics"];
     if (extended) expected.push("project_preferences", "remote_revisions");
+    const hasStandalone = Object.hasOwn(reply, "local_documents");
+    if (hasStandalone) expected.push("local_documents");
     const names = (value: unknown) => Array.isArray(value) && value.every(string) && new Set(value).size === value.length;
+    const localDocument = (value: unknown) => {
+      if (!keys(value, ["project", "schema_name", "path", "canonical_path"]) || !string(value.project) ||
+          !string(value.schema_name) || !string(value.path) || !string(value.canonical_path)) return false;
+      const insideWorkspace = (filename: string) => {
+        const relative = path.relative(request.workspace, filename);
+        return path.isAbsolute(filename) && path.extname(filename).toLowerCase() === ".graphql" &&
+          !!relative && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+      };
+      return insideWorkspace(value.path) && insideWorkspace(value.canonical_path);
+    };
     const position = (value: unknown): value is { line: number; character: number } => keys(value, ["line", "character"]) && Number.isSafeInteger(value.line) && value.line >= 0 &&
       Number.isSafeInteger(value.character) && value.character >= 0;
     const configurationDiagnostic = (value: unknown) => keys(value, ["uri", "version", "code", "message", "range"]) &&
@@ -214,6 +226,7 @@ function validReply(reply: unknown, request: WorkerRequest) {
       (value.range.start.line < value.range.end.line || (value.range.start.line === value.range.end.line && value.range.start.character <= value.range.end.character));
     return keys(reply, expected) && string(reply.id) && Array.isArray(reply.configuration_diagnostics) &&
       reply.configuration_diagnostics.every(configurationDiagnostic) &&
+      (!hasStandalone || (Array.isArray(reply.local_documents) && reply.local_documents.every(localDocument))) &&
       (!extended || (Array.isArray(reply.project_preferences) && reply.project_preferences.every(item =>
         keys(item, ["project", "client_directives"]) && string(item.project) && names(item.client_directives)) &&
         Array.isArray(reply.remote_revisions) && reply.remote_revisions.every(item =>

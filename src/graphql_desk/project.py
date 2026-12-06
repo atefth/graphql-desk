@@ -15,7 +15,14 @@ from .config import (
     parse_project_config,
     parse_project_settings,
 )
-from .source_graph import FactoryBinding, ProjectBindings, ResolvedCall
+from .fragments import IndexedDocument
+from .source_graph import (
+    DocumentIdentity,
+    FactoryBinding,
+    ProjectBindings,
+    ResolvedCall,
+    StandaloneOperationBinding,
+)
 
 _ConfigScope = Literal["project", "explicit_cli"]
 
@@ -209,7 +216,12 @@ def select_schema(
     raise ValueError("Unknown schema binding")
 
 
-def project_bindings(config: ProjectConfig, *, project_id: str) -> ProjectBindings:
+def project_bindings(
+    config: ProjectConfig,
+    *,
+    project_id: str,
+    standalone_documents: tuple[IndexedDocument, ...] = (),
+) -> ProjectBindings:
     """Describe configured constructors without importing generated modules.
 
     The caller supplies the same opaque identity used in ModuleSnapshot.project;
@@ -238,7 +250,43 @@ def project_bindings(config: ProjectConfig, *, project_id: str) -> ProjectBindin
                     fragment_composition=config.template_fragment_composition,
                 )
             )
-    return ProjectBindings(project_id, schemas, default, tuple(factories))
+    declared = {
+        (schema.name, path.as_uri())
+        for schema in config.schemas
+        for path in schema.documents
+    }
+    operations: list[StandaloneOperationBinding] = []
+    for document in standalone_documents:
+        call = document.call
+        definition = document.selected_operation
+        if (
+            call.source_format != "graphql"
+            or definition is None
+            or definition.name is None
+        ):
+            continue
+        if (
+            document.schema_identity != (project_id, call.schema_name)
+            or (call.schema_name, call.module.uri) not in declared
+            or definition.document != DocumentIdentity(call.module, call.range)
+        ):
+            raise ValueError(
+                "Standalone operation is not owned by its configured schema"
+            )
+        operations.append(
+            StandaloneOperationBinding(
+                f"{config.generated_package}.documents.{call.schema_name}",
+                f"operation_{definition.name}",
+                call,
+            )
+        )
+    return ProjectBindings(
+        project_id,
+        schemas,
+        default,
+        tuple(factories),
+        standalone_operations=tuple(operations),
+    )
 
 
 def schema_for_call(

@@ -127,6 +127,7 @@ def registered_document_validator(
     owners: Mapping[DocumentIdentity, IndexedDocument],
     modules: tuple[ModuleSnapshot, ...] | SourceMapBuilder,
     client_directives: tuple[str, ...],
+    include_deprecations: bool = False,
 ) -> RegisteredDocumentValidator:
     """Keep fragment originals for one build, using snapshots or their bound mapper."""
     source_map = (
@@ -157,7 +158,7 @@ def registered_document_validator(
             owners=owners,
             original_owner=original_owner,
             client_directives=client_directives,
-            include_deprecations=False,
+            include_deprecations=include_deprecations,
         )
 
     return RegisteredDocumentValidator(context, client_directives, validate)

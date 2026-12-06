@@ -33,6 +33,7 @@ from .source_graph import (
     GraphDiagnostic,
     ModuleSnapshot,
     ProjectSources,
+    ResolvedCall,
     resolve_project,
 )
 from .source_selection import (
@@ -40,6 +41,7 @@ from .source_selection import (
     project_python_candidates,
     select_project_sources,
 )
+from .standalone import read_standalone_sources
 
 
 def _warning(
@@ -129,11 +131,15 @@ def scan_project(
         )
         for source in files
     )
-    sources: ProjectSources = resolve_project(
-        modules, bindings=(project_bindings(project, project_id=project_id),)
-    )
     contexts: dict[tuple[str, str | None], SchemaContext] = {}
     by_name: dict[str, SchemaContext] = {}
+    document_modules: list[ModuleSnapshot] = []
+    document_calls: list[ResolvedCall] = []
+    document_diagnostics: list[GraphDiagnostic] = []
+    path_map = {
+        (project_id, source.module): _source_path(source, project, roots)
+        for source in files
+    }
     schema_environment = os.environ if environment is None else environment
     for schema_config in selected_schemas:
         loaded: GraphQLSchema = (
@@ -148,6 +154,34 @@ def scan_project(
         contexts[(project_id, schema_config.name)] = context
         if schema_config.name == "default":
             contexts[(project_id, None)] = context
+        if schema_config.documents:
+            snapshots, standalone = read_standalone_sources(
+                project, schema_config, project_id
+            )
+            document_modules.extend(snapshots)
+            document_calls.extend(standalone.calls)
+            document_diagnostics.extend(standalone.diagnostics)
+            for path in schema_config.documents:
+                relative = path.relative_to(project.root)
+                path_map[(project_id, f"graphql:{relative.as_posix()}")] = relative
+    standalone_documents = (
+        index_fragments(
+            ProjectSources(tuple(document_calls), ()), schemas=contexts
+        ).documents
+        if document_calls
+        else ()
+    )
+    sources = resolve_project(
+        modules,
+        bindings=(
+            project_bindings(
+                project,
+                project_id=project_id,
+                standalone_documents=standalone_documents,
+            ),
+        ),
+        collect_document_imports=bool(standalone_documents),
+    )
     calls = tuple(
         call
         for call in sources.calls
@@ -156,7 +190,8 @@ def scan_project(
     )
     selected_sources = replace(
         sources,
-        calls=calls,
+        calls=(*calls, *document_calls),
+        diagnostics=(*sources.diagnostics, *document_diagnostics),
         persisted=tuple(
             item
             for item in sources.persisted
@@ -165,18 +200,19 @@ def scan_project(
         ),
     )
     index = index_fragments(selected_sources, schemas=contexts)
-    path_map = {
-        (project_id, source.module): _source_path(source, project, roots)
-        for source in files
-    }
+    all_modules = (*modules, *document_modules)
     graph = build_scan_graph(
         selected_sources,
         index,
-        modules,
+        all_modules,
         paths=path_map,
         roots={project_id: project.root},
         source_roots={project_id: roots},
-        entrypoints={project_id: project.entrypoints},
+        entrypoints=(
+            {project_id: project.entrypoints}
+            if project.entrypoints is not None
+            else None
+        ),
     )
     warnings_by_key = {
         (
@@ -192,7 +228,8 @@ def scan_project(
     }
     diagnostics = tuple(warnings_by_key[key] for key in sorted(warnings_by_key))
     source_by_identity = {
-        (item.project, item.module, item.uri, item.version): item for item in modules
+        (item.project, item.module, item.uri, item.version): item
+        for item in all_modules
     }
     warnings = tuple(
         _warning(item, source_by_identity, path_map) for item in diagnostics

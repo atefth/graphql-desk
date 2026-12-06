@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from graphql import build_schema, extend_schema, parse
 
+from graphql_desk.cli import OutputGenerationError, generate_output
 from graphql_desk.config import ProjectConfig, ScalarMapping, parse_project_config
 from graphql_desk.factory_generation import (
     ConfigDependency,
@@ -3937,6 +3938,101 @@ if TYPE_CHECKING:
         invalid = self.generate((replace(modules[0], is_package=False), modules[1]))
         self.assertEqual(invalid.files, ())
         self.assertTrue(invalid.diagnostics)
+
+    def test_saved_standalone_named_documents_type_and_execute(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            config = root / "pyproject.toml"
+            config.write_text(
+                '[tool.graphql-desk]\nschema="schema.graphql"\n'
+                'schema_output="graphql_desk_generated/default.pyi"\n'
+                'documents=["query.graphql", "card.graphql"]\n',
+                encoding="utf-8",
+            )
+            schema = root / "schema.graphql"
+            schema.write_text(
+                "type Query { record(id: ID!): Record! }\n"
+                "type Record { id: ID! name: String! }\n",
+                encoding="utf-8",
+            )
+            query = root / "query.graphql"
+            original = b"query class($id: ID!) { record(id: $id) { id ...Card } }\r\n"
+            query.write_bytes(original)
+            (root / "card.graphql").write_text(
+                "fragment Card on Record { name }", encoding="utf-8"
+            )
+            (root / "python_call.py").write_text(
+                "from graphql_desk_generated.default import graphql\n"
+                'value = graphql("query Python { record(id: \\"x\\") { id } }")\n',
+                encoding="utf-8",
+            )
+            output = root / "graphql_desk_generated/default.pyi"
+            generate_output(config=config, output=output, silent=True)
+            generated = root / "graphql_desk_generated"
+            operation_stub = generated / "documents/default.pyi"
+            original_stub = operation_stub.read_bytes()
+            factory_stub = output.read_text(encoding="utf-8")
+            self.assertIn("query Python", factory_stub)
+            self.assertNotIn("query class", factory_stub)
+            fixture = root / "fixture.py"
+            fixture.write_text(
+                "from graphql_desk import TypedDocument, read_fragment\n"
+                "from graphql_desk_generated.documents.default import (\n"
+                "    Operation_classResult, Operation_classVariables,\n"
+                "    fragment_Card, operation_class,\n"
+                ")\n"
+                "def check(document: TypedDocument["
+                "Operation_classResult, Operation_classVariables]) -> None:\n"
+                "    assert document.operation_name == 'class'\n"
+                "check(operation_class)\n"
+                "variables = Operation_classVariables(id='x')\n"
+                "def check_result(result: Operation_classResult) -> None:\n"
+                "    record = result['record']\n"
+                "    assert record['id'] == 'x'\n"
+                "    card = read_fragment(fragment_Card, record)\n"
+                "    assert card['name'] == 'Ada' and id(card) == id(record)\n",
+                encoding="utf-8",
+            )
+            self.check(root)
+            runtime = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "from pathlib import Path\n"
+                    "from graphql import build_schema, execute_sync\n"
+                    "from fixture import check_result, operation_class, variables\n"
+                    "schema = build_schema(Path('schema.graphql').read_text())\n"
+                    "data = {'record': {'id':'x', 'name':'Ada'}}\n"
+                    "result = execute_sync(schema, operation_class.ast,"
+                    " root_value=data, variable_values=dict(variables))\n"
+                    "assert result.errors is None, result.errors\n"
+                    "check_result(result.data)\n",
+                ],
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(runtime.returncode, 0, runtime.stdout + runtime.stderr)
+            negative = root / "negative.py"
+            negative.write_text(
+                "from graphql_desk_generated.documents.default import "
+                "Operation_classResult, Operation_classVariables\n"
+                "variables = Operation_classVariables(id=99)\n"
+                "def unmasked(result: Operation_classResult) -> str:\n"
+                "    return result['record']['name']\n",
+                encoding="utf-8",
+            )
+            self.check(root, errors={"negative.py": {2, 4}})
+            self.assertEqual(query.read_bytes(), original)
+            query.write_bytes(original.replace(b"{ id ...Card }", b"{ missing }"))
+            with self.assertRaises(OutputGenerationError) as failure:
+                generate_output(config=config, output=output, silent=True)
+            self.assertTrue(
+                any(
+                    "query.graphql:1:" in text for text in failure.exception.diagnostics
+                )
+            )
+            self.assertEqual(operation_stub.read_bytes(), original_stub)
 
     def test_discovered_dynamic_source_blocks_artifact_publication(self) -> None:
         modules = (

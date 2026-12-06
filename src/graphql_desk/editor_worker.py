@@ -10,7 +10,7 @@ import re
 import sys
 import traceback
 from collections.abc import Iterator, MutableMapping, MutableSequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import BinaryIO, cast
 from uuid import uuid4
@@ -598,8 +598,14 @@ def _analysis_input_fingerprint(snapshot: EditorSnapshot) -> str:
                 ),
             }
         )
+    inputs: dict[str, object] = {"format": 1, "projects": projects}
+    if snapshot.standalone_documents:
+        inputs["standalone_documents"] = sorted(
+            (item.module.project, item.schema_name, item.module.uri, item.live_digest)
+            for item in snapshot.standalone_documents
+        )
     payload = json.dumps(
-        {"format": 1, "projects": projects},
+        inputs,
         sort_keys=True,
         ensure_ascii=True,
         separators=(",", ":"),
@@ -613,8 +619,14 @@ def _saved_source_fingerprint(snapshot: EditorSnapshot) -> str:
         (item.project, item.module, item.uri, item.is_package, item.source)
         for item in snapshot.saved_modules
     )
+    saved: dict[str, object] = {"format": 1, "sources": sources}
+    if snapshot.standalone_documents:
+        saved["standalone_documents"] = sorted(
+            (item.module.project, item.schema_name, item.module.uri, item.disk_digest)
+            for item in snapshot.standalone_documents
+        )
     payload = json.dumps(
-        {"format": 1, "sources": sources},
+        saved,
         ensure_ascii=True,
         separators=(",", ":"),
     )
@@ -650,8 +662,6 @@ def _provenance_identity(
 def _operation_provenance(
     records: tuple[object, ...], snapshots: dict[ModuleDependency, str]
 ) -> list[dict[str, object]]:
-    from dataclasses import asdict
-
     from .factory_generation import OperationProvenance
 
     points: dict[ModuleDependency, set[int]] = {}
@@ -727,6 +737,8 @@ class _Capture:
     managed_pyright_previous_stub_path: str | None = None
     managed_pyright_previous_stub_path_present: bool = False
     managed_pyright_previous_stub_path_known: bool = False
+    standalone_candidates: tuple[Path, ...] = ()
+    standalone_excluded_roots: tuple[Path, ...] = ()
 
     @property
     def fallback(self) -> dict[str, object] | None:
@@ -772,6 +784,39 @@ def _capture(item: dict[str, object]) -> _Capture:
     canonical_candidates = tuple(_canonical(path) for path in candidates)
     allowed = set(canonical_candidates)
     base = _canonical(workspace)
+    excluded_roots = tuple(
+        _path(value) for value in _array(item.get("standalone_excluded_roots", []))
+    )
+    if len(set(excluded_roots)) != len(excluded_roots) or any(
+        root == base
+        or not root.is_relative_to(base)
+        or _canonical(root) != root
+        or (root.exists() and not root.is_dir())
+        for root in excluded_roots
+    ):
+        raise ValueError("Invalid standalone workspace boundaries")
+    hints = tuple(
+        _string(value) for value in _array(item.get("standalone_candidate_ids", []))
+    )
+    # Other open documents can still supply explicitly configured schema buffers.
+    eligible_hints = {
+        doc.identity: doc.path
+        for doc in documents
+        if doc.identity.startswith("file://")
+        and doc.path.suffix.lower() == doc.canonical.suffix.lower() == ".graphql"
+        and doc.path.is_relative_to(workspace)
+        and doc.canonical.is_relative_to(base)
+        and not any(doc.canonical.is_relative_to(root) for root in excluded_roots)
+    }
+    if len(set(hints)) != len(hints) or not set(hints) <= eligible_hints.keys():
+        raise ValueError("Invalid standalone discovery candidates")
+    if not candidates and any(
+        doc.path == workspace / "pyproject.toml" for doc in documents
+    ):
+        config = _canonical(base / "pyproject.toml")
+        if not config.is_relative_to(base):
+            raise ValueError("Project configuration escapes its workspace")
+        allowed.add(config)
     if any(not path.parent.is_relative_to(base) for path in canonical_candidates):
         raise ValueError("Candidate escapes workspace")
     # Config ancestors can only authorize text for a non-source open document.
@@ -785,6 +830,14 @@ def _capture(item: dict[str, object]) -> _Capture:
                 if parent == base:
                     break
                 parent = parent.parent
+    allowed.update(
+        doc.canonical
+        for doc in documents
+        if doc.is_dirty
+        and doc.path.name == doc.canonical.name == "pyproject.toml"
+        and doc.path.is_relative_to(workspace)
+        and doc.canonical.is_relative_to(base)
+    )
     _check_buffers(buffers, documents)
     if any(_canonical(buffer.path) not in allowed for buffer in buffers):
         raise ValueError("Unrequested buffer text")
@@ -837,6 +890,8 @@ def _capture(item: dict[str, object]) -> _Capture:
         cast(str | None, previous_stub_path),
         previous_stub_path_present,
         previous_stub_path_known,
+        tuple(eligible_hints[identity] for identity in sorted(hints)),
+        tuple(sorted(excluded_roots)),
     )
 
 
@@ -1119,6 +1174,8 @@ class EditorWorker:
             "managed_pyright_stub_path",
             "managed_pyright_previous_stub_path",
             "managed_pyright_previous_stub_path_present",
+            "standalone_candidate_ids",
+            "standalone_excluded_roots",
         }
         if not keys <= set(raw) or not set(raw) <= allowed_keys:
             raise ValueError("Invalid object")
@@ -1141,6 +1198,8 @@ class EditorWorker:
                 editor_fallback=capture.fallback,
                 managed_pyright_config_path=capture.managed_pyright_config_path,
                 managed_pyright_stub_path=capture.managed_pyright_stub_path,
+                standalone_candidates=capture.standalone_candidates,
+                standalone_excluded_roots=capture.standalone_excluded_roots,
             )
             self._capture = capture
             self._preparation = preparation
@@ -1163,7 +1222,10 @@ class EditorWorker:
                 for key, schema in self._last_good.items()
                 if key in origins and schema.config_token == origins[key].config_token
             }
-            required = {path.canonical_path for path in preparation.local_schemas}
+            required = {
+                path.canonical_path
+                for path in (*preparation.local_schemas, *preparation.local_documents)
+            }
             reply: dict[str, object] = {
                 "ok": True,
                 "id": self._identity,
@@ -1190,6 +1252,16 @@ class EditorWorker:
                     if doc.canonical in required
                 ],
             }
+            if preparation.local_documents:
+                reply["local_documents"] = [
+                    {
+                        "project": path.project,
+                        "schema_name": path.schema_name,
+                        "path": str(path.path),
+                        "canonical_path": str(path.canonical_path),
+                    }
+                    for path in preparation.local_documents
+                ]
             if "remote_revisions" in item:
                 reply["project_preferences"] = [
                     {"project": project, "client_directives": list(directives)}
@@ -1236,7 +1308,13 @@ class EditorWorker:
             _buffer(buffer) for buffer in _array(item["schema_buffers"])
         )
         _check_buffers(schema_buffers, capture.documents)
-        required = {path.canonical_path for path in self._preparation.local_schemas}
+        required = {
+            path.canonical_path
+            for path in (
+                *self._preparation.local_schemas,
+                *self._preparation.local_documents,
+            )
+        }
         expected = {
             doc.canonical for doc in capture.documents if doc.canonical in required
         }
@@ -1267,6 +1345,8 @@ class EditorWorker:
                         managed_pyright_previous_stub_path=capture.managed_pyright_previous_stub_path,
                         managed_pyright_previous_stub_path_present=capture.managed_pyright_previous_stub_path_present,
                         managed_pyright_previous_stub_path_known=capture.managed_pyright_previous_stub_path_known,
+                        standalone_candidates=capture.standalone_candidates,
+                        standalone_excluded_roots=capture.standalone_excluded_roots,
                     )
                 )
 
@@ -1300,16 +1380,22 @@ class EditorWorker:
             testing_result_overloads: list[str] = []
             masking_overloads: list[str] = []
             facts = self._analysis
+            standalone_modules = tuple(
+                item.module for item in self._snapshot.standalone_documents
+            )
             snapshots = {
                 ModuleDependency(
                     module.project, module.module, module.uri, module.version
                 ): module.source
-                for module in facts.modules
+                for module in (*facts.modules, *standalone_modules)
             }
             for config in self._snapshot.project_configs:
                 project = config.path.as_uri()
                 project_modules = tuple(
                     module for module in facts.modules if module.project == project
+                )
+                project_standalone = tuple(
+                    module for module in standalone_modules if module.project == project
                 )
                 project_module_names = {module.module for module in project_modules}
                 mapping_modules = tuple(
@@ -1335,11 +1421,13 @@ class EditorWorker:
                         diagnostic
                         for diagnostic in facts.index.diagnostics
                         if diagnostic.module.project == project
+                        and not diagnostic.module.module.startswith("graphql:")
                     ),
                     tuple(
                         document
                         for document in facts.index.unavailable
                         if document.call.module.project == project
+                        and document.call.source_format == "python"
                     ),
                     tuple(
                         call
@@ -1360,7 +1448,11 @@ class EditorWorker:
                             for schema in config.schemas
                         ),
                         index,
-                        modules=(*project_modules, *mapping_modules),
+                        modules=(
+                            *project_modules,
+                            *project_standalone,
+                            *mapping_modules,
+                        ),
                         project_id=project,
                         editor_stub_bytes=MAX_EDITOR_STUB_BYTES,
                         editor_ast_module_bytes=MAX_EDITOR_STUB_BYTES,
@@ -1570,6 +1662,8 @@ class EditorWorker:
             remote_schemas=remote_schemas,
             managed_pyright_config_path=capture.managed_pyright_config_path,
             managed_pyright_stub_path=capture.managed_pyright_stub_path,
+            standalone_candidates=capture.standalone_candidates,
+            standalone_excluded_roots=capture.standalone_excluded_roots,
         )
         request = snapshot.request
         analysis = analyze_editor_snapshot_details(
@@ -1577,6 +1671,7 @@ class EditorWorker:
             resolver=self._resolver,
             previous_fragments=self._previous_fragments,
             external_mapping_modules=snapshot.external_mapping_modules,
+            standalone_documents=snapshot.standalone_documents,
             colocated_fragment_checks={
                 config.path.as_uri(): config.check_colocated_fragments
                 for config in snapshot.project_configs
@@ -1599,6 +1694,11 @@ class EditorWorker:
         self._snapshot = self._previous = snapshot
         self._previous_fragments = analysis.fragment_reuse
         self._schema_buffers = schema_buffers
+        modules = cast(list[dict[str, object]], request["modules"])
+        for document in snapshot.standalone_documents:
+            serialized = asdict(document.module)
+            serialized.pop("source_format")
+            modules.append(serialized)
         return {
             "ok": True,
             "id": self._identity,
@@ -1670,6 +1770,8 @@ class EditorWorker:
                     editor_fallback=capture.fallback,
                     managed_pyright_config_path=capture.managed_pyright_config_path,
                     managed_pyright_stub_path=capture.managed_pyright_stub_path,
+                    standalone_candidates=capture.standalone_candidates,
+                    standalone_excluded_roots=capture.standalone_excluded_roots,
                 )
                 != self._preparation
             ):

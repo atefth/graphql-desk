@@ -91,7 +91,7 @@ tagged templates; `templateIsCallExpression=false` is rejected. The
 [canonical contract](../contracts/config-cli-and-lifecycle.md) give the complete
 validation and precedence rules.
 
-## Optional standalone documents in `check`
+## Optional standalone GraphQL documents
 
 Add exact, project-relative `.graphql` paths to `documents` under
 `[tool.graphql-desk]` for a single schema or under the corresponding
@@ -108,12 +108,40 @@ Listed documents are protected from explicit command outputs across schemas.
 
 `check` reports syntax errors, schema validation errors, and deprecations at the
 saved file's locations, with the same JSON, annotation, and warning policies as
-embedded documents. Fragments can be defined and used within a listed file.
+embedded documents. Spread fragments by name across the files declared for the
+same schema. Each fragment name must have one definition in that list. Unlisted
+files and documents assigned to another schema do not supply fragments. Named
+operations must also have unique names within each schema. Each saved operation
+is checked independently, including when a file contains several named operations.
+
 The limit is 8 MiB per document. A file that changes while being read is
-reported as unavailable.
-This optional workflow covers saved-file diagnostics. Editor integration,
-generated types, cross-file fragments, persisted operations, and scan are
-follow-up capabilities.
+reported as unavailable. Named operations and fragments also receive saved
+Python imports from `<generated_package>.documents.<schema>` after
+`generate-output --output` materializes the generated package. For example a
+GraphQL query named `GetUser` exports `operation_GetUser` with
+`Operation_GetUserResult` and `Operation_GetUserVariables` types. A named
+fragment `UserDetails` exports `fragment_UserDetails` for `read_fragment`.
+Anonymous operations can be checked but have no named Python import.
+
+Explicitly register a named standalone operation with the same schema's
+`graphql.persisted("id", operation_GetUser)` in Python. Declaring a document
+does not add it to a persisted manifest. GraphQL Desk derives the same manifest
+bytes and ID-only Python binding used for an embedded declaration.
+
+Keep source-bearing documents out of an omitted release wheel and import only the
+ID-only bindings in application code. The artifact checker verifies standalone
+GraphQL assets in the built wheel and allows schema-only SDL.
+
+In a trusted VS Code workspace, open a declared document for diagnostics,
+completion, hover, and navigation to schema fields and fragments. The editor
+uses the open buffer for live analysis. Saved Python files and generated
+packages stay intact during edits, and the managed Pylance types update as the
+named operation changes. Use fragment rename and extraction from embedded
+Python documents.
+
+The experimental `scan` report lists declared operations and fragments at
+their GraphQL file locations. Its graph links Python imports of generated
+named operations to the corresponding declared files.
 
 ## Remote schemas
 

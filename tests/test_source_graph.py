@@ -4,14 +4,18 @@ from dataclasses import FrozenInstanceError, replace
 from unittest.mock import patch
 
 import graphql_desk.source_graph as source_graph
-from graphql_desk.source import extract_calls
+from graphql_desk.source import Span, extract_calls
 from graphql_desk.source_graph import (
     DocumentIdentity,
     FactoryBinding,
     IncrementalResolver,
+    ModuleDependency,
     ModuleSnapshot,
     ProjectBindings,
     ProjectSources,
+    ResolvedCall,
+    StandaloneOperationBinding,
+    StringContribution,
     resolve_module_imports,
     resolve_parse_sources,
     resolve_project,
@@ -28,6 +32,88 @@ def module(
 
 
 class SourceGraphTests(unittest.TestCase):
+    def test_exact_standalone_import_facts_preserve_owner_under_resolution(
+        self,
+    ) -> None:
+        text = "query Read { title }"
+        owner = ModuleDependency(
+            "app", "graphql:read.graphql", "file:///read.graphql", 7
+        )
+        span = Span(12, 12 + len(text))
+        call = ResolvedCall(
+            owner,
+            span,
+            text,
+            (StringContribution(owner, span, text),),
+            (),
+            source_format="graphql",
+            schema_name="default",
+        )
+        bindings = ProjectBindings(
+            "app",
+            ("default",),
+            "default",
+            standalone_operations=(
+                StandaloneOperationBinding(
+                    "generated.documents.default", "operation_Read", call
+                ),
+            ),
+        )
+        prefix = (
+            "from graphql_desk import gql\nimport generated.documents.default as docs\n"
+        )
+        registration = 'saved = gql.persisted("id", docs.operation_Read)\n'
+        source = module("app", prefix + registration)
+        resolver = IncrementalResolver()
+        result = resolver.resolve(
+            (source,), bindings=(bindings,), collect_document_imports=True
+        )
+        (imported,) = result.document_imports
+        (persisted,) = result.persisted
+        self.assertEqual(imported.symbol, "docs.operation_Read")
+        self.assertEqual(imported.document, DocumentIdentity(owner, span))
+        self.assertEqual(persisted.document, imported.document)
+        self.assertEqual(result.calls, ())
+        self.assertEqual(result.diagnostics, ())
+
+        new_owner = replace(owner, version=8)
+        newer = replace(
+            bindings.standalone_operations[0],
+            call=replace(
+                call,
+                module=new_owner,
+                contributions=(StringContribution(new_owner, span, text),),
+            ),
+        )
+        changed = resolver.resolve(
+            (source,),
+            bindings=(replace(bindings, standalone_operations=(newer,)),),
+            collect_document_imports=True,
+        )
+        self.assertEqual(changed.persisted[0].document.module.version, 8)
+        cases = (
+            (
+                module(
+                    "app", prefix + "docs.operation_Read = object()\n" + registration
+                ),
+            ),
+            (module("app", prefix + "opaque(docs.operation_Read)\n" + registration),),
+            (source, module("generated", "", package=True)),
+            (module("app", prefix + registration, project="other"),),
+        )
+        for snapshots in cases:
+            with self.subTest(snapshots=snapshots):
+                guarded = resolver.resolve(
+                    snapshots,
+                    bindings=(bindings,),
+                    collect_document_imports=True,
+                )
+                self.assertEqual(guarded.persisted, ())
+                self.assertEqual(guarded.document_imports, ())
+                self.assertIn(
+                    "persisted-not-static", [item.code for item in guarded.diagnostics]
+                )
+
     def test_module_import_edges_cover_packages_relative_imports_and_cycles(
         self,
     ) -> None:

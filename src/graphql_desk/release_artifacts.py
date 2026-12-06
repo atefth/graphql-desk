@@ -8,6 +8,7 @@ import shutil
 import sys
 import tempfile
 import zipfile
+import zlib
 from collections.abc import Mapping, Sequence
 from email.parser import Parser
 from importlib.metadata import (
@@ -18,7 +19,13 @@ from importlib.metadata import (
 from pathlib import Path, PurePosixPath
 from typing import cast
 
-from graphql import GraphQLSchema
+from graphql import (
+    FragmentDefinitionNode,
+    GraphQLError,
+    GraphQLSchema,
+    OperationDefinitionNode,
+    parse,
+)
 
 from .config import ProjectConfig
 from .parse_generation import render_captured_parse_overlay
@@ -29,6 +36,8 @@ from .source_selection import SourceFile
 _OWNER = "graphql-desk-omitted-release"
 _MANIFEST = "manifest.json"
 _IMPORTS_BY_DISTRIBUTION = {"graphql-core": "graphql"}
+_GRAPHQL_ASSET_SUFFIXES = {".graphql", ".gql", ".sdl"}
+_MAX_GRAPHQL_ASSET_BYTES = 8 * 1024 * 1024
 _DOCUMENT = re.compile(
     r"(?i)\b(?:(?:query|mutation|subscription)(?:\s+[_A-Za-z][_0-9A-Za-z]*)?"
     r"|fragment\s+[_A-Za-z][_0-9A-Za-z]*)\b[\s\S]*?\{"
@@ -36,7 +45,10 @@ _DOCUMENT = re.compile(
 
 
 def validate_authoring_separation(
-    selected_files: tuple[SourceFile, ...], authoring_roots: tuple[Path, ...]
+    selected_files: tuple[SourceFile, ...],
+    authoring_roots: tuple[Path, ...],
+    *,
+    retained_documents: str | None = None,
 ) -> tuple[str, ...]:
     """Require dedicated static authoring modules and no opaque/importing app path."""
     authoring = {
@@ -88,6 +100,13 @@ def validate_authoring_separation(
                 and node.func.attr in {"import_module", "__import__", "eval", "exec"}
             ):
                 raise ValueError("Opaque dynamic imports prevent source omission")
+            if retained_documents is not None and any(
+                name == retained_documents or name.startswith(retained_documents + ".")
+                for name in imported
+            ):
+                raise ValueError(
+                    "Application modules import retained GraphQL documents"
+                )
             if any(
                 imported_name == module
                 or imported_name.startswith(module + ".")
@@ -359,7 +378,7 @@ def check_wheel(path: Path, manifest_path: Path) -> None:
     ):
         raise ValueError("Omitted release manifest is invalid")
     package = package_name.replace(".", "/") + "/"
-    authoring = set(modules)
+    authoring = {*modules, f"{package_name}.documents"}
     try:
         archive_context = zipfile.ZipFile(path)
     except (OSError, zipfile.BadZipFile):
@@ -437,13 +456,31 @@ def check_wheel(path: Path, manifest_path: Path) -> None:
                     declared,
                     check_imports=name in expected,
                 )
+            elif PurePosixPath(name).suffix.lower() in _GRAPHQL_ASSET_SUFFIXES:
+                _check_graphql_asset(archive, name)
 
 
 def _wheel_read(archive: zipfile.ZipFile, name: str) -> bytes:
     try:
         return archive.read(name)
-    except (KeyError, OSError, RuntimeError, zipfile.BadZipFile):
+    except (KeyError, OSError, RuntimeError, zipfile.BadZipFile, zlib.error):
         raise ValueError("Wheel is incomplete or corrupt") from None
+
+
+def _check_graphql_asset(archive: zipfile.ZipFile, name: str) -> None:
+    if archive.getinfo(name).file_size > _MAX_GRAPHQL_ASSET_BYTES:
+        raise ValueError("Wheel GraphQL asset exceeds the verification limit")
+    try:
+        document = parse(
+            _wheel_read(archive, name).decode("utf-8-sig"), no_location=True
+        )
+    except (GraphQLError, UnicodeError, RecursionError):
+        raise ValueError("Wheel contains an unverifiable GraphQL asset") from None
+    if any(
+        isinstance(node, (OperationDefinitionNode, FragmentDefinitionNode))
+        for node in document.definitions
+    ):
+        raise ValueError("Wheel contains retained GraphQL document source")
 
 
 def _check_python_bytes(

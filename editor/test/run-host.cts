@@ -189,7 +189,7 @@ async function main() {
   const version = process.argv[2];
   assert.ok(["1.141.0", "1.142.0"].includes(version), "Choose a pinned host version");
   const suite = process.argv[3] || "features";
-  assert.ok(["features", "renameProtocol", "discovery", "activation", "symbols", "ownedAnalysis", "factoryArtifacts", "typingMatrix", "mixedLists", "fragmentTyping", "factoryPrecision", "externalMappings", "parserOverlay", "malformedRecovery", "workspaceRemoval", "restartRecovery", "restartRecoveryChangedInputs", "lifecycle", "projectConfig", "projectConfigEnvironment", "projectConfigToml"].includes(suite), "Choose a known isolated suite");
+  assert.ok(["features", "standaloneDocuments", "renameProtocol", "discovery", "activation", "symbols", "ownedAnalysis", "factoryArtifacts", "typingMatrix", "mixedLists", "fragmentTyping", "factoryPrecision", "externalMappings", "parserOverlay", "malformedRecovery", "workspaceRemoval", "restartRecovery", "restartRecoveryChangedInputs", "lifecycle", "projectConfig", "projectConfigEnvironment", "projectConfigToml"].includes(suite), "Choose a known isolated suite");
   const factorySuite = ["factoryArtifacts", "typingMatrix", "mixedLists", "fragmentTyping", "factoryPrecision", "externalMappings", "parserOverlay", "malformedRecovery", "workspaceRemoval", "restartRecovery", "restartRecoveryChangedInputs", "lifecycle", "projectConfig", "projectConfigEnvironment", "projectConfigToml"].includes(suite);
   // Keep host fixtures under the project directory instead of the system temp folder.
   const temporaryRoot = path.resolve(__dirname, "../../.tmp/host");
@@ -241,12 +241,12 @@ async function runHost(version: string, suite: string, factorySuite: boolean, te
   await fs.writeFile(path.join(workspace, ".vscode", "settings.json"), JSON.stringify({
     "files.autoSave": "off",
     "python.defaultInterpreterPath": python,
-    "graphqlDesk.pythonPath": factorySuite ? python : "",
+    "graphqlDesk.pythonPath": factorySuite || suite === "standaloneDocuments" ? python : "",
     "python.experiments.enabled": false,
     "python.analysis.aiHoverSummaries": false,
     ...(suite === "ownedAnalysis" ? { "python.analysis.typeCheckingMode": "strict", "python.analysis.stubPath": stubRoot } : {}),
     ...(["projectConfig", "projectConfigEnvironment", "projectConfigToml"].includes(suite) ? { "python.analysis.stubPath": "python-custom-stubs" } : {}),
-    ...(factorySuite ? { "python.analysis.typeCheckingMode": "strict" } : {}),
+    ...(factorySuite || suite === "standaloneDocuments" ? { "python.analysis.typeCheckingMode": "strict" } : {}),
     ...(suite === "workspaceRemoval" ? { "python.analysis.stubPath": ".graphql-desk/live-typings" } : {}),
   }));
   if (suite === "projectConfig" || suite === "projectConfigEnvironment") await fs.writeFile(path.join(workspace, "pyrightconfig.json"), JSON.stringify({

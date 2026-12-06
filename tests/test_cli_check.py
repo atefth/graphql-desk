@@ -53,7 +53,7 @@ class CheckCLITests(unittest.TestCase):
         with self.config.open("a", encoding="utf-8") as config:
             config.write('documents = ["query.graphql", "fragment.graphql"]\n')
         (self.root / "fragment.graphql").write_text(
-            "fragment Title on Query { title }", encoding="utf-8"
+            "fragment SharedTitle on Query { title }", encoding="utf-8"
         )
         self.assertEqual(
             [item.file for item in check(config=self.config)], ["query.graphql"]
@@ -62,7 +62,84 @@ class CheckCLITests(unittest.TestCase):
             "query { ...Title } fragment Title on Query { title }", encoding="utf-8"
         )
         self.assertEqual(check(config=self.config), ())
+        query.write_text("query { ...SharedTitle }", encoding="utf-8")
+        self.assertEqual(check(config=self.config), ())
         self.assertFalse((self.root / "graphql_desk_generated").exists())
+
+    def test_declared_transitive_fragments_keep_their_own_locations(self) -> None:
+        with self.config.open("a", encoding="utf-8") as config:
+            config.write(
+                'documents = ["query.graphql", "outer.graphql", "inner.graphql"]\n'
+            )
+        (self.root / "query.graphql").write_text(
+            "query First { ...Outer }\nquery Second { title }\n", encoding="utf-8"
+        )
+        (self.root / "outer.graphql").write_text(
+            "fragment Outer on Query { ...Inner }", encoding="utf-8"
+        )
+        inner = self.root / "inner.graphql"
+        inner_source = "# 😀\r\nfragment Inner on Query {\r\n  missing\r\n}\r\n"
+        inner.write_bytes(inner_source.encode("utf-8-sig"))
+        (self.root / "unlisted.graphql").write_text(
+            "fragment Inner on Query { title }", encoding="utf-8"
+        )
+
+        (issue,) = check(config=self.config)
+        self.assertEqual(
+            (issue.file, issue.schema, issue.code, issue.line, issue.column),
+            ("inner.graphql", "default", "graphql-validation", 3, 3),
+        )
+        assert issue.range is not None
+        self.assertEqual(inner_source[issue.range.start : issue.range.end], "missing")
+        inner.write_bytes(inner_source.replace("missing", "title").encode("utf-8-sig"))
+        self.assertEqual(check(config=self.config), ())
+
+    def test_declared_conflicting_fragments_never_choose_one_owner(self) -> None:
+        with self.config.open("a", encoding="utf-8") as config:
+            config.write('documents = ["query.graphql", "a.graphql", "b.graphql"]\n')
+        (self.root / "query.graphql").write_text(
+            "query Q { ...Card }", encoding="utf-8"
+        )
+        (self.root / "a.graphql").write_text(
+            "fragment Card on Query { title }", encoding="utf-8"
+        )
+        (self.root / "b.graphql").write_text(
+            "fragment Card on Query { other: title }", encoding="utf-8"
+        )
+        result = check(config=self.config)
+        self.assertEqual(
+            [item.file for item in result], ["a.graphql", "b.graphql", "query.graphql"]
+        )
+        self.assertEqual([item.code for item in result], ["graphql-validation"] * 3)
+        self.assertIn("Ambiguous fragment 'Card'", result[-1].message)
+        self.assertEqual([item.column for item in result], [10, 10, 11])
+
+    def test_declared_duplicate_operation_names_report_both_saved_files(self) -> None:
+        with self.config.open("a", encoding="utf-8") as config:
+            config.write('documents = ["a.graphql", "b.graphql"]\n')
+        for name in ("a.graphql", "b.graphql"):
+            (self.root / name).write_text("query Read { title }", encoding="utf-8")
+        result = check(config=self.config)
+        self.assertEqual(
+            [(item.file, item.column, item.message) for item in result],
+            [
+                (name, 7, "There can be only one operation named 'Read'.")
+                for name in ("a.graphql", "b.graphql")
+            ],
+        )
+
+    def test_declared_cross_file_fragment_cycle_is_rejected(self) -> None:
+        with self.config.open("a", encoding="utf-8") as config:
+            config.write('documents = ["a.graphql", "b.graphql"]\n')
+        (self.root / "a.graphql").write_text(
+            "fragment A on Query { ...B }", encoding="utf-8"
+        )
+        (self.root / "b.graphql").write_text(
+            "fragment B on Query { ...A }", encoding="utf-8"
+        )
+        result = check(config=self.config)
+        (cycle,) = [item for item in result if item.code == "fragment-reference-cycle"]
+        self.assertEqual((cycle.file, cycle.line, cycle.column), ("b.graphql", 1, 23))
 
     def test_standalone_diagnostics_report_ranges_and_annotations(self) -> None:
         self.schema.write_text(
@@ -177,7 +254,7 @@ class CheckCLITests(unittest.TestCase):
         with self.config.open("a", encoding="utf-8") as config:
             config.write('documents = ["nested/query.graphql"]\n')
         with patch(
-            "graphql_desk.cli._read_standalone_document",
+            "graphql_desk.standalone._read_standalone_document",
             side_effect=AssertionError("foreign file"),
         ):
             diagnostics = check(config=self.config)
@@ -197,7 +274,7 @@ class CheckCLITests(unittest.TestCase):
         with self.config.open("a", encoding="utf-8") as config:
             config.write('documents = ["query.graphql", "other.graphql"]\n')
         with patch(
-            "graphql_desk.cli.parse",
+            "graphql_desk.standalone.parse",
             side_effect=(RecursionError("too deep"), parse(other)),
         ):
             diagnostics = check(config=self.config)
@@ -238,7 +315,8 @@ class CheckCLITests(unittest.TestCase):
         with (
             patch.object(Path, "open", replace_on_open),
             patch(
-                "graphql_desk.cli.parse", side_effect=AssertionError("redirected text")
+                "graphql_desk.standalone.parse",
+                side_effect=AssertionError("redirected text"),
             ),
         ):
             diagnostics = check(config=self.config)

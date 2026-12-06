@@ -32,8 +32,11 @@ type WorkerMessage = WorkerCall[0] & {
   environment: Record<string, string>;
   credential_revision: string;
   candidates: string[];
+  standalone_candidate_ids: string[];
+  standalone_excluded_roots: string[];
   documents: { path: string; id: string; version: number; is_dirty: boolean }[];
   buffers: { path: string; version: number; text: string; is_dirty: boolean }[];
+  schema_buffers: { path: string; version: number; text: string; is_dirty: boolean }[];
 };
 type WorkerReply = Record<string, unknown> & {
   status?: string;
@@ -100,8 +103,9 @@ type Doctor = NonNullable<Awaited<ReturnType<RealController["doctor"]>>> & {
 };
 type Quarantine = { ok: boolean };
 type Controller = Omit<RealController, "snapshot" | "analyze" | "artifacts" | "doctor" | "isCurrent" | "refresh" |
-  "editPyrightConfig" | "configFile" | "resetConfigWorkspace" | "quarantine" | "trackOwnedProjectConfigWrite"> & {
+  "editPyrightConfig" | "configFile" | "resetConfigWorkspace" | "quarantine" | "trackOwnedProjectConfigWrite" | "isDeclaredStandalone"> & {
   snapshot(document: FixtureDocument): ReturnType<RealController["snapshot"]>;
+  isDeclaredStandalone(uri: FixtureUri): boolean;
   analyze(snapshot: Parameters<RealController["analyze"]>[0], token?: FixtureCancellation): ReturnType<RealController["analyze"]>;
   artifacts(snapshot: Parameters<RealController["artifacts"]>[0], token?: FixtureCancellation, skip?: Parameters<RealController["artifacts"]>[2]): Promise<Artifacts | null>;
   doctor(snapshot: Parameters<RealController["doctor"]>[0]): Promise<Doctor | null>;
@@ -346,6 +350,132 @@ async function setup(t: test.TestContext, config = 'schema="schema.graphql"\n', 
   return { root, vscode, main, document, events, watchers, cleanup, interpreter: (value: string) => { selectedPython = value; },
     stubPath: (value: string) => { selectedStubPath = value; explicitlyConfiguredStubPath = true; }, candidates: (values: string[]) => { candidates = values.map(value => Uri.file(path.join(root, value))); } };
 }
+
+test("standalone analysis reads only declared GraphQL buffers, tracks edits, and respects trust", async t => {
+  const fixture = await setup(t);
+  const { root, vscode, document, events, watchers } = fixture;
+  const saved = "query Viewer { title }\n";
+  const imported = document("viewer.graphql", saved);
+  imported.languageId = "graphql";
+  const blocked = document("unlisted.graphql", "query Private { title }\n");
+  blocked.languageId = "graphql";
+  blocked.isDirty = true;
+  let blockedReads = 0;
+  blocked.getText = () => { blockedReads += 1; throw new Error("Unlisted buffer read"); };
+  await fs.writeFile(imported.uri.fsPath, saved);
+  fixture.candidates([]);
+  const config = document("pyproject.toml", '[tool.graphql-desk]\ndocuments=["viewer.graphql"]\nschema="schema.graphql"\n');
+  config.isDirty = true;
+  const nested = document("nested/pyproject.toml", "[tool.graphql-desk]\n");
+  nested.isDirty = true;
+  const unrelated = document("nested/preferences.toml", "[tool.private]\n");
+  unrelated.isDirty = true;
+  unrelated.getText = () => { throw new Error("Unrelated config read"); };
+  const messages: WorkerMessage[] = [];
+  const changes: (string | null | undefined)[] = [];
+  let forge = false;
+  const canonicalPath = await fs.realpath(imported.uri.fsPath);
+  const jsonPath = process.platform === "win32" ? canonicalPath.toLowerCase() : canonicalPath;
+  const controller = createAnalysisController(vscode, { changed: uri => changes.push(uri),
+    workerFactory: () => ({ request: async message => {
+      messages.push(message);
+      if (message.op === "prepare") return {
+        id: "capture", configuration_diagnostics: [], remote_schemas: [], remote_revisions: [], project_preferences: [],
+        local_schemas: [{ path: path.join(root, "schema.graphql") }],
+        local_documents: [{ project: "p", schema_name: "default", path: jsonPath, canonical_path: jsonPath }],
+        required_buffers: [forge ? blocked.uri.toString() : imported.uri.toString()],
+      };
+      return { request: { modules: [] }, unavailable_schemas: [] };
+    }, dispose() {}, invalidate() {} }),
+  });
+  t.after(() => controller.dispose());
+
+  assert.ok(await controller.analyze(controller.snapshot(imported)));
+  assert.equal(controller.isDeclaredStandalone(imported.uri), true);
+  assert.equal(controller.isDeclaredStandalone(blocked.uri), false);
+  assert.equal(controller.isDeclaredStandalone(Uri.file(path.join(root, "schema.graphql"))), false);
+  assert.ok(watchers.some(watcher => watcher.pattern.pattern === "viewer.graphql"));
+  const firstPrepare = messages.find(message => message.op === "prepare");
+  assert.deepEqual(firstPrepare?.candidates, []);
+  assert.deepEqual(firstPrepare?.standalone_candidate_ids, [blocked.uri.toString(), imported.uri.toString()]);
+  assert.deepEqual(new Set(firstPrepare?.buffers.map(buffer => buffer.text)), new Set([config.text, nested.text]));
+  const analyzed = () => messages.filter(message => message.op === "analyze").at(-1)?.schema_buffers;
+  assert.deepEqual(analyzed(), [{ path: jsonPath, version: 1, text: saved, is_dirty: false }]);
+
+  const requestCount = messages.length;
+  events.onDidChangeTextDocument.fire({ document: blocked, contentChanges: [{ rangeOffset: 0, rangeLength: 0 }] });
+  assert.deepEqual(changes, []);
+  assert.equal(await controller.analyze({ uri: blocked.uri.toString() }), null);
+  assert.equal(messages.length, requestCount);
+  const newlyOpened = document("newly-opened.graphql");
+  newlyOpened.getText = () => { throw new Error("New unlisted buffer read"); };
+  assert.equal(await controller.analyze({ uri: newlyOpened.uri.toString() }), null);
+  assert.ok(messages.slice(requestCount).some(message => message.op === "prepare" &&
+    message.standalone_candidate_ids.includes(newlyOpened.uri.toString())));
+  imported.text = "query Viewer { missing }\n";
+  imported.version = 2;
+  imported.isDirty = true;
+  events.onDidChangeTextDocument.fire({ document: imported, contentChanges: [{ rangeOffset: 15, rangeLength: 5 }] });
+  assert.deepEqual(changes, [imported.uri.toString()]);
+  assert.ok(await controller.analyze(controller.snapshot(imported)));
+  assert.deepEqual(analyzed(), [{ path: jsonPath, version: 2, text: imported.text, is_dirty: true }]);
+  assert.equal(await fs.readFile(imported.uri.fsPath, "utf8"), saved);
+
+  forge = true;
+  events.onDidChangeTextDocument.fire({ document: imported, contentChanges: [{ rangeOffset: 0, rangeLength: 0 }] });
+  assert.equal(await controller.analyze(controller.snapshot(imported)), null);
+  assert.equal(blockedReads, 0);
+  const trustedCount = messages.length;
+  vscode.workspace.isTrusted = false;
+  assert.equal(await controller.analyze(controller.snapshot(imported)), null);
+  assert.equal(controller.isDeclaredStandalone(imported.uri), false);
+  assert.equal(messages.length, trustedCount);
+});
+
+test("standalone discovery honors the deepest workspace without losing external schema buffers", async t => {
+  const { root, vscode, main, document, candidates } = await setup(t);
+  const nested = path.join(root, "nested");
+  await fs.mkdir(nested);
+  const resolvedNested = fsSync.realpathSync.native(nested);
+  const nestedWorkspace = process.platform === "win32" ? resolvedNested.toLowerCase() : resolvedNested;
+  vscode.workspace.workspaceFolders.push({ uri: Uri.file(nested) });
+  candidates([]);
+  const aliasTarget = path.join(root, "notes.txt");
+  await fs.mkdir(aliasTarget);
+  // A junction lets Windows exercise a retargeted suffix without privileged file symlinks.
+  await fs.symlink(aliasTarget, path.join(root, "notes.graphql"), process.platform === "win32" ? "junction" : "dir");
+  const alias = document("notes.graphql");
+  const externalSchema = document("nested/schema.graphql", "type Query { field: Int }");
+  const child = document("nested/viewer.graphql", "{ field }");
+  await fs.writeFile(externalSchema.uri.fsPath, externalSchema.text);
+  await fs.writeFile(child.uri.fsPath, child.text);
+  const messages: WorkerMessage[] = [];
+  const controller = createAnalysisController(vscode, { workerFactory: ({ workspace }) => {
+    const isChild = workspace === nestedWorkspace;
+    return { async request(message) {
+      messages.push(message);
+      if (message.op === "prepare") return {
+        id: "capture", configuration_diagnostics: [], remote_schemas: [], remote_revisions: [], project_preferences: [],
+        local_schemas: isChild ? [] : [{ path: externalSchema.uri.fsPath }],
+        local_documents: isChild ? [{ path: child.uri.fsPath, canonical_path: child.uri.fsPath }] : [],
+        required_buffers: isChild ? [] : [externalSchema.uri.toString()],
+      };
+      return { request: { modules: [] }, unavailable_schemas: [] };
+    }, dispose() {}, invalidate() {} };
+  } });
+  t.after(() => controller.dispose());
+
+  assert.ok(await controller.analyze(controller.snapshot(main)));
+  assert.ok(await controller.analyze({ uri: child.uri.toString() }));
+  const [outer, inner] = messages.filter(message => message.op === "prepare");
+  assert.deepEqual(outer.standalone_candidate_ids, []);
+  assert.deepEqual(outer.standalone_excluded_roots, [nestedWorkspace]);
+  assert.equal(path.extname(outer.documents.find(item => item.id === alias.uri.toString())!.path), ".txt");
+  assert.ok(outer.documents.some(item => item.id === externalSchema.uri.toString()));
+  assert.deepEqual(messages.find(message => message.op === "analyze")?.schema_buffers.map(buffer => buffer.text), [externalSchema.text]);
+  assert.deepEqual(inner.standalone_candidate_ids, [externalSchema.uri.toString(), child.uri.toString()]);
+  assert.deepEqual(inner.standalone_excluded_roots, []);
+});
 
 test("real worker captures unsaved source/config/schema, shares concurrent providers and maps associated untitled identities", async t => {
   const fixture = await setup(t);

@@ -93,6 +93,88 @@ class ScanCLITests(unittest.TestCase):
             json.loads(self.invoke(["scan", "--graph"])[1]),
         )
 
+    def test_declared_graphql_scan_uses_physical_locations(self) -> None:
+        queries = self.root / "queries"
+        queries.mkdir()
+        operation = queries / "users.graphql"
+        operation.write_bytes(
+            b"\xef\xbb\xbf# physical first line\r\n"
+            b"query Listed { users { ...ListedUser } }\r\n"
+        )
+        fragment = self.root / "name.graphql"
+        fragment.write_text("fragment ListedUser on User { name }\n", encoding="utf-8")
+        broken = self.root / "broken.graphql"
+        broken.write_text("query Broken {\n", encoding="utf-8")
+        (self.root / "unlisted.graphql").write_text(
+            "query Unlisted { users { id } }\n", encoding="utf-8"
+        )
+        with self.source.open("a", encoding="utf-8") as stream:
+            stream.write(
+                "from graphql_desk_generated.documents.default "
+                "import operation_Listed as listed\n"
+            )
+        (self.root / "pyproject.toml").write_text(
+            '[[tool.graphql-desk.schemas]]\nname="default"\n'
+            'schema="schema.graphql"\nschema_output="graphql_desk_generated/default.pyi"\n'
+            'documents=["queries/users.graphql", "name.graphql", "broken.graphql"]\n',
+            encoding="utf-8",
+        )
+        before = {path: path.read_bytes() for path in (operation, fragment, broken)}
+
+        with patch.object(Path, "cwd", return_value=self.root):
+            report = scan_project()
+
+        operations = {item["name"]: item for item in report.operations}
+        self.assertEqual(set(operations), {"Users", "Listed"})
+        listed = operations["Listed"]
+        listed_fragment = next(
+            item for item in report.fragments if item["name"] == "ListedUser"
+        )
+        self.assertEqual(
+            listed["loc"], {"file": "queries/users.graphql", "line": 2, "column": 1}
+        )
+        self.assertEqual(
+            listed_fragment["loc"], {"file": "name.graphql", "line": 1, "column": 1}
+        )
+        self.assertTrue(
+            any(
+                item["kind"] == "spreads"
+                and item["from"] == f"operation:{listed['id']}"
+                and item["to"] == f"fragment:{listed_fragment['id']}"
+                for item in report.graph["edges"]
+            )
+        )
+        self.assertIn(
+            ("module:app", "module:graphql:queries/users.graphql", "imports"),
+            {
+                (item["from"], item["to"], item["kind"])
+                for item in report.graph["edges"]
+            },
+        )
+        self.assertTrue(
+            any(
+                item["file"] == "broken.graphql" and item["code"] == "graphql-syntax"
+                for item in report.warnings
+            )
+        )
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+    def test_graphql_only_scan_reports_a_missing_declared_document(self) -> None:
+        self.source.unlink()
+        (self.root / "pyproject.toml").write_text(
+            '[tool.graphql-desk]\nschema="schema.graphql"\n'
+            'schema_output="graphql_desk_generated/default.pyi"\n'
+            'documents=["missing.graphql"]\n',
+            encoding="utf-8",
+        )
+        with patch.object(Path, "cwd", return_value=self.root):
+            report = scan_project()
+        self.assertEqual(report.operations, ())
+        self.assertEqual(
+            [(item["code"], item["file"]) for item in report.warnings],
+            [("document-unavailable", "missing.graphql")],
+        )
+
     def test_project_scan_resolves_imported_fragment_through_the_full_pipeline(
         self,
     ) -> None:
