@@ -1332,7 +1332,12 @@ test("VS Code registration supplements Python services and ignores old diagnosti
     WorkspaceEdit: class { changes: FixtureEdit[] = []; replace(...change: FixtureEdit) { this.changes.push(change); } },
     languages: {
       createDiagnosticCollection() { return { set(_uri: FixtureUri, diagnostics: FixtureDiagnostic[]) { publications.push(diagnostics); }, delete() {}, dispose() { disposed += 1; } }; },
-      registerCompletionItemProvider(selector: { language: string }[], provider: FixtureProviders["complete"]) { providers.complete = provider; assert.equal(selector[0].language, "python"); return handle(); },
+      registerCompletionItemProvider(selector: { language: string }[], provider: FixtureProviders["complete"]) {
+        providers.complete = provider;
+        assert.deepEqual(selector, [{ language: "python", scheme: "file" }, { language: "python", scheme: "untitled" },
+          { language: "graphql", scheme: "file", pattern: "**/*.graphql" }]);
+        return handle();
+      },
       registerHoverProvider(_selector: unknown, provider: FixtureProviders["hover"]) { providers.hover = provider; return handle(); },
       registerDefinitionProvider(_selector: unknown, provider: FixtureProviders["definition"]) { providers.definition = provider; return handle(); },
       registerReferenceProvider(_selector: unknown, provider: FixtureProviders["references"]) { providers.references = provider; return handle(); },
@@ -1412,7 +1417,7 @@ test("VS Code registration supplements Python services and ignores old diagnosti
   const extractValue = bundle("from graphql_desk import gql\nq=gql('query { user { id name } }')");
   const extractRegistered = registerLanguageFeatures(vscode, options(extractValue));
   const extractItem = extractValue.request.modules[0];
-  const extractDoc = { uri: { scheme: "file", toString: () => extractItem.uri }, version: extractItem.version,
+  const extractDoc = { uri: { scheme: "file", toString: () => extractItem.uri }, languageId: "python", version: extractItem.version,
     getText: () => extractItem.source, positionAt: (offset: number) => ({ offset }), offsetAt: (position: FixturePoint) => position.offset };
   const start = extractItem.source.indexOf("id name");
   const extraction = await providers.actions!.provideCodeActions(extractDoc,
@@ -1422,6 +1427,9 @@ test("VS Code registration supplements Python services and ignores old diagnosti
   assert.equal(extraction[0].command!.command, "graphqlDesk.extractFragment");
   assert.equal(extraction[0].command!.arguments[0].version, extractDoc.version);
   assert.equal(extraction[0].edit, undefined);
+  const standalone = { ...extractDoc, languageId: "graphql" };
+  assert.deepEqual(await providers.actions!.provideCodeActions(standalone,
+    { start: { offset: start }, end: { offset: start + 7 } }, { diagnostics: [] }), []);
   assert.deepEqual(await providers.actions!.provideCodeActions(extractDoc,
     { start: { offset: start }, end: { offset: start + 7 } },
     { diagnostics: [], only: { contains: kind => kind === vscode.CodeActionKind.QuickFix } }), []);

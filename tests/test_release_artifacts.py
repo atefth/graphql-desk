@@ -2,9 +2,12 @@
 
 import ast
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
+import zlib
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -187,6 +190,197 @@ class ReleaseArtifactTests(unittest.TestCase):
             )
         with self.assertRaisesRegex(ValueError, "unconditionally require GraphQL Desk"):
             check_wheel(conditional_wheel, destination / "manifest.json")
+
+    def test_standalone_persisted_projection_builds_and_checks_a_real_wheel(
+        self,
+    ) -> None:
+        queries = self.root / "queries"
+        queries.mkdir()
+        (queries / "operations.py").write_text(
+            "from graphql_desk_generated.default import graphql\n"
+            "from graphql_desk_generated.documents.default import operation_Read\n"
+            'saved = graphql.persisted("id-read", operation_Read)\n',
+            encoding="utf-8",
+        )
+        source = "query Read { ...Card }\nfragment Card on Query { title }\n"
+        (queries / "read.graphql").write_text(source, encoding="utf-8")
+        (self.root / "app.py").write_text(
+            "from graphql_desk_generated.persisted.default import saved as saved\n",
+            encoding="utf-8",
+        )
+        (self.root / "schema.graphql").write_text(
+            "type Query { title: String }", encoding="utf-8"
+        )
+        (self.root / "pyproject.toml").write_text(
+            '[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
+            '[project]\nname="saved-app"\nversion="1.0"\ndependencies=["graphql-desk"]\n'
+            "[tool.hatch.build.targets.wheel]\n"
+            'packages=["build/graphql-desk/omitted/graphql_desk_generated"]\n'
+            "[tool.hatch.build.targets.wheel.force-include]\n"
+            '"build/graphql-desk/omitted/graphql_desk-stubs"="graphql_desk-stubs"\n'
+            '"app.py"="wheel_app.py"\n'
+            '"schema.graphql"="resources/schema.graphql"\n'
+            '[tool.graphql-desk]\nschema="schema.graphql"\n'
+            'schema_output="graphql_desk_generated/default.pyi"\n'
+            'documents=["queries/read.graphql"]\npersisted_output="persisted.json"\n'
+            'authoring_roots=["queries"]\n',
+            encoding="utf-8",
+        )
+
+        output, errors = StringIO(), StringIO()
+        with (
+            patch.object(Path, "cwd", return_value=self.root),
+            redirect_stdout(output),
+            redirect_stderr(errors),
+        ):
+            code = main(["generate-persisted", "--omit-runtime-source"])
+        self.assertEqual((code, output.getvalue(), errors.getvalue()), (0, "", ""))
+        self.assertIn(
+            "fragment Card",
+            json.loads((self.root / "persisted.json").read_text(encoding="utf-8"))[
+                "id-read"
+            ],
+        )
+        destination = self.root / "build/graphql-desk/omitted"
+        self.assertFalse((destination / "graphql_desk_generated/documents").exists())
+        self.assertIn(
+            "PersistedDocument[savedResult, savedVariables]",
+            (destination / "graphql_desk_generated/persisted/default.pyi").read_text(
+                encoding="utf-8"
+            ),
+        )
+        output_dir = self.root / "wheelhouse"
+        built = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "build",
+                "--no-isolation",
+                "--wheel",
+                "--outdir",
+                str(output_dir),
+            ],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        (wheel,) = output_dir.glob("*.whl")
+        with (
+            patch.object(Path, "cwd", return_value=self.root),
+            redirect_stdout(output),
+            redirect_stderr(errors),
+        ):
+            code = main(["check", "--artifact", str(wheel)])
+        self.assertEqual((code, errors.getvalue()), (0, ""))
+        self.assertIn("matches the source-free", output.getvalue())
+        imported = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                "import sys; sys.path.insert(0, sys.argv[1]); "
+                "import wheel_app; assert sys.argv[1] in wheel_app.__file__; "
+                "assert wheel_app.saved.persisted_id == 'id-read'; "
+                "assert not hasattr(wheel_app.saved, 'ast')",
+                str(wheel),
+            ],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(imported.returncode, 0, imported.stdout + imported.stderr)
+
+        leaking = self.root / "retained.whl"
+        leaking.write_bytes(wheel.read_bytes())
+        with zipfile.ZipFile(leaking, "a") as archive:
+            archive.writestr("renamed/resource.graphql", source)
+        with self.assertRaisesRegex(ValueError, "document source"):
+            check_wheel(leaking, destination / "manifest.json")
+
+        manifest = self.root / "persisted.json"
+        previous_manifest = manifest.read_bytes()
+        previous_projection = (destination / "manifest.json").read_bytes()
+        (self.root / "app.py").write_text(
+            "from graphql_desk_generated import documents\n", encoding="utf-8"
+        )
+        with (
+            patch.object(Path, "cwd", return_value=self.root),
+            redirect_stdout(output),
+            redirect_stderr(errors),
+        ):
+            code = main(["generate-persisted", "--omit-runtime-source"])
+        self.assertEqual(code, 1)
+        self.assertEqual(manifest.read_bytes(), previous_manifest)
+        self.assertEqual(
+            (destination / "manifest.json").read_bytes(), previous_projection
+        )
+
+    def test_omitted_wheel_checks_saved_graphql_assets_and_imports(self) -> None:
+        destination = self.root / "omitted"
+        files = self.files()
+        publish_omitted_tree(destination, files, ("queries",), "graphql_desk_generated")
+        manifest = destination / "manifest.json"
+        cases = (
+            ("resources/schema.graphql", "type Query { title: String }", None),
+            (
+                "resources/list.graphql",
+                "\ufeff# header\r\n{ title }",
+                "document source",
+            ),
+            (
+                "data/title.GQL",
+                "fragment Display on Query { title }",
+                "document source",
+            ),
+            ("data/broken.sdl", "fragment Display on", "unverifiable GraphQL asset"),
+            (
+                "app.py",
+                "from graphql_desk_generated.documents.default import operation_List",
+                "imports an excluded authoring module",
+            ),
+        )
+        for index, (name, content, error) in enumerate(cases):
+            with self.subTest(path=name):
+                wheel = self.root / f"case-{index}.whl"
+                with zipfile.ZipFile(wheel, "w") as archive:
+                    for relative, generated in files.items():
+                        archive.writestr(relative, generated)
+                    archive.writestr("app-1.0.dist-info/METADATA", self.metadata())
+                    archive.writestr(name, content)
+                if error is None:
+                    check_wheel(wheel, manifest)
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        check_wheel(wheel, manifest)
+
+    def test_corrupt_graphql_asset_returns_an_artifact_error(self) -> None:
+        files = self.files()
+        destination = self.root / "omitted"
+        publish_omitted_tree(destination, files, ("queries",), "graphql_desk_generated")
+        wheel = self.root / "corrupt.whl"
+        asset = "resources/schema.graphql"
+        with zipfile.ZipFile(wheel, "w") as archive:
+            for name, content in files.items():
+                archive.writestr(name, content)
+            archive.writestr("app-1.0.dist-info/METADATA", self.metadata())
+            archive.writestr(asset, "type Query { title: String }")
+
+        read = zipfile.ZipFile.read
+
+        def read_with_bad_asset(archive: zipfile.ZipFile, name: str) -> bytes:
+            if name == asset:
+                raise zlib.error("fixture decompression failure")
+            return read(archive, name)
+
+        with (
+            patch.object(zipfile.ZipFile, "read", read_with_bad_asset),
+            self.assertRaisesRegex(ValueError, "Wheel is incomplete or corrupt"),
+        ):
+            check_wheel(wheel, destination / "manifest.json")
 
     def test_declared_distribution_import_aliases_are_recognized(self) -> None:
         roots = declared_import_roots(

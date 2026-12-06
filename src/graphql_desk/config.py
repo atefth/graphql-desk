@@ -522,6 +522,8 @@ def parse_project_settings(
             used.add(os.path.normcase(str(schema.origin.local_path)))
     documents = [path for schema in schemas for path in schema.documents]
     if documents:
+        if any(schema.name.casefold() == "documents" for schema in schemas):
+            raise ValueError("Schema name collides with standalone documents output")
         build = _path("build/graphql-desk", root, "documents")
         for document in documents:
             identity = os.path.normcase(str(document))

@@ -58,6 +58,7 @@ class ModuleSnapshot:
     version: int
     source: str
     is_package: bool = False
+    source_format: Literal["python", "graphql"] = field(default="python", kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,9 @@ class ProjectBindings:
     schemas: tuple[str, ...]
     default_schema: str | None = None
     factories: tuple[FactoryBinding, ...] = ()
+    standalone_operations: tuple["StandaloneOperationBinding", ...] = field(
+        default=(), kw_only=True
+    )
 
 
 @dataclass(frozen=True)
@@ -132,6 +136,16 @@ class ResolvedCall:
     schema_name: str | None = field(default=None, kw_only=True)
     fragments: tuple[FragmentReference, ...] = field(default=(), kw_only=True)
     operation_range: Span | None = field(default=None, kw_only=True)
+    source_format: Literal["python", "graphql"] = field(default="python", kw_only=True)
+
+
+@dataclass(frozen=True)
+class StandaloneOperationBinding:
+    """A trusted generated import for one exact configured GraphQL operation."""
+
+    module: str
+    export: str
+    call: ResolvedCall
 
 
 @dataclass(frozen=True)
@@ -507,6 +521,26 @@ def _validate_request(
             ):
                 raise ValueError("Duplicate or reserved factory identity")
             factories[factory_key] = factory
+        exports: set[tuple[str, str, str]] = set()
+        for binding in project.standalone_operations:
+            call = binding.call
+            binding_key = (project.project, binding.module, binding.export)
+            if (
+                call.module.project != project.project
+                or call.source_format != "graphql"
+                or call.schema_name not in project.schemas
+                or not binding.module.endswith(f".documents.{call.schema_name}")
+                or any(
+                    not part.isidentifier() or keyword.iskeyword(part)
+                    for part in binding.module.split(".")
+                )
+                or re.fullmatch(r"operation_[_A-Za-z][_0-9A-Za-z]*", binding.export)
+                is None
+                or binding_key in exports
+                or binding_key in factories
+            ):
+                raise ValueError("Invalid or duplicate standalone operation binding")
+            exports.add(binding_key)
     uris: set[tuple[str, str]] = set()
     keys: set[tuple[str, str]] = set()
     for snapshot in snapshots:
@@ -552,6 +586,20 @@ class _Graph:
         self.failed_modules: set[ModuleDependency] = set()
         self.ready = False
         self.bindings, self.factories = _validate_request(snapshots, bindings)
+        self.standalone_exports: dict[tuple[str, str], dict[str, ResolvedCall]] = {}
+        self.standalone_namespaces: set[tuple[str, str]] = set()
+        for project in bindings:
+            for binding in project.standalone_operations:
+                self.standalone_exports.setdefault(
+                    (project.project, binding.module), {}
+                )[binding.export] = binding.call
+                parts = binding.module.split(".")
+                self.standalone_namespaces.update(
+                    (project.project, ".".join(parts[:index]))
+                    for index in range(1, len(parts) + 1)
+                )
+                call = binding.call
+                self.documents[DocumentIdentity(call.module, call.range)] = call
         self.modules: dict[tuple[str, str], _Module] = {}
         self.diagnostics: list[GraphDiagnostic] = []
         self.mutated: set[tuple[str, str]] = set()
@@ -700,6 +748,8 @@ class _Graph:
                                     ),
                                 )
                             )
+                        elif value.kind == "standalone-operation-candidate":
+                            self.mutated.add((module.snapshot.project, value.text))
                         elif value.kind == "document-candidate" and mutates:
                             target = self.modules.get(
                                 (module.snapshot.project, value.text)
@@ -737,6 +787,7 @@ class _Graph:
                         "callable",
                         "initializer",
                         "document-candidate",
+                        "standalone-operation-candidate",
                         "persisted-callable",
                         "persisted-candidate",
                         "parser",
@@ -1435,6 +1486,32 @@ class _Graph:
                 else frozenset[ModuleDependency]()
             )
             return _Value("module", imported, dependencies=dependencies)
+        standalone = self.standalone_exports.get(
+            (caller.snapshot.project, imported), {}
+        ).get(symbol)
+        if standalone is not None:
+            qualified = f"{imported}.{symbol}"
+            parents = {
+                (caller.snapshot.project, ".".join(parts[:index]))
+                for index in range(1, len(parts) + 1)
+            }
+            if (
+                self.supplied.intersection(parents)
+                or not probe
+                and self.mutated.intersection(
+                    {*parents, (caller.snapshot.project, qualified)}
+                )
+            ):
+                raise _Unresolved("Standalone operation import is shadowed or mutated")
+            if probe:
+                return _Value("standalone-operation-candidate", qualified)
+            return _Value(
+                "document",
+                qualified,
+                dependencies=frozenset({standalone.module, *standalone.dependencies}),
+                schema_name=standalone.schema_name,
+                document=DocumentIdentity(standalone.module, standalone.range),
+            )
         factory = self.factories.get((caller.snapshot.project, imported, symbol))
         if (
             self.parsers
@@ -1496,7 +1573,10 @@ class _Graph:
         ):
             raise _Unresolved(f"Dynamic module exports in {imported!r} are unresolved")
         submodule = f"{imported}.{symbol}"
-        if (caller.snapshot.project, submodule) in self.modules:
+        if (caller.snapshot.project, submodule) in self.modules or (
+            target is None
+            and (caller.snapshot.project, submodule) in self.standalone_namespaces
+        ):
             if target is not None and not target.snapshot.is_package:
                 raise _Unresolved(f"Supplied module {imported!r} is not a package")
             dependencies = (
@@ -2973,9 +3053,14 @@ def _resolve(
                 if value.kind != "module":
                     continue
                 target = graph.modules.get((module.snapshot.project, value.text))
-                if target is None:
-                    continue
-                for exported_name in target.bindings:
+                exported_names = (
+                    target.bindings.keys()
+                    if target is not None
+                    else graph.standalone_exports.get(
+                        (module.snapshot.project, value.text), {}
+                    ).keys()
+                )
+                for exported_name in exported_names:
                     try:
                         exported = graph.expression(
                             module,

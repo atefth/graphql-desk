@@ -52,6 +52,7 @@ editor/test/projectPyrightConfig.test.cjs
 editor/test/renameLanguageClient.test.cjs
 editor/test/renameProtocol.host.cjs
 editor/test/run-host.cjs
+editor/test/standaloneDocuments.host.cjs
 editor/test/typingMatrix.host.cjs
 scripts/replay_upstream_runtime.cjs
 scripts/replay_upstream_scan.cjs

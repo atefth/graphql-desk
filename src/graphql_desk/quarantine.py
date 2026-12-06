@@ -4,7 +4,7 @@ import ast
 from collections.abc import Mapping
 from typing import cast
 
-from .factory_generation import GeneratedFile
+from .factory_generation import NAMED_TYPE_SUFFIXES, GeneratedFile
 from .source_graph import DocumentIdentity
 
 _MAPPING = "__graphql_desk_QuarantineMapping"
@@ -83,7 +83,9 @@ def _generic_arguments(node: ast.expr, expected: int) -> list[ast.expr]:
     return arguments
 
 
-def _quarantine_class(source: str, tree: ast.Module, symbol: str) -> str:
+def _quarantine_class(
+    source: str, tree: ast.Module, symbol: str, *, named_exports: bool
+) -> str:
     matches = [
         node
         for node in tree.body
@@ -122,6 +124,51 @@ def _quarantine_class(source: str, tree: ast.Module, symbol: str) -> str:
                         _offset(source, argument, end=True),
                         annotation,
                     )
+                )
+    if named_exports:
+        if not symbol.endswith("Document"):
+            raise ValueError("Invalid generated named document declaration")
+        name = symbol.removesuffix("Document")
+        for suffix in NAMED_TYPE_SUFFIXES:
+            assignments = [
+                node.value
+                for node in tree.body
+                if isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == f"{name}Public{suffix}"
+            ]
+            if (
+                len(assignments) != 1
+                or not isinstance(assignments[0], ast.Name)
+                or assignments[0].id not in {f"{name}{suffix}", "object"}
+            ):
+                raise ValueError(
+                    "Generated named document export is missing or unsupported"
+                )
+            value = assignments[0]
+            if value.id != "object":
+                replacements.append(
+                    (_offset(source, value), _offset(source, value, end=True), "object")
+                )
+        if fragment:
+            readers = [
+                node
+                for node in declaration.body
+                if isinstance(node, ast.FunctionDef)
+                and node.name == "_graphql_desk_reader"
+            ]
+            if readers:
+                reader = readers[0]
+                if len(readers) != 1 or [
+                    ast.unparse(node) for node in reader.decorator_list
+                ] != ["property"]:
+                    raise ValueError("Unsupported generated fragment reader")
+                # The precise reader overload wins over the widened base.
+                start = source.rfind("\n", 0, _offset(source, reader.decorator_list[0]))
+                end = source.find("\n", _offset(source, reader, end=True))
+                replacements.append(
+                    (start + 1, len(source) if end < 0 else end + 1, "")
                 )
     if not replacements:
         return source
@@ -173,7 +220,7 @@ def quarantine_generated_stubs(
         _identity_key(operation.get("canonical_owner") or operation.get("owner"))
         for operation in selected
     }
-    declarations: set[tuple[str, str]] = set()
+    declarations: dict[tuple[str, str], bool] = {}
     for operation in operations:
         if (
             _identity_key(operation.get("canonical_owner") or operation.get("owner"))
@@ -185,13 +232,16 @@ def quarantine_generated_stubs(
         symbol = operation.get("declaration_symbol")
         if not isinstance(path, str) or not isinstance(symbol, str):
             raise ValueError("Precise operation has no generated declaration owner")
-        declarations.add((path, symbol))
+        named = _identity_key(operation.get("owner"))[1].startswith(
+            "graphql:"
+        ) and bool(operation.get("operation_name"))
+        declarations[(path, symbol)] = declarations.get((path, symbol), False) or named
     if not declarations:
         return files
 
-    by_path: dict[str, set[str]] = {}
-    for path, symbol in declarations:
-        by_path.setdefault(path, set()).add(symbol)
+    by_path: dict[str, dict[str, bool]] = {}
+    for (path, symbol), named in declarations.items():
+        by_path.setdefault(path, {})[symbol] = named
     found: set[str] = set()
     result: list[GeneratedFile] = []
     for file in files:
@@ -203,8 +253,8 @@ def quarantine_generated_stubs(
             raise ValueError("Quarantine target is not a typing stub")
         text = file.text
         tree = ast.parse(text)
-        for symbol in sorted(symbols):
-            text = _quarantine_class(text, tree, symbol)
+        for symbol, named in sorted(symbols.items()):
+            text = _quarantine_class(text, tree, symbol, named_exports=named)
             tree = ast.parse(text)
             found.add(file.relative_path + "\0" + symbol)
         result.append(GeneratedFile(file.relative_path, text))

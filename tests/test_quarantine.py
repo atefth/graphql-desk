@@ -3,10 +3,19 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 
-from graphql_desk.factory_generation import GeneratedFile
+from graphql import build_schema
+
+from graphql_desk.config import parse_project_config
+from graphql_desk.factory_generation import (
+    GeneratedFile,
+    generate_project_factory_artifacts,
+)
+from graphql_desk.fragments import SchemaContext, index_fragments
 from graphql_desk.quarantine import quarantine_generated_stubs
+from graphql_desk.standalone import read_standalone_sources
 
 
 def owner(start: int) -> dict[str, object]:
@@ -62,6 +71,131 @@ _UNKNOWN = ["object", "object", "__graphql_desk_QuarantineMapping[str, object]"]
 
 
 class QuarantineTests(unittest.TestCase):
+    def test_quarantines_named_graphql_exports_without_widening_sibling(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            config = parse_project_config(
+                '[tool.graphql-desk]\nschema="schema.graphql"\n'
+                'schema_output="graphql_desk_generated/default.pyi"\n'
+                'documents=["operations.graphql"]\n',
+                config_path=root / "pyproject.toml",
+            )
+            assert config is not None
+            (root / "operations.graphql").write_text(
+                "query Selected($id: ID!) { selected(id: $id) }\n"
+                "query Sibling($limit: Int!) { other(limit: $limit) }\n"
+                'fragment SelectedFields on Query { selected(id: "old") }\n'
+                "fragment SiblingFields on Query { other(limit: 1) }\n",
+                encoding="utf8",
+            )
+            context = SchemaContext(
+                "default",
+                build_schema(
+                    "type Query { selected(id: ID!): Int! other(limit: Int!): String! }"
+                ),
+                "local",
+            )
+            modules, sources = read_standalone_sources(config, config.schemas[0], "p")
+            index = index_fragments(sources, schemas={("p", "default"): context})
+            generated = generate_project_factory_artifacts(
+                config,
+                (context,),
+                index,
+                modules=modules,
+                project_id="p",
+                editor_stub_bytes=1024 * 1024,
+                editor_ast_module_bytes=1024 * 1024,
+            )
+            self.assertEqual(generated.diagnostics, ())
+            selected = next(
+                row for row in generated.provenance if row.operation_name == "Selected"
+            )
+            fragment = next(
+                row
+                for row in generated.provenance
+                if row.operation_name == "SelectedFields"
+            )
+            owners = (selected.owner, fragment.owner)
+            records = tuple(asdict(row) for row in generated.provenance)
+            result = quarantine_generated_stubs(
+                generated.files,
+                records,
+                owners,
+            )
+            changed = [
+                updated.relative_path
+                for original, updated in zip(generated.files, result, strict=True)
+                if original != updated
+            ]
+            self.assertCountEqual(
+                changed, [selected.declaration_path, fragment.declaration_path]
+            )
+            self.assertEqual(
+                quarantine_generated_stubs(result, records, owners), result
+            )
+            assert selected.declaration_symbol is not None
+            name = selected.declaration_symbol.removesuffix("Document")
+            private = next(
+                file
+                for file in generated.files
+                if file.relative_path == selected.declaration_path
+            )
+            missing_alias = GeneratedFile(
+                private.relative_path,
+                private.text.replace(f"{name}PublicResult = {name}Result\n", ""),
+            )
+            with self.assertRaisesRegex(ValueError, "named document export is missing"):
+                quarantine_generated_stubs((missing_alias,), records, (selected.owner,))
+            for file in result:
+                path = root / file.relative_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(file.text, encoding="utf8")
+            (root / "check.py").write_text(
+                """# pyright: strict
+from typing_extensions import TypedDict, assert_type
+from graphql_desk import read_fragment
+from graphql_desk.testing import unsafe_read_result
+from graphql_desk_generated.documents.default import (
+    Fragment_SelectedFieldsResult, Fragment_SiblingFieldsResult,
+    Operation_SelectedResult, Operation_SelectedVariables,
+    Operation_SiblingResult, Operation_SiblingVariables, operation_Selected,
+    fragment_SelectedFields, fragment_SiblingFields,
+)
+
+class OldSelectedFields(TypedDict):
+    selected: int
+
+def check(
+    result: Operation_SelectedResult, variables: Operation_SelectedVariables,
+    sibling: Operation_SiblingResult, arguments: Operation_SiblingVariables,
+    fragment_result: Fragment_SelectedFieldsResult, old_fields: OldSelectedFields,
+) -> None:
+    assert_type(result, object)
+    assert_type(variables, object)
+    assert_type(unsafe_read_result(operation_Selected, {}), object)
+    assert_type(sibling['other'], str)
+    assert_type(arguments['limit'], int)
+    assert_type(fragment_result, object)
+    assert_type(read_fragment(fragment_SelectedFields, old_fields), object)
+    assert_type(
+        read_fragment(fragment_SiblingFields, sibling), Fragment_SiblingFieldsResult
+    )
+""",
+                encoding="utf8",
+            )
+            for args in (
+                ("mypy", "--strict", "--no-incremental"),
+                ("pyright", "--pythonpath", sys.executable),
+            ):
+                check = subprocess.run(
+                    (sys.executable, "-m", *args, "check.py"),
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf8",
+                )
+                self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+
     def test_quarantined_reader_and_fixture_generics_pass_strict_checkers(self) -> None:
         source = (
             "from graphql_desk.fragment_refs import FixtureDocument as "

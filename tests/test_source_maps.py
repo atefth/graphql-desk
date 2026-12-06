@@ -9,8 +9,10 @@ from unittest.mock import patch
 from graphql_desk import source_maps
 from graphql_desk.source import Span
 from graphql_desk.source_graph import (
+    ModuleDependency,
     ModuleSnapshot,
     ResolvedCall,
+    StringContribution,
     resolve_parse_sources,
     resolve_project,
 )
@@ -41,6 +43,55 @@ def mapped(expression: str) -> tuple[SourceMap, ResolvedCall, ModuleSnapshot]:
 
 
 class SourceMapTests(unittest.TestCase):
+    def test_standalone_physical_mapping_checks_snapshot_content_and_version(
+        self,
+    ) -> None:
+        source_prefix = "# 😀\r\n"
+        text = "query Greeting { title }"
+        module = ModuleSnapshot(
+            "app",
+            "graphql:greeting.graphql",
+            "file:///greeting.graphql",
+            1,
+            source_prefix + text,
+            source_format="graphql",
+        )
+        owner = ModuleDependency(
+            module.project, module.module, module.uri, module.version
+        )
+        start = len(source_prefix)
+        span = Span(start, start + len(text))
+        call = ResolvedCall(
+            owner,
+            span,
+            text,
+            (StringContribution(owner, span, text),),
+            (),
+            source_format="graphql",
+        )
+        mapping = build_source_map(call, (module,))
+        (origin,) = mapping.to_host(Span(6, 14))
+        self.assertEqual(
+            module.source[origin.range.start : origin.range.end], "Greeting"
+        )
+        self.assertEqual(mapping.to_decoded(owner, origin.range), (Span(6, 14),))
+        with self.assertRaisesRegex(ValueError, "differs from its snapshot"):
+            build_source_map(
+                call, (replace(module, source=source_prefix + text.lower()),)
+            )
+        with self.assertRaisesRegex(ValueError, "stale"):
+            build_source_map(call, (replace(module, version=2),))
+        with self.assertRaisesRegex(ValueError, "one physical origin"):
+            build_source_map(
+                replace(
+                    call,
+                    contributions=(
+                        replace(call.contributions[0], range=Span(0, len(text))),
+                    ),
+                ),
+                (module,),
+            )
+
     def test_producer_builder_reuses_tokens_but_rechecks_each_call(self) -> None:
         expected, call, module = mapped("'a\\n\\x62'")
         other = snapshot("other", "from graphql_desk import gql\nq=gql('other')")

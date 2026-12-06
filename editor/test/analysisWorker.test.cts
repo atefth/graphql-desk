@@ -145,6 +145,25 @@ const analysisPage = (index: number, count: number, bytes: string | Buffer, tag 
 const analyze = { op: "analyze" as const, id: "job", schema_buffers: [] };
 const jsonLine = (value: unknown) => JSON.stringify(value) + "\n";
 
+test("prepare authenticates standalone document paths inside the selected workspace", async t => {
+  for (const outside of [false, true]) {
+    const fake = fakeSpawn();
+    const { worker, workspace } = setup(t, fake);
+    const filename = path.join(workspace, "viewer.graphql");
+    const prepared = {
+      ...reply,
+      local_documents: [{
+        project: "p", schema_name: "default", path: filename,
+        canonical_path: outside ? path.join(path.dirname(workspace), "outside.graphql") : filename,
+      }],
+    };
+    const result = worker.request(message(workspace));
+    fake.children[0].stdout.write(jsonLine(prepared));
+    if (outside) await assert.rejects(result, generic);
+    else assert.deepEqual(await result, prepared);
+  }
+});
+
 function indexedAnalysisFixture() {
   const complete = { ok: true, id: "job", unavailable_schemas: [], remote_schemas: [],
     ...bundle("from graphql_desk import gql\nfrom query_text import QUERY\nquery = gql(QUERY)\n", {

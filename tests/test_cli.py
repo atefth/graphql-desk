@@ -19,6 +19,7 @@ from graphql_desk.cli import (
     generate_persisted,
     main,
 )
+from graphql_desk.persisted import editor_sha256_id, manifest_document_bytes
 from tests.test_schema_url import endpoint
 
 
@@ -352,6 +353,115 @@ class CLITests(unittest.TestCase):
         self.assertEqual((code, out), (1, ""))
         self.assertIn("configuration: ready (explicit)", err)
         self.assertIn("schema default: ready", err)
+
+    def test_persisted_standalone_imports_register_only_explicit_same_schema_ids(
+        self,
+    ) -> None:
+        self.config.write_text(
+            '[tool.graphql-desk]\nschema="schema.graphql"\n'
+            'schema_output="graphql_desk_generated/default.pyi"\n'
+            'documents=["query.graphql", "card.graphql"]\n'
+            'persisted_output="persisted.json"\n',
+            encoding="utf-8",
+        )
+        source = "query Read { ...Card }"
+        fragment = "fragment Card on Query { title }"
+        (self.root / "query.graphql").write_text(
+            source + "\nquery Unused { title }\n", encoding="utf-8"
+        )
+        (self.root / "card.graphql").write_text(fragment, encoding="utf-8")
+        manifest = self.root / "persisted.json"
+        identifier = editor_sha256_id(source, (fragment,))
+        declarations = self.root / "register.py"
+        declaration_source = (
+            "from graphql_desk_generated.default import graphql\n"
+            "from graphql_desk_generated.documents.default import "
+            "operation_Read as selected\n"
+            "from graphql_desk_generated.documents import default as docs\n"
+            'saved = graphql.persisted("id-read", selected)\n'
+            f"hashed = graphql.persisted({identifier!r}, docs.operation_Read)\n"
+        )
+        declarations.write_text(declaration_source, encoding="utf-8")
+        code, stdout, stderr = self.invoke(
+            ["generate-output", "--output", "graphql_desk_generated/default.pyi"]
+        )
+        self.assertEqual((code, stdout, stderr), (0, "", ""))
+        self.assertTrue(
+            (self.root / "graphql_desk_generated/documents/default.py").is_file()
+        )
+        self.assertEqual(self.invoke(["check"]), (0, "", ""))
+        self.assertEqual(self.invoke(["generate-persisted"]), (0, "", ""))
+        text = manifest_document_bytes(source, (fragment,))
+        self.assertEqual(
+            json.loads(manifest.read_text(encoding="utf-8")),
+            {"id-read": text, identifier: text},
+        )
+        package = self.root / "graphql_desk_generated/persisted"
+        runtime = (package / "default.py").read_text(encoding="utf-8")
+        stub = (package / "default.pyi").read_text(encoding="utf-8")
+        self.assertIn("saved = __graphql_desk_persisted_id('id-read')", runtime)
+        self.assertIn(
+            "saved: __graphql_desk_PersistedDocument[savedResult, savedVariables]", stub
+        )
+        self.assertNotIn(source, runtime + stub)
+        self.assertNotIn("Unused", runtime + stub)
+
+        original = manifest.read_bytes()
+        declarations.write_text(
+            declaration_source.replace(identifier, "sha256:" + "0" * 64),
+            encoding="utf-8",
+        )
+        code, stdout, stderr = self.invoke(["check", "--format", "json"])
+        self.assertEqual((code, stderr), (1, ""))
+        (diagnostic,) = json.loads(stdout)
+        self.assertEqual(
+            (
+                diagnostic["code"],
+                diagnostic["file"],
+                diagnostic["line"],
+                diagnostic["column"],
+            ),
+            ("persisted-hash-mismatch", "register.py", 5, 28),
+        )
+        self.assertEqual(self.invoke(["generate-persisted"])[0], 1)
+        self.assertEqual(manifest.read_bytes(), original)
+        declarations.write_text(
+            declaration_source.replace("operation_Read", "operation_Unlisted"),
+            encoding="utf-8",
+        )
+        self.assertEqual(self.invoke(["generate-persisted"])[0], 1)
+        self.assertEqual(manifest.read_bytes(), original)
+
+    def test_persisted_standalone_import_preserves_other_project_schema_boundaries(
+        self,
+    ) -> None:
+        self.config.write_text(
+            "[tool.graphql-desk]\n"
+            '[[tool.graphql-desk.schemas]]\nname="public"\nschema="schema.graphql"\n'
+            'schema_output="graphql_desk_generated/public.pyi"\n'
+            'persisted_output="public.json"\n'
+            '[[tool.graphql-desk.schemas]]\nname="admin"\nschema="schema.graphql"\n'
+            'schema_output="graphql_desk_generated/admin.pyi"\n'
+            'persisted_output="admin.json"\ndocuments=["admin.graphql"]\n',
+            encoding="utf-8",
+        )
+        (self.root / "admin.graphql").write_text(
+            "query Read { title }", encoding="utf-8"
+        )
+        (self.root / "operations.py").write_text(
+            "from graphql_desk_generated.public import graphql\n"
+            "from graphql_desk_generated.documents.admin import operation_Read\n"
+            'registered = graphql.persisted("id", operation_Read)\n',
+            encoding="utf-8",
+        )
+        code, stdout, stderr = self.invoke(["generate-persisted"])
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn(
+            "operations:3:38: Persisted declaration and document use different schemas",
+            stderr,
+        )
+        self.assertFalse((self.root / "public.json").exists())
+        self.assertFalse((self.root / "admin.json").exists())
 
     def test_generate_persisted_writes_normalized_manifest(self) -> None:
         self.schema.write_text(

@@ -2,12 +2,13 @@
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import cast
 from urllib.parse import urlsplit
 
 from .config import ScalarMapping
 from .editor_refactor import extraction_contexts
+from .editor_snapshot import StandaloneCapture
 from .field_usage import FieldUsageOptions, UnusedSelection, field_usage_diagnostics
 from .fragments import (
     DefinitionFact,
@@ -34,6 +35,7 @@ from .source_graph import (
     resolve_type_symbols,
 )
 from .source_maps import build_source_maps, convert_offset
+from .standalone import index_standalone_sources
 
 
 def _object(value: object, keys: set[str], label: str) -> dict[str, object]:
@@ -209,6 +211,7 @@ def analyze_editor_snapshot_details(
     colocated_fragment_checks: Mapping[str, bool] | None = None,
     field_usage_options: Mapping[str, FieldUsageOptions] | None = None,
     previous_fragments: FragmentReuse | None = None,
+    standalone_documents: tuple[StandaloneCapture, ...] = (),
 ) -> EditorAnalysis:
     payload = _object(
         request, {"request_id", "modules", "bindings", "schemas"}, "request"
@@ -338,6 +341,35 @@ def analyze_editor_snapshot_details(
         bindings=tuple(bindings),
         collect_document_imports=bool(enabled_colocated_projects),
     )
+    python_modules = tuple(modules)
+    if standalone_documents:
+        groups: dict[tuple[str, str], list[ModuleSnapshot]] = {}
+        diagnostics: list[GraphDiagnostic] = []
+        for standalone in standalone_documents:
+            snapshot = standalone.module
+            modules.append(snapshot)
+            if standalone.diagnostic is not None:
+                diagnostics.append(standalone.diagnostic)
+            else:
+                groups.setdefault(
+                    (snapshot.project, standalone.schema_name), []
+                ).append(snapshot)
+        indexed_sources = tuple(
+            index_standalone_sources(tuple(snapshots), schema_name)
+            for (_, schema_name), snapshots in groups.items()
+        )
+        sources = replace(
+            sources,
+            calls=(
+                *sources.calls,
+                *(call for group in indexed_sources for call in group.calls),
+            ),
+            diagnostics=(
+                *sources.diagnostics,
+                *diagnostics,
+                *(item for group in indexed_sources for item in group.diagnostics),
+            ),
+        )
     schemas: dict[tuple[str, str | None], SchemaContext] = {}
     schema_facts: list[dict[str, object]] = []
     schema_reuse: dict[tuple[str, str], _SchemaReuse] = {}
@@ -412,7 +444,7 @@ def analyze_editor_snapshot_details(
     )
     unused_selections: list[UnusedSelection] = []
     field_diagnostics = field_usage_diagnostics(
-        tuple(modules),
+        python_modules,
         index,
         schemas,
         field_usage_options,
@@ -551,7 +583,9 @@ def analyze_editor_snapshot_details(
             sources.calls, build_source_maps(sources.calls, tuple(modules)), strict=True
         )
     )
-    refactor_modules = {call.module for call, _ in mappings}
+    refactor_modules = {
+        call.module for call, _ in mappings if call.source_format == "python"
+    }
     snapshots: dict[ModuleDependency, str] = {}
     refactor_contexts: dict[
         ModuleDependency, dict[tuple[int, int], dict[str, object]]
@@ -674,7 +708,7 @@ def analyze_editor_snapshot_details(
                 "schema_name": call.schema_name,
                 "source": call.source,
                 "operation": call.operation,
-                "extract": refactor_contexts[call.module].get(
+                "extract": refactor_contexts.get(call.module, {}).get(
                     (call.range.start, call.range.end)
                 ),
                 "dependencies": [_module(item) for item in call.dependencies],
@@ -763,7 +797,7 @@ def analyze_editor_snapshot_details(
     }
     return EditorAnalysis(
         response,
-        tuple(modules),
+        python_modules,
         schemas,
         index,
         FragmentReuse(index.documents, schema_reuse) if schema_reuse else None,

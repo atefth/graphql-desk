@@ -22,6 +22,7 @@ import graphql_desk.editor_worker as editor_worker
 from graphql_desk.config import SchemaOrigin
 from graphql_desk.editor_worker import MAX_LINE_BYTES, EditorWorker, serve
 from graphql_desk.schema_loading import load_from_sdl
+from graphql_desk.standalone import read_standalone_document
 from tests import test_factory_generation as factory_tests
 from tests.test_schema_url import endpoint
 
@@ -1409,6 +1410,451 @@ class EditorWorkerTests(unittest.TestCase):
                 "schema_buffers": buffers or [],
             }
         )
+
+    def test_graphql_only_workspace_captures_declared_dirty_documents(self) -> None:
+        operation = self.root / "operation.graphql"
+        fragment = self.root / "fragment.graphql"
+        undeclared = self.root / "undeclared.graphql"
+        disk = b"query OnDisk { disk }\r\n"
+        operation.write_bytes(disk)
+        fragment.write_text("fragment Fields on Query { disk }", encoding="utf8")
+        undeclared.write_text("query Private { disk }", encoding="utf8")
+        config = (
+            self.config.read_text(encoding="utf8")
+            + 'documents=["operation.graphql","fragment.graphql"]\n'
+        )
+        text = "# 😀\r\nquery Draft { ...Fields missing }\r\n"
+        capture = {
+            **self.capture(),
+            "candidates": [],
+            "buffers": [self.buffer(self.config, config)],
+            "documents": [
+                {**self.document(self.config), "id": "config"},
+                {**self.document(operation, 7), "id": "operation"},
+                {**self.document(undeclared), "id": "undeclared"},
+            ],
+        }
+        prepared = self.worker.handle({"op": "prepare", **capture})
+        self.assertTrue(prepared["ok"], prepared)
+        self.assertEqual(prepared["required_buffers"], ["operation"])
+        self.assertEqual(
+            {
+                entry["path"]
+                for entry in cast(list[dict[str, str]], prepared["local_documents"])
+            },
+            {str(operation), str(fragment)},
+        )
+        identifier = cast(str, prepared["id"])
+        unauthorized = self.analyze(
+            capture, identifier, [self.buffer(undeclared, "query Private { disk }")]
+        )
+        self.assertFalse(unauthorized["ok"], unauthorized)
+        identifier = self.prepare(capture)
+        analyzed = self.analyze(capture, identifier, [self.buffer(operation, text, 7)])
+        self.assertTrue(analyzed["ok"], analyzed)
+        response = cast(dict[str, object], analyzed["response"])
+        request = cast(dict[str, object], analyzed["request"])
+        modules = cast(list[dict[str, object]], request["modules"])
+        captured = {module["module"]: module for module in modules}
+        self.assertEqual(
+            set(captured), {"graphql:operation.graphql", "graphql:fragment.graphql"}
+        )
+        self.assertEqual(captured["graphql:operation.graphql"]["source"], text)
+        self.assertEqual(captured["graphql:operation.graphql"]["version"], 7)
+        calls = cast(list[dict[str, object]], response["calls"])
+        call = next(
+            item for item in calls if str(item["source"]).startswith("query Draft")
+        )
+        self.assertIsNone(call["extract"])
+        self.assertEqual(len(cast(list[object], call["fragments"])), 1)
+        mapping = cast(dict[str, list[dict[str, object]]], call["map"])
+        expected = text.index("query Draft")
+        end = text.index("}") + 1
+        codepoint_host = cast(dict[str, object], mapping["codepoint"][0]["host"])
+        utf16_host = cast(dict[str, object], mapping["utf16"][0]["host"])
+        self.assertEqual(codepoint_host["range"], {"start": expected, "end": end})
+        self.assertEqual(utf16_host["range"], {"start": expected + 1, "end": end + 1})
+        self.assertEqual(operation.read_bytes(), disk)
+        self.assertNotIn("documents", self.config.read_text(encoding="utf8"))
+        current = {
+            "op": "current",
+            **capture,
+            "id": identifier,
+            "schema_buffers": [self.buffer(operation, text, 7)],
+        }
+        result = self.worker.handle(current)
+        self.assertTrue(result["current"], result)
+        fragment.write_text("fragment Fields on Query { changed }", encoding="utf8")
+        self.assertEqual(self.worker.handle(current), {"ok": True, "current": False})
+
+    def test_invalid_standalone_source_leaves_embedded_typing_precise(self) -> None:
+        self.source.write_text(
+            'from graphql_desk import gql\nquery=gql("{ disk }")\n', encoding="utf8"
+        )
+        malformed = self.root / "malformed.graphql"
+        malformed.write_text("query Broken {", encoding="utf8")
+        self.config.write_text(
+            self.config.read_text(encoding="utf8")
+            + 'documents=["malformed.graphql"]\n',
+            encoding="utf8",
+        )
+        capture = self.capture()
+        identifier = self.prepare(capture)
+        analyzed = self.analyze(capture, identifier)
+        self.assertTrue(analyzed["ok"], analyzed)
+        response = cast(dict[str, object], analyzed["response"])
+        diagnostics = cast(list[dict[str, object]], response["diagnostics"])
+        self.assertEqual([item["code"] for item in diagnostics], ["graphql-syntax"])
+        artifacts = self.worker.handle(
+            {"op": "artifacts", **capture, "id": identifier, "schema_buffers": []}
+        )
+        self.assertTrue(artifacts["ok"], artifacts)
+        projects = cast(list[dict[str, object]], artifacts["projects"])
+        rows = cast(list[dict[str, object]], projects[0]["provenance"])
+        self.assertEqual([row["status"] for row in rows], ["precise"])
+
+    def test_dirty_nested_config_cannot_authorize_foreign_graphql_source(self) -> None:
+        nested = self.root / "nested"
+        nested.mkdir()
+        operation = nested / "operation.graphql"
+        operation.write_text("query Q { disk }", encoding="utf8")
+        self.config.write_text(
+            self.config.read_text(encoding="utf8")
+            + 'documents=["nested/operation.graphql"]\n',
+            encoding="utf8",
+        )
+        nested_config = nested / "pyproject.toml"
+        text = (
+            '[tool.graphql-desk]\nschema="../../outside.graphql"\n'
+            'schema_output="graphql_desk_generated/default.pyi"\n'
+        )
+        capture = {
+            **self.capture(),
+            "candidates": [],
+            "documents": [self.document(nested_config)],
+            "buffers": [self.buffer(nested_config, text)],
+        }
+        prepared = self.worker.handle({"op": "prepare", **capture})
+        self.assertTrue(prepared["ok"], prepared)
+        self.assertNotIn("local_documents", prepared)
+        analyzed = self.analyze(capture, cast(str, prepared["id"]))
+        self.assertTrue(analyzed["ok"], analyzed)
+        self.assertEqual(cast(dict[str, object], analyzed["request"])["modules"], [])
+        self.assertFalse(nested_config.exists())
+
+    def test_graphql_only_nested_project_requires_a_declared_open_path(self) -> None:
+        nested = self.root / "nested"
+        foreign_root = self.base / "foreign"
+        for directory in (nested, foreign_root):
+            directory.mkdir()
+            (directory / "pyproject.toml").write_text(
+                self.config.read_text(encoding="utf8").replace("../outside", "schema")
+                + 'documents=["viewer.graphql"]\n',
+                encoding="utf8",
+            )
+            (directory / "schema.graphql").write_text(
+                "type Query { disk: String! }", encoding="utf8"
+            )
+            (directory / "viewer.graphql").write_text(
+                "query Viewer { disk }", encoding="utf8"
+            )
+        hidden = nested / "unlisted.graphql"
+        hidden.write_text("query NotDeclared { disk }", encoding="utf8")
+        foreign = foreign_root / "viewer.graphql"
+        rejected = [
+            {**self.document(path), "id": path.as_uri()} for path in (hidden, foreign)
+        ]
+        viewer = nested / "viewer.graphql"
+        capture: dict[str, object] = {
+            **self.capture(),
+            "candidates": [],
+            "documents": [*rejected, {**self.document(viewer), "id": viewer.as_uri()}],
+        }
+        prepared = self.worker.handle({"op": "prepare", **capture})
+        self.assertTrue(prepared["ok"], prepared)
+        self.assertNotIn("local_documents", prepared)
+        self.assertEqual(prepared["local_schemas"], [])
+        self.assertEqual(prepared["required_buffers"], [])
+
+        for hints in ([foreign.as_uri()], ["unknown"], [viewer.as_uri()] * 2):
+            with self.subTest(hints=hints):
+                prepared = self.worker.handle(
+                    {"op": "prepare", **capture, "standalone_candidate_ids": hints}
+                )
+                self.assertFalse(prepared["ok"], prepared)
+        prepared = self.worker.handle(
+            {"op": "prepare", **capture, "standalone_candidate_ids": [hidden.as_uri()]}
+        )
+        self.assertTrue(prepared["ok"], prepared)
+        self.assertNotIn("local_documents", prepared)
+        self.assertEqual(prepared["local_schemas"], [])
+
+        capture["standalone_candidate_ids"] = [viewer.as_uri()]
+        prepared = self.worker.handle({"op": "prepare", **capture})
+        self.assertTrue(prepared["ok"], prepared)
+        documents = cast(list[dict[str, object]], prepared["local_documents"])
+        self.assertEqual([item["path"] for item in documents], [str(viewer)])
+        self.assertEqual(prepared["required_buffers"], [viewer.as_uri()])
+        buffers = [self.buffer(viewer, "query Viewer { live: disk }")]
+        identity = cast(str, prepared["id"])
+        analyzed = self.analyze(capture, identity, buffers)
+        self.assertTrue(analyzed["ok"], analyzed)
+        request = cast(dict[str, list[dict[str, object]]], analyzed["request"])
+        self.assertEqual(
+            [(item["project"], item["uri"]) for item in request["modules"]],
+            [((nested / "pyproject.toml").as_uri(), viewer.as_uri())],
+        )
+        current = {
+            "op": "current",
+            **capture,
+            "id": identity,
+            "schema_buffers": buffers,
+        }
+        self.assertTrue(self.worker.handle(current)["current"])
+        (nested / "pyproject.toml").unlink()
+        self.assertEqual(self.worker.handle(current), {"ok": True, "current": False})
+
+    def test_standalone_fingerprints_distinguish_same_span_edits_across_restarts(
+        self,
+    ) -> None:
+        self.schema.write_text("type Query { item(id: Int!): String }", encoding="utf8")
+        self.config.write_text(
+            self.config.read_text(encoding="utf8") + 'documents=["viewer.graphql"]\n',
+            encoding="utf8",
+        )
+        viewer = self.root / "viewer.graphql"
+        first = "query Viewer { item(id: 1) }"
+        second = "query Viewer { item(id: 2) }"
+        viewer.write_text(first, encoding="utf8")
+        capture: dict[str, object] = {**self.capture(), "candidates": []}
+
+        def artifact(overlay: str | None = None) -> dict[str, object]:
+            self.worker = EditorWorker()
+            request = deepcopy(capture)
+            buffers = []
+            if overlay is not None:
+                request["documents"] = [self.document(viewer)]
+                buffers = [self.buffer(viewer, overlay)]
+            identity = self.prepare(request)
+            result = self.analyze(request, identity, buffers)
+            self.assertTrue(result["ok"], result)
+            result = self.worker.handle(
+                {
+                    "op": "artifacts",
+                    **request,
+                    "id": identity,
+                    "schema_buffers": buffers,
+                }
+            )
+            self.assertTrue(result["ok"], result)
+            return result
+
+        baseline = artifact()
+        live = artifact(second)
+        viewer.write_text(second, encoding="utf8")
+        saved = artifact()
+        self.assertEqual(
+            baseline["saved_source_fingerprint"], live["saved_source_fingerprint"]
+        )
+        self.assertNotEqual(baseline["input_fingerprint"], live["input_fingerprint"])
+        self.assertEqual(live["input_fingerprint"], saved["input_fingerprint"])
+        self.assertNotEqual(
+            live["saved_source_fingerprint"], saved["saved_source_fingerprint"]
+        )
+        original, revised = (
+            cast(list[dict[str, object]], result["projects"])[0]
+            for result in (baseline, saved)
+        )
+        self.assertEqual(original["provenance"], revised["provenance"])
+        self.assertNotEqual(original["files"], revised["files"])
+
+    def test_registered_nested_workspaces_exclude_closed_standalone_documents_only(
+        self,
+    ) -> None:
+        child = self.root / "child"
+        unconfigured = self.root / "unconfigured"
+        for directory in (child, unconfigured):
+            directory.mkdir()
+        child_config = child / "pyproject.toml"
+        child_config.write_text(
+            '[tool.graphql-desk]\nschema="child-schema.graphql"\n'
+            'generated_package="child_types"\nschema_output="child_types/default.pyi"\n'
+            'documents=["viewer.graphql"]\n',
+            encoding="utf8",
+        )
+        child_schema = child / "child-schema.graphql"
+        child_schema.write_text("type Query { child: Boolean }", encoding="utf8")
+        child_source = child / "source.py"
+        child_source.write_text(
+            'from graphql_desk import gql\nquery = gql("{ child }")\n', encoding="utf8"
+        )
+        child_document = child / "viewer.graphql"
+        child_document.write_text("query Child { child }", encoding="utf8")
+        parent_declaration = unconfigured / "parent-declared.graphql"
+        parent_declaration.write_text("query Parent { disk }", encoding="utf8")
+        sibling = self.root / "sibling.graphql"
+        sibling.write_text("query Sibling { disk }", encoding="utf8")
+        self.source.write_text(
+            'from graphql_desk import gql\nquery = gql("{ disk }")\n', encoding="utf8"
+        )
+        self.config.write_text(
+            self.config.read_text(encoding="utf8")
+            + 'documents=["unconfigured/parent-declared.graphql","sibling.graphql"]\n',
+            encoding="utf8",
+        )
+        capture: dict[str, object] = {
+            **self.capture(),
+            "candidates": [str(self.source), str(child_source)],
+            "standalone_excluded_roots": [str(child), str(unconfigured)],
+        }
+        prepared = self.worker.handle({"op": "prepare", **capture})
+        self.assertTrue(prepared["ok"], prepared)
+        documents = cast(list[dict[str, object]], prepared["local_documents"])
+        self.assertEqual([item["path"] for item in documents], [str(sibling)])
+        schemas = cast(list[dict[str, object]], prepared["local_schemas"])
+        self.assertCountEqual(
+            [item["path"] for item in schemas], [str(self.schema), str(child_schema)]
+        )
+        identity = cast(str, prepared["id"])
+        with patch(
+            "graphql_desk.editor_snapshot.read_standalone_document",
+            wraps=read_standalone_document,
+        ) as read_document:
+            analyzed = self.analyze(capture, identity)
+        self.assertTrue(read_document.call_count)
+        self.assertEqual(
+            {item.args[0] for item in read_document.call_args_list}, {sibling}
+        )
+        self.assertTrue(analyzed["ok"], analyzed)
+        modules = cast(dict[str, list[dict[str, object]]], analyzed["request"])[
+            "modules"
+        ]
+        self.assertCountEqual(
+            [item["uri"] for item in modules],
+            [self.source.as_uri(), child_source.as_uri(), sibling.as_uri()],
+        )
+        artifacts = self.worker.handle(
+            {"op": "artifacts", **capture, "id": identity, "schema_buffers": []}
+        )
+        self.assertTrue(artifacts["ok"], artifacts)
+        projects = cast(list[dict[str, object]], artifacts["projects"])
+        exported = {
+            file["relative_path"]: file["text"]
+            for project in projects
+            for file in cast(list[dict[str, str]], project["files"])
+            if "/documents/" in file["relative_path"]
+        }
+        self.assertEqual(
+            set(exported),
+            {
+                "graphql_desk_generated/documents/__init__.py",
+                "graphql_desk_generated/documents/__init__.pyi",
+                "graphql_desk_generated/documents/default.py",
+                "graphql_desk_generated/documents/default.pyi",
+            },
+        )
+        named = exported["graphql_desk_generated/documents/default.pyi"]
+        self.assertIn("Operation_SiblingResult", named)
+        self.assertNotIn("Operation_ParentResult", named)
+        for invalid_root in (self.root, self.base, child_document):
+            with self.subTest(invalid_root=invalid_root):
+                self.assertFalse(
+                    self.worker.handle(
+                        {
+                            "op": "prepare",
+                            **capture,
+                            "standalone_excluded_roots": [str(invalid_root)],
+                        }
+                    )["ok"]
+                )
+        self.assertFalse(
+            self.worker.handle(
+                {
+                    "op": "prepare",
+                    **capture,
+                    "standalone_candidate_ids": [child_document.as_uri()],
+                    "documents": [
+                        {**self.document(child_document), "id": child_document.as_uri()}
+                    ],
+                }
+            )["ok"]
+        )
+
+    def test_dirty_standalone_operation_refreshes_named_python_carrier(self) -> None:
+        self.schema.write_text(
+            "type Query { disk: String! count: Int! }", encoding="utf8"
+        )
+        operation = self.root / "operation.graphql"
+        disk = "query Draft { selected: disk }"
+        edited = "query Draft { selected: count }"
+        operation.write_text(disk, encoding="utf8")
+        self.config.write_text(
+            self.config.read_text(encoding="utf8")
+            + 'documents=["operation.graphql"]\n',
+            encoding="utf8",
+        )
+        capture: dict[str, object] = {**self.capture(), "candidates": []}
+
+        def artifacts(
+            snapshot: dict[str, object], buffers: list[dict[str, object]]
+        ) -> tuple[dict[str, str], list[dict[str, object]]]:
+            identity = self.prepare(snapshot)
+            analyzed = self.analyze(snapshot, identity, buffers)
+            self.assertTrue(analyzed["ok"], analyzed)
+            result = self.worker.handle(
+                {
+                    "op": "artifacts",
+                    **snapshot,
+                    "id": identity,
+                    "schema_buffers": buffers,
+                }
+            )
+            self.assertTrue(result["ok"], result)
+            project = cast(list[dict[str, object]], result["projects"])[0]
+            files = cast(list[dict[str, str]], project["files"])
+            return (
+                {file["relative_path"]: file["text"] for file in files},
+                cast(list[dict[str, object]], project["provenance"]),
+            )
+
+        baseline, _ = artifacts(capture, [])
+        live, rows = artifacts(
+            {**capture, "documents": [self.document(operation, 7)]},
+            [self.buffer(operation, edited, 7)],
+        )
+        export_path = "graphql_desk_generated/documents/default.pyi"
+        self.assertIn("operation_Draft:", live[export_path])
+        self.assertEqual(baseline[export_path], live[export_path])
+        declaration = cast(str, rows[0]["declaration_path"])
+        self.assertIn("'selected': 'String'", baseline[declaration])
+        self.assertIn("'selected': 'Int'", live[declaration])
+        owner = cast(dict[str, dict[str, object]], rows[0]["owner"])
+        self.assertEqual(owner["module"]["version"], 7)
+        invalid, _ = artifacts(
+            {**capture, "documents": [self.document(operation, 8)]},
+            [self.buffer(operation, "query Draft {", 8)],
+        )
+        self.assertNotIn(export_path, invalid)
+        self.assertEqual(operation.read_text(encoding="utf8"), disk)
+        proof = self.base / "typing-proof"
+        for path, text in live.items():
+            path_object = proof / path
+            path_object.parent.mkdir(parents=True, exist_ok=True)
+            path_object.write_text(text, encoding="utf8")
+        (proof / "consumer.py").write_text(
+            """from typing import TypeVar
+from typing_extensions import assert_type
+from graphql_desk import TypedDocument
+from graphql_desk_generated.documents.default import operation_Draft
+R = TypeVar("R")
+V = TypeVar("V")
+def execute(document: TypedDocument[R, V]) -> R:
+    raise NotImplementedError
+assert_type(execute(operation_Draft)["selected"], int)
+""",
+            encoding="utf8",
+        )
+        factory_tests.FactoryGenerationTests().check(proof)
 
     def test_captured_factory_artifacts_reuse_analysis_and_type_original_source(
         self,
