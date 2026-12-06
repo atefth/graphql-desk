@@ -62,6 +62,7 @@ from .testing_helpers import render_testing_helper_artifacts
 
 MAX_LINE_BYTES = 8 * 1024 * 1024
 MAX_EDITOR_STUB_BYTES = 1024 * 1024
+MAX_GENERATION_FILES = 4096
 REPLY_PAGE_BYTES = 4 * 1024 * 1024
 MAX_REPLY_PAGES = 16
 MAX_LEGACY_ARTIFACT_PROVENANCE_BYTES = 16 * 1024 * 1024
@@ -883,7 +884,7 @@ def _quarantine_request(raw: dict[str, object]) -> dict[str, object]:
         seen_projects.add(project)
         files = _array(group["files"])
         provenance = _array(group["provenance"])
-        if len(files) > 4096 or len(provenance) > 8192:
+        if len(files) > MAX_GENERATION_FILES or len(provenance) > 8192:
             raise ValueError("Invalid quarantine project")
         for record in provenance:
             if not isinstance(record, dict):
@@ -1364,6 +1365,7 @@ class EditorWorker:
                         project_id=project,
                         editor_stub_bytes=MAX_EDITOR_STUB_BYTES,
                         editor_ast_module_bytes=MAX_EDITOR_STUB_BYTES,
+                        _editor_companion_file_limit=MAX_GENERATION_FILES,
                     )
                 )
                 generated_files = {
