@@ -501,6 +501,7 @@ test("malformed, duplicate, nonfinite, invalid UTF8 and oversized replies kill s
 });
 
 test("stderr, process errors and unexpected exits are sanitized and force restart", async t => {
+  const stderr = t.mock.method(process.stderr, "write", () => true);
   for (const kind of ["stderr", "error", "exit", "stdin", "stdout"] as const) {
     const fake = fakeSpawn();
     const { worker, workspace } = setup(t, fake);
@@ -514,6 +515,7 @@ test("stderr, process errors and unexpected exits are sanitized and force restar
     fake.children[1].stdout.write(JSON.stringify(reply) + "\n");
     assert.deepEqual(await next, reply);
   }
+  assert.equal(stderr.mock.callCount(), 0, "worker faults must not write raw output to host stderr");
 });
 
 test("oversized request never spawns; mismatched analyze identity rejects", async t => {
