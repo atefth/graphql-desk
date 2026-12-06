@@ -35,6 +35,7 @@ _EXCLUDE = (
 _SCHEMA_KEYS = {
     "schema",
     "schema_output",
+    "documents",
     "persisted_output",
     "cache_output",
     "scalars",
@@ -123,6 +124,7 @@ class SchemaConfig:
     scalars: tuple[ScalarMapping, ...]
     enums: tuple[tuple[str, str], ...]
     disable_masking: bool
+    documents: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -218,6 +220,16 @@ def _path(value: object, root: Path, label: str) -> Path:
 def _inside(path: Path, root: Path, label: str) -> None:
     if not path.is_relative_to(root):
         raise ValueError(f"{label} must stay inside its owning directory")
+
+
+def _exact_relative_file(value: str, suffix: str) -> bool:
+    return (
+        "\\" not in value
+        and not any(char in value for char in "*?{}![]:")
+        and not value.startswith("/")
+        and ".." not in value.split("/")
+        and value.endswith(suffix)
+    )
 
 
 def _header_value(value: object) -> str:
@@ -333,6 +345,15 @@ def _schema(
         raise ValueError("schema_output must match generated_package/schema.pyi")
     _inside(output, package, "schema_output")
     scalars, enums = _mappings(table)
+    documents: list[Path] = []
+    for value in _strings(table.get("documents", []), "documents"):
+        if not _exact_relative_file(value, ".graphql"):
+            raise ValueError("documents must be exact project-relative .graphql paths")
+        path = _path(value, root, "documents")
+        _inside(path, root, "documents")
+        if path.suffix != ".graphql":
+            raise ValueError("documents must resolve to .graphql paths")
+        documents.append(path)
     return SchemaConfig(
         name=name,
         origin=_origin(table.get("schema"), root),
@@ -346,6 +367,7 @@ def _schema(
         scalars=scalars,
         enums=enums,
         disable_masking=_boolean(table, "disable_masking", False),
+        documents=tuple(documents),
     )
 
 
@@ -498,6 +520,18 @@ def parse_project_settings(
     for schema in schemas:
         if schema.origin.local_path is not None:
             used.add(os.path.normcase(str(schema.origin.local_path)))
+    documents = [path for schema in schemas for path in schema.documents]
+    if documents:
+        build = _path("build/graphql-desk", root, "documents")
+        for document in documents:
+            identity = os.path.normcase(str(document))
+            if (
+                identity in used
+                or document.is_relative_to(package)
+                or document.is_relative_to(build)
+            ):
+                raise ValueError("documents collide with another source or output")
+            used.add(identity)
     for output in generated_output_paths(root, package, schemas):
         identity = os.path.normcase(str(output))
         if output.is_dir() or any(
@@ -547,14 +581,7 @@ def parse_project_settings(
         else None
     )
     for value in entrypoints or ():
-        if (
-            "\\" in value
-            or any(char in value for char in "*?{}![]")
-            or value.startswith("/")
-            or ".." in value.split("/")
-            or not value.endswith(".py")
-            or ":" in value
-        ):
+        if not _exact_relative_file(value, ".py"):
             raise ValueError("entrypoints must be exact root-relative Python paths")
     includes = _strings(table.get("include", ["**/*.py"]), "include")
     excludes = _strings(table.get("exclude", list(_EXCLUDE)), "exclude")

@@ -91,6 +91,30 @@ tagged templates; `templateIsCallExpression=false` is rejected. The
 [canonical contract](../contracts/config-cli-and-lifecycle.md) give the complete
 validation and precedence rules.
 
+## Optional standalone documents in `check`
+
+Add exact, project-relative `.graphql` paths to `documents` under
+`[tool.graphql-desk]` for a single schema or under the corresponding
+`[[tool.graphql-desk.schemas]]` record for named schemas.
+
+```toml
+documents = ["queries/GetUser.graphql", "queries/UserDetails.graphql"]
+```
+
+The list is empty by default. Each file belongs to one schema and its nearest
+configured project. Use `check --schema NAME` to select one schema's documents.
+Keep these paths separate from local schemas, generated files, and CLI reports.
+Listed documents are protected from explicit command outputs across schemas.
+
+`check` reports syntax errors, schema validation errors, and deprecations at the
+saved file's locations, with the same JSON, annotation, and warning policies as
+embedded documents. Fragments can be defined and used within a listed file.
+The limit is 8 MiB per document. A file that changes while being read is
+reported as unavailable.
+This optional workflow covers saved-file diagnostics. Editor integration,
+generated types, cross-file fragments, persisted operations, and scan are
+follow-up capabilities.
+
 ## Remote schemas
 
 ```toml

@@ -543,6 +543,7 @@ only-include=["src/graphql_desk", "docs/release",
                 },
             ),
             patch("scripts.check_distributions.run", side_effect=official),
+            patch.object(checker, "check_installed_project") as project_workflow,
         ):
             checker.main()
         self.assertEqual(
@@ -558,6 +559,14 @@ only-include=["src/graphql_desk", "docs/release",
             ),
             2,
         )
+        self.assertEqual(project_workflow.call_count, 2)
+        for index, call in enumerate(project_workflow.call_args_list):
+            command, python, project, environment = call.args
+            self.assertEqual(command.parent, python.parent)
+            self.assertEqual(python.parent.parent, project.parent / f"install-{index}")
+            self.assertEqual(project.name, f"project-{index}")
+            self.assertEqual(environment["UV_CACHE_DIR"], str(cache))
+            self.assertNotIn("PYTHONPATH", environment)
         self.assertEqual(list((self.root / ".tmp").iterdir()), [])
         self.assertTrue((self.root / "src/graphql_desk/private_user.py").exists())
         self.assertEqual(stale.read_text(), "UNREVIEWED_DEV_EXPORT\n")
