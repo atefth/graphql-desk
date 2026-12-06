@@ -8,7 +8,7 @@ import re
 import symtable
 import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from typing import Any, Literal, cast
 
@@ -49,6 +49,7 @@ from .fragment_refs import fragment_identity_key
 from .fragments import DefinitionKind, FragmentIndex, IndexedDocument, SchemaContext
 from .literal_ast import EditorAstStubs, render_document_ast_types
 from .operation_types import (
+    EditorTypedDicts,
     render_indexed_fragment_reader_types,
     render_indexed_operation_types,
 )
@@ -160,6 +161,28 @@ class _SourceExport:
     module: str
     symbol: str
     name: str
+
+
+@dataclass
+class _CompanionBlocks:
+    headers: dict[str, None] = field(default_factory=dict[str, None])
+    stub_headers: dict[str, None] = field(default_factory=dict[str, None])
+    runtime: list[str] = field(default_factory=list[str])
+    stubs: list[str] = field(default_factory=list[str])
+
+
+def _source_exports_text(module: str, aliases: list[_SourceExport]) -> str:
+    return (
+        "".join(
+            f"from {item.module} import {item.symbol} as {item.name}\n"
+            if item.module != module
+            else f"{item.name} = {item.symbol}\n"
+            if item.name != item.symbol
+            else ""
+            for item in aliases
+        )
+        + f"\n__all__ = {[item.name for item in aliases]!r}\n"
+    )
 
 
 @dataclass(frozen=True)
@@ -838,6 +861,8 @@ def _generate_factory_artifacts(
     disable_masking: bool = False,
     editor_stub_bytes: int | None = None,
     editor_asts: EditorAstStubs | None = None,
+    _share_editor_leaves: bool = True,
+    _companion_sources: frozenset[str] = frozenset(),
 ) -> _SchemaArtifacts:
     """Generate one schema's retained runtime/stub files without writing them.
 
@@ -882,6 +907,7 @@ def _generate_factory_artifacts(
     error_call = documents[0].call if documents else None
     document_aliases: dict[tuple[str, str], str] = {}
     exports: list[_SourceExport] = []
+    companions: dict[str, _CompanionBlocks] = {}
     public_names: dict[str, set[str]] = {}
     ast_runtime = '"""Literal AST views exist only in the matching stub."""\n'
 
@@ -1066,6 +1092,10 @@ def _generate_factory_artifacts(
                 or representatives != previous_representatives
             )
         shared_schema = False
+        shared_path = f"{base}/_documents/{context.schema_name}/__init__"
+        schema_module = f"{generated_package}._documents.{context.schema_name}"
+        typed_dicts = None
+        reserved_exports: set[str] = set()
         # Opaque owners can be imported even when a configured runtime type is missing.
         if len(documents) - len(rejected) > 1 and not (rejected and (scalars or enums)):
             exports_list = schema_type_exports(context.schema, scalars, enums)
@@ -1078,9 +1108,39 @@ def _generate_factory_artifacts(
                 re.fullmatch(r"d[0-9]+(?:_ast)?", name) for name in exports_list
             ):
                 shared_schema = True
-                shared_path = f"{base}/_documents/{context.schema_name}/__init__"
+                reserved_exports.update(exports_list)
                 put(shared_path + ".py", shared_text)
                 put(shared_path + ".pyi", shared_text)
+                if (
+                    _share_editor_leaves
+                    and editor_asts is not None
+                    and not any(
+                        name == "_gd_leaves" or re.fullmatch(r"Leaf[0-9]+", name)
+                        for name in exports_list
+                    )
+                ):
+                    limit = (
+                        editor_asts.max_bytes
+                        if editor_stub_bytes is None
+                        else editor_stub_bytes
+                    )
+                    typed_dicts = EditorTypedDicts(
+                        context.schema_name, shared_text, limit
+                    )
+        companion_sources = _companion_sources - {
+            owner.module.module for owner in rejected
+        }
+        if companion_sources:
+            reserved_prefixes = {
+                name.partition("_")[0]
+                for name in reserved_exports | set(context.schema.type_map)
+                if re.match(r"D[0-9]+_", name)
+            }
+            companion_sources = companion_sources - {
+                document.call.module.module
+                for number, document in enumerate(documents)
+                if f"D{number}" in reserved_prefixes
+            }
         for number, document in enumerate(documents):
             call = document.call
             error_call = call
@@ -1091,6 +1151,18 @@ def _generate_factory_artifacts(
             path = f"{base}/_documents/{context.schema_name}/d{number}"
             module = f"{generated_package}._documents.{context.schema_name}.d{number}"
             name = "GraphqlDesk"
+            companion_block = None
+            if (
+                shared_schema
+                and call.source_format == "python"
+                and call.module.module in companion_sources
+            ):
+                path = f"{base}/sources/{call.module.module.replace('.', '/')}"
+                module = path.replace("/", ".")
+                companion_block = companions.get(path)
+                if companion_block is None:
+                    companion_block = companions[path] = _CompanionBlocks()
+                name = f"D{number}_"
             suffixes: tuple[str, ...] = (
                 "Result",
                 "Variables",
@@ -1162,10 +1234,21 @@ def _generate_factory_artifacts(
                         fixture_input=True,
                         _shared_schema=shared_schema,
                         _share_result_shapes=editor_asts is not None,
+                        _editor_types=typed_dicts,
+                        _companion_headers=companion_block.headers
+                        if companion_block is not None
+                        else None,
+                        _schema_module=schema_module,
                         _validation=validate_originals,
                     )
                     helpers = render_fragment_helpers(
-                        reader, name=name, identity_name=name + "Identity"
+                        reader,
+                        name=name,
+                        identity_name=name + "Identity",
+                        _stub_headers=companion_block.stub_headers
+                        if companion_block is not None
+                        else None,
+                        _runtime_import=companion_block is None,
                     )
                     inputs, outputs, _ = mapped_type_declarations(
                         context.schema, scalars, enums
@@ -1212,11 +1295,19 @@ def _generate_factory_artifacts(
                         fixture_input=True,
                         _shared_schema=shared_schema,
                         _share_result_shapes=editor_asts is not None,
+                        _editor_types=typed_dicts,
+                        _companion_headers=companion_block.headers
+                        if companion_block is not None
+                        else None,
+                        _schema_module=schema_module,
                         _validation=validate_originals,
                     )
                 fixture_name = name + "ResultFixtureInput"
                 unsafe_helper = render_unsafe_result_helper(
-                    name=name, input_name=fixture_name, output_name=name + "Result"
+                    name=name,
+                    input_name=fixture_name,
+                    output_name=name + "Result",
+                    _runtime_import=companion_block is None,
                 )
                 if unsafe_helper.function_name in context.schema.type_map:
                     raise ValueError(
@@ -1242,10 +1333,13 @@ def _generate_factory_artifacts(
                 else:
                     ast_number, ast_name = editor_asts.add(number, runtime.ast)
                 packages(path + ".py")
-                put(
-                    path + ".py",
-                    text + (helpers.runtime if helpers else "") + unsafe_helper.runtime,
+                runtime_text = (
+                    text + (helpers.runtime if helpers else "") + unsafe_helper.runtime
                 )
+                if companion_block is None:
+                    put(path + ".py", runtime_text)
+                else:
+                    companion_block.runtime.append(runtime_text)
                 fixture_base = (
                     f"__graphql_desk_FixtureDocument[{name}Result, "
                     f"{name}Variables, {fixture_name}]"
@@ -1265,6 +1359,15 @@ def _generate_factory_artifacts(
                     if primary is not None
                     else ""
                 )
+                ast_alias = "__graphql_desk_Ast"
+                ast_module = f".d{ast_number}_ast"
+                if companion_block is not None:
+                    companion_block.stub_headers.update(
+                        dict.fromkeys(superclass_import.splitlines(keepends=True))
+                    )
+                    superclass_import = ""
+                    ast_alias += str(number)
+                    ast_module = f"{schema_module}.d{ast_number}_ast"
                 stub = (
                     text
                     + (helpers.stub if helpers else "")
@@ -1272,10 +1375,9 @@ def _generate_factory_artifacts(
                     + "\n"
                     + superclass_import
                     + (
-                        f"from .d{ast_number}_ast import {ast_name} "
-                        "as __graphql_desk_Ast\n"
+                        f"from {ast_module} import {ast_name} as {ast_alias}\n"
                         f"\nclass {name}Document({base_type}):\n"
-                        "    ast: __graphql_desk_Ast\n"
+                        f"    ast: {ast_alias}\n"
                         f"    operation_name: Literal[{runtime.operation_name!r}]\n"
                         f"    schema_name: Literal[{context.schema_name!r}]\n"
                     )
@@ -1297,7 +1399,10 @@ def _generate_factory_artifacts(
                         f"{name}Public{suffix} = {name}{suffix}\n"
                         for suffix in NAMED_TYPE_SUFFIXES
                     )
-                put(path + ".pyi", stub)
+                if companion_block is None:
+                    put(path + ".pyi", stub)
+                else:
+                    companion_block.stubs.append(stub)
                 if call.binding is not None:
                     exports.extend(
                         (
@@ -1343,10 +1448,52 @@ def _generate_factory_artifacts(
                         )
                     )
 
+        if typed_dicts is not None:
+            if typed_dicts.grows_output():
+                # Rarely, too few owners reuse the layouts to pay for the pool.
+                assert editor_asts is not None
+                files.clear()
+                return _generate_factory_artifacts(
+                    context,
+                    index,
+                    modules=modules,
+                    project_id=project_id,
+                    generated_package=generated_package,
+                    scalars=scalars,
+                    enums=enums,
+                    client_directives=client_directives,
+                    disable_masking=disable_masking,
+                    editor_stub_bytes=editor_stub_bytes,
+                    editor_asts=EditorAstStubs(editor_asts.max_bytes),
+                    _share_editor_leaves=False,
+                    _companion_sources=_companion_sources,
+                )
+            files[shared_path + ".py"] = files[shared_path + ".pyi"] = (
+                typed_dicts.initializer()
+            )
         if editor_asts is not None:
             for ast_number, ast_text in editor_asts.finish().items():
                 ast_path = f"{base}/_documents/{context.schema_name}/d{ast_number}_ast"
                 put(ast_path + ".pyi", ast_text)
+        for companion, blocks in companions.items():
+            header = "".join(blocks.headers)
+            put(
+                companion + ".py",
+                header
+                + (
+                    "from graphql_desk.fragment_helpers import "
+                    "identity_fragment as __graphql_desk_identity_fragment\n"
+                )
+                + "".join(blocks.runtime),
+            )
+            put(
+                companion + ".pyi",
+                header
+                + "".join(
+                    line for line in blocks.stub_headers if line not in blocks.headers
+                )
+                + "".join(blocks.stubs),
+            )
 
         def document_alias(identity: DocumentIdentity) -> str:
             module, name, _ = declarations[identity]
@@ -1480,21 +1627,27 @@ def _generate_factory_artifacts(
             + "\ngraphql: __graphql_desk_Factory\n"
         )
 
-        def render_factory(owner_aliases: dict[str, str] | None = None) -> str:
+        def render_factory(owner_aliases: dict[str, list[str]] | None = None) -> str:
             imports: list[str] = []
             overloads: list[str] = []
-            symbol = "GraphqlDeskSourceLiteral"
-            while symbol in context.schema.type_map:
-                symbol += "Generated"
             for identity, parameters in overload_parameters:
                 annotation = f"__graphql_desk_Literal[{owners[identity].call.source!r}]"
                 if owner_aliases is not None:
-                    module, _, _ = declarations[identity]
+                    module, name, _ = declarations[identity]
                     owner_path = module.replace(".", "/") + ".pyi"
-                    owner_aliases[owner_path] = (
-                        "\nfrom typing import Literal as __graphql_desk_Literal\n"
-                        f"{symbol} = {annotation}\n"
+                    colocated = owner_path.removesuffix(".pyi") in companions
+                    symbol = (
+                        name + "SourceLiteral"
+                        if colocated
+                        else "GraphqlDeskSourceLiteral"
                     )
+                    while symbol in context.schema.type_map:
+                        symbol += "Generated"
+                    line = f"{symbol} = {annotation}\n"
+                    if colocated:
+                        owner_aliases.setdefault(owner_path, []).append(line)
+                    else:
+                        owner_aliases[owner_path] = [line]
                     annotation = f"__graphql_desk_Source{len(overloads)}"
                     imports.append(f"from {module} import {symbol} as {annotation}\n")
                 overloads.append(
@@ -1508,17 +1661,60 @@ def _generate_factory_artifacts(
             editor_stub_bytes is not None
             and len(stub.encode("utf-8")) > editor_stub_bytes
         ):
-            owner_aliases: dict[str, str] = {}
+            owner_aliases: dict[str, list[str]] = {}
             compact = render_factory(owner_aliases)
+            extras = {
+                owner: "\nfrom typing import Literal as __graphql_desk_Literal\n"
+                + "".join(aliases)
+                for owner, aliases in owner_aliases.items()
+            }
             if len(compact.encode("utf-8")) <= editor_stub_bytes and all(
                 len(files[owner].encode("utf-8")) + len(alias.encode("utf-8"))
                 <= editor_stub_bytes
-                for owner, alias in owner_aliases.items()
+                for owner, alias in extras.items()
             ):
-                for owner_path, alias in owner_aliases.items():
+                for owner_path, alias in extras.items():
                     files[owner_path] += alias
                 stub = compact
         put(path + ".pyi", stub)
+        if companions and editor_stub_bytes is not None:
+            companion_exports: dict[str, list[_SourceExport]] = {}
+            for item in exports:
+                companion_exports.setdefault(item.module, []).append(item)
+            fits_companions = len(stub.encode()) <= editor_stub_bytes
+            for companion in companions:
+                module = companion.replace("/", ".")
+                aliases = sorted(companion_exports[module], key=lambda item: item.name)
+                suffix = _source_exports_text(module, aliases)
+                if any(
+                    item.name in reserved_exports
+                    or item.name.startswith("__graphql_desk_")
+                    or re.match(r"D[0-9]+_", item.name)
+                    for item in aliases
+                ) or any(
+                    len((files[companion + extension] + suffix).encode())
+                    > editor_stub_bytes
+                    for extension in (".py", ".pyi")
+                ):
+                    fits_companions = False
+                    break
+            if not fits_companions:
+                assert editor_asts is not None
+                files.clear()
+                return _generate_factory_artifacts(
+                    context,
+                    index,
+                    modules=modules,
+                    project_id=project_id,
+                    generated_package=generated_package,
+                    scalars=scalars,
+                    enums=enums,
+                    client_directives=client_directives,
+                    disable_masking=disable_masking,
+                    editor_stub_bytes=editor_stub_bytes,
+                    editor_asts=EditorAstStubs(editor_asts.max_bytes),
+                    _share_editor_leaves=_share_editor_leaves,
+                )
         named = _named_graphql_exports(context, documents, declarations, rejected)
         if named is not None:
             runtime_text, stub_text = named
@@ -2109,12 +2305,14 @@ def _assemble(
                     prefix + "/__init__.py", '"""Generated GraphQL Desk package."""\n'
                 )
                 files.setdefault(prefix + "/__init__.pyi", "")
-            text = "".join(
-                f"from {item.module} import {item.symbol} as {item.name}\n"
-                for item in aliases
-            )
-            text += f"\n__all__ = {[item.name for item in aliases]!r}\n"
-            files[path + ".py"] = files[path + ".pyi"] = text
+            target = path.removesuffix("/__init__").replace("/", ".")
+            text = _source_exports_text(target, aliases)
+            colocated = any(item.module == target for item in aliases)
+            for extension in (".py", ".pyi"):
+                companion_file = path + extension
+                files[companion_file] = (
+                    files[companion_file] if colocated else ""
+                ) + text
             for export in aliases:
                 companion_exports.setdefault(export.owner, []).append(
                     SourceCompanionExport(path + ".pyi", export.symbol, export.name)
@@ -2227,6 +2425,7 @@ def generate_project_factory_artifacts(
     project_id: str,
     editor_stub_bytes: int | None = None,
     editor_ast_module_bytes: int | None = None,
+    _editor_companion_file_limit: int | None = None,
 ) -> FactoryArtifacts:
     """Assemble all configured schemas atomically from trusted captured facts.
 
@@ -2277,6 +2476,40 @@ def generate_project_factory_artifacts(
         for document in index.documents
     ):
         raise ValueError("Indexed document belongs to a foreign project or schema")
+    companion_sources: frozenset[str] = frozenset()
+    if (
+        editor_ast_module_bytes is not None
+        and editor_stub_bytes is not None
+        and _editor_companion_file_limit is not None
+    ):
+        by_source: dict[str, list[IndexedDocument]] = {}
+        for document in index.documents:
+            by_source.setdefault(document.call.module.module, []).append(document)
+        if (
+            2
+            * (
+                len(index.documents)
+                + sum(
+                    any(doc.call.binding is not None for doc in docs)
+                    for docs in by_source.values()
+                )
+            )
+            > _editor_companion_file_limit
+        ):
+            failed_sources = {item.call.module.module for item in index.unavailable} | {
+                item.module.module for item in index.rejected_calls
+            }
+            companion_sources = frozenset(
+                module.module
+                for module in modules
+                if not module.is_package
+                and module.module not in failed_sources
+                and (docs := by_source.get(module.module)) is not None
+                and len(docs) <= 2
+                and all(doc.call.binding is not None for doc in docs)
+                and sum(doc.primary_fragment is not None for doc in docs) <= 1
+                and len({doc.schema_identity for doc in docs}) == 1
+            )
     parts = tuple(
         _generate_factory_artifacts(
             schemas[name],
@@ -2295,6 +2528,7 @@ def generate_project_factory_artifacts(
             editor_asts=EditorAstStubs(editor_ast_module_bytes)
             if editor_ast_module_bytes is not None
             else None,
+            _companion_sources=companion_sources,
         )
         for name in sorted(settings)
     )

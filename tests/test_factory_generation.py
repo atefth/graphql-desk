@@ -1,3 +1,4 @@
+import ast
 import json
 import re
 import subprocess
@@ -21,8 +22,11 @@ from graphql_desk.factory_generation import (
     generate_project_factory_artifacts,
 )
 from graphql_desk.fragments import FragmentIndex, SchemaContext, index_fragments
+from graphql_desk.operation_types import EditorTypedDicts
 from graphql_desk.project import project_bindings
+from graphql_desk.quarantine import quarantine_generated_stubs
 from graphql_desk.source_graph import (
+    DocumentIdentity,
     FactoryBinding,
     ModuleSnapshot,
     ProjectBindings,
@@ -32,6 +36,264 @@ from graphql_desk.validation import validate_document
 
 
 class FactoryGenerationTests(unittest.TestCase):
+    def test_editor_companion_has_independent_operation_and_fragment_symbols(
+        self,
+    ) -> None:
+        config, contexts, _, _ = self.multi_schema()
+        config = replace(config, schemas=(config.schemas[0],))
+        context = contexts[0]
+        source = (
+            "from generated.alpha import graphql\n"
+            "fragment = graphql('fragment Fields on Item { value }')\n"
+            "doc = graphql('query A { item { id ...Fields } }', (fragment,))\n"
+        )
+        modules = (
+            ModuleSnapshot("p", "consumer", "file:///consumer.py", 1, source),
+            ModuleSnapshot(
+                "p",
+                "sibling",
+                "file:///sibling.py",
+                1,
+                "from generated.alpha import graphql\n"
+                "doc = graphql('query B { item { id } }')\n",
+            ),
+        )
+        index = index_fragments(
+            resolve_project(
+                modules, bindings=(project_bindings(config, project_id="p"),)
+            ),
+            schemas={("p", "alpha"): context},
+        )
+
+        def generate(
+            limit: int | None, stub_bytes: int = 1024 * 1024
+        ) -> FactoryArtifacts:
+            return generate_project_factory_artifacts(
+                config,
+                (context,),
+                index,
+                modules=modules,
+                project_id="p",
+                editor_stub_bytes=stub_bytes,
+                editor_ast_module_bytes=1024 * 1024,
+                _editor_companion_file_limit=limit,
+            )
+
+        classic = generate(None)
+        actual = generate(9)
+        self.assertEqual(actual.diagnostics, ())
+        self.assertEqual(len(actual.files), len(classic.files) - 8)
+        # The classic paths still fit when the combined companion does not.
+        self.assertEqual(generate(9, 5000), generate(None, 5000))
+        owners = {item.operation_name: item for item in actual.provenance}
+        operation, fragment = owners["A"], owners["Fields"]
+        shared = "generated/sources/consumer.pyi"
+        self.assertEqual(operation.declaration_path, shared)
+        self.assertEqual(fragment.declaration_path, shared)
+        self.assertNotEqual(operation.declaration_symbol, fragment.declaration_symbol)
+        self.assertEqual(owners["B"].declaration_path, "generated/sources/sibling.pyi")
+        self.assertTrue(
+            any("GraphqlDeskFragment_Fields" in item.text for item in classic.files)
+        )
+        self.assertFalse(any("Fragment_Fields" in item.text for item in actual.files))
+        self.assertEqual(
+            [
+                (row.owner, row.status, row.direct_fragments)
+                for row in actual.provenance
+            ],
+            [
+                (row.owner, row.status, row.direct_fragments)
+                for row in classic.provenance
+            ],
+        )
+
+        def owner(identity: DocumentIdentity) -> dict[str, object]:
+            return {
+                "module": asdict(identity.module),
+                "codepoint": asdict(identity.call_range),
+            }
+
+        records: tuple[dict[str, object], ...] = tuple(
+            {
+                "owner": owner(item.owner),
+                "canonical_owner": owner(item.canonical_owner)
+                if item.canonical_owner
+                else None,
+                "status": item.status,
+                "declaration_path": item.declaration_path,
+                "declaration_symbol": item.declaration_symbol,
+            }
+            for item in actual.provenance
+        )
+        files = {item.relative_path: item.text for item in actual.files}
+        quarantined = quarantine_generated_stubs(
+            actual.files, records, (owner(operation.owner),)
+        )
+        after = {item.relative_path: item.text for item in quarantined}
+        self.assertEqual(
+            [path for path in files if files[path] != after[path]], [shared]
+        )
+
+        def declaration(text: str, name: str | None) -> str | None:
+            return next(
+                ast.get_source_segment(text, node)
+                for node in ast.parse(text).body
+                if isinstance(node, ast.ClassDef) and node.name == name
+            )
+
+        self.assertEqual(
+            declaration(files[shared], fragment.declaration_symbol),
+            declaration(after[shared], fragment.declaration_symbol),
+        )
+        self.assertIn(
+            "FixtureDocument[object, object, "
+            "__graphql_desk_QuarantineMapping[str, object]]",
+            declaration(after[shared], operation.declaration_symbol) or "",
+        )
+        self.assertEqual(
+            after[shared]
+            .replace(
+                "from collections.abc import Mapping as "
+                "__graphql_desk_QuarantineMapping\n",
+                "",
+                1,
+            )
+            .replace(
+                declaration(after[shared], operation.declaration_symbol) or "",
+                declaration(files[shared], operation.declaration_symbol) or "",
+                1,
+            ),
+            files[shared],
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write(root, actual, modules)
+            check = (
+                "from typing import Literal, cast, get_type_hints\n"
+                "from typing_extensions import assert_type\n"
+                "from consumer import doc, fragment\n"
+                "from generated.sources.consumer import (\n"
+                "    DocFixtureInput, DocResult, FragmentResult,\n"
+                "    read_fragment, unsafe_read_doc_result)\n"
+                "from generated.sources.sibling import "
+                "DocFixtureInput as SiblingInput\n"
+                "from generated.sources.sibling import DocResult as SiblingResult\n"
+                "from graphql_desk.testing import unsafe_read_result\n"
+                "from sibling import doc as sibling\n"
+                "assert_type(doc.ast.definitions[0].name.value, Literal['A'])\n"
+                "assert_type(fragment.ast.definitions[0].name.value, "
+                "Literal['Fields'])\n"
+                "assert_type(sibling.ast.definitions[0].name.value, Literal['B'])\n"
+                "data: FragmentResult = {'value': 10}\n"
+                "assert assert_type(read_fragment(data), FragmentResult) is data\n"
+                "value: DocFixtureInput = {'item': {'id': 'example'}}\n"
+                "assert cast(object, unsafe_read_doc_result(value)) is value\n"
+                "assert_type(unsafe_read_result(doc, value), DocResult)\n"
+                "def read_selected(result: DocResult) -> FragmentResult:\n"
+                "    return read_fragment(result['item'])\n"
+                "masked_item = get_type_hints(DocResult)['item']\n"
+                "assert set(get_type_hints(masked_item)) == {'id', '_graphql_desk_φ'}\n"
+                "sibling_value: SiblingInput = {'item': {'id': 'example'}}\n"
+                "assert_type(unsafe_read_result(sibling, sibling_value), "
+                "SiblingResult)\n"
+            )
+            (root / "check.py").write_text(check, encoding="utf8")
+            self.check(root)
+            runtime = subprocess.run(
+                [sys.executable, "-B", "check.py"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                encoding="utf8",
+            )
+            self.assertEqual(runtime.returncode, 0, runtime.stdout + runtime.stderr)
+            (root / shared).write_text(after[shared], encoding="utf8")
+            (root / "check.py").write_text(
+                check.replace(
+                    "unsafe_read_result(doc, value), DocResult",
+                    "unsafe_read_result(doc, value), object",
+                ),
+                encoding="utf8",
+            )
+            self.check(root)
+
+    def test_editor_companion_keeps_abstract_branches_independent(self) -> None:
+        config, contexts, _, _ = self.multi_schema()
+        config = replace(config, schemas=(config.schemas[0],))
+        context = replace(
+            contexts[0],
+            schema=extend_schema(
+                contexts[0].schema,
+                parse(
+                    "extend type Query { alpha: Choice!, beta: Choice! } "
+                    "union Choice = A | B "
+                    "type A { first: String! } type B { second: Int! }"
+                ),
+            ),
+        )
+        source = (
+            "from generated.alpha import graphql\n"
+            "fragment = graphql('fragment F on Query { alpha { __typename "
+            "... on A { first } ... on B { second } } }')\n"
+            "doc = graphql('query Q { beta { __typename "
+            "... on A { firstCopy: first } ... on B { secondCopy: second } } }')\n"
+        )
+        modules = (ModuleSnapshot("p", "consumer", "file:///consumer.py", 1, source),)
+        index = index_fragments(
+            resolve_project(
+                modules, bindings=(project_bindings(config, project_id="p"),)
+            ),
+            schemas={("p", "alpha"): context},
+        )
+        artifacts = generate_project_factory_artifacts(
+            config,
+            (context,),
+            index,
+            modules=modules,
+            project_id="p",
+            editor_stub_bytes=1024 * 1024,
+            editor_ast_module_bytes=1024 * 1024,
+            _editor_companion_file_limit=1,
+        )
+        self.assertEqual(artifacts.diagnostics, ())
+        self.assertEqual(len(artifacts.provenance), 2)
+        self.assertEqual(
+            {item.declaration_path for item in artifacts.provenance},
+            {"generated/sources/consumer.pyi"},
+        )
+        check = """from typing import get_args, get_type_hints
+from generated.sources.consumer import DocFixtureInput, DocResult, FragmentResult
+
+fragment: FragmentResult = {'alpha': {'__typename': 'A', 'first': 'value'}}
+fixture: DocFixtureInput = {'beta': {'__typename': 'A', 'firstCopy': 'value'}}
+
+def read_doc(result: DocResult) -> str | int:
+    value = result['beta']
+    if value['__typename'] == 'A':
+        return value['firstCopy']
+    return value['secondCopy']
+
+fragment_a, fragment_b = get_args(get_type_hints(FragmentResult)['alpha'])
+doc_a, doc_b = get_args(get_type_hints(DocResult)['beta'])
+assert set(get_type_hints(fragment_a)) == {'__typename', 'first'}
+assert set(get_type_hints(fragment_b)) == {'__typename', 'second'}
+assert set(get_type_hints(doc_a)) == {'__typename', 'firstCopy'}
+assert set(get_type_hints(doc_b)) == {'__typename', 'secondCopy'}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write(root, artifacts, modules)
+            (root / "check.py").write_text(check, encoding="utf8")
+            self.check(root)
+            runtime = subprocess.run(
+                [sys.executable, "-B", "check.py"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                encoding="utf8",
+            )
+            self.assertEqual(runtime.returncode, 0, runtime.stdout + runtime.stderr)
+
     def multi_schema(
         self,
     ) -> tuple[
@@ -318,6 +580,188 @@ print(json.dumps({
                 )
                 self.check(root, errors={"consumer.py": {6}})
         self.assertEqual(observed[0], observed[1])
+
+    def test_editor_leaf_pool_preserves_resolved_runtime_types(self) -> None:
+        config, contexts, _, _ = self.multi_schema()
+        config = replace(config, schemas=(config.schemas[0],))
+        context = replace(
+            contexts[0],
+            schema=extend_schema(
+                contexts[0].schema, parse("extend type Item { tags: [Token!]! }")
+            ),
+        )
+        modules = tuple(
+            ModuleSnapshot(
+                "p",
+                module,
+                f"file:///{module}.py",
+                1,
+                "from generated.alpha import graphql\n"
+                f"query = graphql('query {module} {{ item {{ id value tags }} }}')\n"
+                f"conditional = graphql('query {module}Maybe($show: Boolean!) "
+                "{ item { id ... @include(if: $show) { value } } }')\n",
+            )
+            for module in ("first", "second", "third", "zlast1", "zlast2", "zlast3")
+        )
+        index = index_fragments(
+            resolve_project(
+                modules, bindings=(project_bindings(config, project_id="p"),)
+            ),
+            schemas={("p", "alpha"): context},
+        )
+        runtime = """
+import json
+from typing import get_type_hints
+from typing_extensions import is_typeddict
+from generated._documents.alpha import d0, d1, d2, d3, d4, d5
+from generated.sources.first import QueryResult as First
+from generated.sources.second import QueryResult as Second, QueryFixtureInput
+from generated.sources.third import QueryResult as Third
+from third import query
+assert query.ast.definitions[0].name.value == 'third'
+assert First is not Second and Second is not Third and First is not Third
+assert get_type_hints(Second)['item'].__module__ == Second.__module__
+assert get_type_hints(Second)['item'] is not get_type_hints(First)['item']
+def facts(module):
+    return {
+        name: [value.__name__, value.__module__, value.__closed__,
+               sorted(value.__required_keys__), sorted(value.__optional_keys__),
+               sorted(value.__readonly_keys__), sorted(value.__mutable_keys__),
+               {key: repr(hint) for key, hint in
+                get_type_hints(value, include_extras=True).items()}]
+        for name, value in vars(module).items() if is_typeddict(value)
+    }
+assert QueryFixtureInput.__readonly_keys__ == {'item'}
+print(json.dumps([facts(m) for m in (d0, d1, d2, d3, d4, d5)], sort_keys=True))
+"""
+        observed: list[str] = []
+        shared = "generated/_documents/alpha/__init__"
+        original: str | None = None
+        pooled: str | None = None
+        editor_paths: set[str] | None = None
+        for mode in ("saved", "editor", "partial-initializer", "full-initializer"):
+            editor = mode != "saved"
+            cap = None
+            if mode == "partial-initializer":
+                assert pooled is not None
+                cap = len(pooled.encode()) - 1
+            elif mode == "full-initializer":
+                assert original is not None
+                cap = len(original.encode())
+            artifacts = generate_project_factory_artifacts(
+                config,
+                (context,),
+                index,
+                modules=modules,
+                project_id="p",
+                editor_stub_bytes=cap,
+                editor_ast_module_bytes=128 * 1024 if editor else None,
+            )
+            self.assertEqual(artifacts.diagnostics, ())
+            files = {item.relative_path: item.text for item in artifacts.files}
+            self.assertEqual(files[shared + ".py"], files[shared + ".pyi"])
+            owner = "generated/_documents/alpha/d2"
+            if mode == "saved":
+                original = files[shared + ".py"]
+                self.assertNotIn("\nLeaf0 = TypedDict", original)
+            elif mode == "editor":
+                editor_paths = set(files)
+                assert original is not None
+                pooled = files[shared + ".py"]
+                self.assertTrue(pooled.startswith(original))
+                self.assertIn("\nLeaf0 = TypedDict", pooled)
+                self.assertIn(
+                    "class GraphqlDeskResult_item(_gd_leaves.Leaf",
+                    files[owner + ".pyi"],
+                )
+                self.assertIn(
+                    "class GraphqlDeskResult_item(_gd_leaves.Leaf", files[owner + ".py"]
+                )
+                self.assertRegex(
+                    files["generated/_documents/alpha/d3.pyi"],
+                    r"class \w+\(_gd_leaves\.Leaf\d+, closed=True\)",
+                )
+            elif mode == "partial-initializer":
+                assert cap is not None
+                self.assertEqual(set(files), editor_paths)
+                self.assertLessEqual(len(files[shared + ".py"].encode()), cap)
+                self.assertIn("\nLeaf0 = TypedDict", files[shared + ".py"])
+            else:
+                self.assertEqual(set(files), editor_paths)
+                self.assertEqual(files[shared + ".py"], original)
+                self.assertNotIn("_gd_leaves", files[owner + ".py"])
+                self.assertIn(
+                    "GraphqlDeskResult_item = TypedDict", files[owner + ".py"]
+                )
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.write(root, artifacts, modules)
+                observed.append(
+                    subprocess.check_output(
+                        [sys.executable, "-B", "-c", runtime], cwd=root, text=True
+                    )
+                )
+                if editor:
+                    (root / "consumer.py").write_text(
+                        "from generated.sources.second import QueryResult\n"
+                        "from typing_extensions import assert_type\n"
+                        "def check(result: QueryResult) -> None:\n"
+                        "    assert_type(result['item']['id'], str)\n"
+                        "    assert_type(result['item']['value'], int)\n"
+                        "    assert_type(result['item']['tags'], list[int])\n",
+                        encoding="utf8",
+                    )
+                    self.check(root)
+        self.assertEqual(observed[0], observed[1])
+        self.assertEqual(observed[0], observed[2])
+        self.assertEqual(observed[0], observed[3])
+
+        sparse = tuple(
+            replace(module, source=module.source.split("conditional =")[0])
+            for module in modules[:2]
+        )
+        sparse_index = index_fragments(
+            resolve_project(
+                sparse, bindings=(project_bindings(config, project_id="p"),)
+            ),
+            schemas={("p", "alpha"): context},
+        )
+        deltas: list[bool] = []
+        grows_output = EditorTypedDicts.grows_output
+
+        def observe(pool: EditorTypedDicts) -> bool:
+            grows = grows_output(pool)
+            deltas.append(grows)
+            return grows
+
+        with patch.object(
+            EditorTypedDicts, "grows_output", autospec=True, side_effect=observe
+        ):
+            result = generate_project_factory_artifacts(
+                config,
+                (context,),
+                sparse_index,
+                modules=sparse,
+                project_id="p",
+                editor_ast_module_bytes=128 * 1024,
+            )
+        self.assertEqual(deltas, [True])
+        self.assertEqual(result.diagnostics, ())
+        self.assertFalse(any("_gd_leaves" in item.text for item in result.files))
+        self.assertEqual(
+            {item.relative_path: item.text for item in result.files}[shared + ".py"],
+            original,
+        )
+        with patch.object(EditorTypedDicts, "share", return_value=None):
+            unpooled = generate_project_factory_artifacts(
+                config,
+                (context,),
+                sparse_index,
+                modules=sparse,
+                project_id="p",
+                editor_ast_module_bytes=128 * 1024,
+            )
+        self.assertEqual(result, unpooled)
 
     def test_documents_share_private_schema_input_and_enum_declarations(self) -> None:
         context = SchemaContext(
