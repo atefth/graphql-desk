@@ -152,8 +152,10 @@ class QuarantineTests(unittest.TestCase):
                 path.write_text(file.text, encoding="utf8")
             (root / "check.py").write_text(
                 """# pyright: strict
+from typing import Generic, TypeVar
 from typing_extensions import TypedDict, assert_type
 from graphql_desk import read_fragment
+from graphql_desk.fragment_helpers import FragmentAbsent
 from graphql_desk.testing import unsafe_read_result
 from graphql_desk_generated.documents.default import (
     Fragment_SelectedFieldsResult, Fragment_SiblingFieldsResult,
@@ -164,6 +166,12 @@ from graphql_desk_generated.documents.default import (
 
 class OldSelectedFields(TypedDict):
     selected: int
+
+T = TypeVar("T")
+
+class Probe(Generic[T]):
+    def __init__(self, value: T) -> None:
+        pass
 
 def check(
     result: Operation_SelectedResult, variables: Operation_SelectedVariables,
@@ -176,16 +184,23 @@ def check(
     assert_type(sibling['other'], str)
     assert_type(arguments['limit'], int)
     assert_type(fragment_result, object)
-    assert_type(read_fragment(fragment_SelectedFields, old_fields), object)
+    # Infer before assigning. An invariant probe rejects a retained TypedDict even
+    # when the checker retains an explicit absent branch alongside it.
+    quarantined = Probe(read_fragment(fragment_SelectedFields, old_fields))
+    _: Probe[object] | Probe[object | FragmentAbsent] = quarantined
     assert_type(
         read_fragment(fragment_SiblingFields, sibling), Fragment_SiblingFieldsResult
     )
 """,
                 encoding="utf8",
             )
+            # Use this fixture as the root even when TEMP is inside a hidden folder.
+            (root / "pyrightconfig.json").write_text(
+                '{"include": ["check.py"]}', encoding="utf8"
+            )
             for args in (
                 ("mypy", "--strict", "--no-incremental"),
-                ("pyright", "--pythonpath", sys.executable),
+                ("pyright", "--pythonpath", sys.executable, "--project", "."),
             ):
                 check = subprocess.run(
                     (sys.executable, "-m", *args, "check.py"),
