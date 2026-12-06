@@ -62,14 +62,14 @@ an unlisted dependency to the npm lock or change its SPDX metadata.
 
 | npm package | Version | SPDX metadata | Preserved license/notice |
 | --- | --- | --- | --- |
-| @isaacs/nonrecursive-glob-match | 1.0.3 | BlueOak-1.0.0 | [LICENSE.md](licenses/node--isaacs-nonrecursive-glob-match-license.md.txt) |
+| @isaacs/nonrecursive-glob-match | 1.1.0 | BlueOak-1.0.0 | [LICENSE.md](licenses/node--isaacs-nonrecursive-glob-match-license.md.txt) |
 | balanced-match | 4.0.4 | MIT | [LICENSE.md](licenses/node-balanced-match-license.md.txt) |
 | brace-expansion | 5.0.12 | MIT | [LICENSE](licenses/node-brace-expansion-license.txt) |
 | debounce-promise | 3.1.2 | MIT | [LICENSE](licenses/node-debounce-promise-license.txt) |
 | graphql | 16.12.0 | MIT | [LICENSE](licenses/node-graphql-license.txt) |
 | graphql-language-service | 5.7.0 | MIT | [LICENSE](licenses/node-graphql-language-service-license.txt) |
 | jsonc-parser | 3.3.1 | MIT | [LICENSE.md](licenses/node-jsonc-parser-license.md.txt) |
-| minimatch | 11.0.1 | BlueOak-1.0.0 | [LICENSE.md](licenses/node-minimatch-license.md.txt) |
+| minimatch | 11.0.10 | BlueOak-1.0.0 | [LICENSE.md](licenses/node-minimatch-license.md.txt) |
 | nullthrows | 1.1.1 | MIT | [LICENSE](licenses/node-nullthrows-license.txt) |
 | semver | 7.8.5 | ISC | [LICENSE](licenses/node-semver-license.txt) |
 | vscode-jsonrpc | 9.0.3 | MIT | [License.txt](licenses/node-vscode-jsonrpc-license.txt.txt), [thirdpartynotices.txt](licenses/node-vscode-jsonrpc-thirdpartynotices.txt.txt) |
