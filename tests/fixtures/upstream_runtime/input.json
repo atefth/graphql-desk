@@ -1,0 +1,10 @@
+{
+  "base": "fragment Base on Book @_unmask { id }",
+  "card": "fragment Card on Book { ...Base title }",
+  "source": "query First($id: ID! = \"x\") { book(id: $id) { ...Card ...Card } } query Second { title }",
+  "operation": "First",
+  "alternateOperation": "Second",
+  "schema": "catalog",
+  "persistedId": "published-runtime-example",
+  "payload": { "id": "7", "title": "A book" }
+}

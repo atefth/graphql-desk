@@ -104,14 +104,14 @@
         {
           "name": "filter",
           "type": "Filter",
-          "defaultValue": "{ sort: NEWEST, limit: 5 }"
+          "defaultValue": "{sort: NEWEST, limit: 5}"
         }
       ],
       "fragmentSpreads": [
         "UserFields",
         "UserIdentity"
       ],
-      "hash": "6a7f54edef0d71fc",
+      "hash": "e6828be11acea3f1",
       "kind": "query"
     }
   ],

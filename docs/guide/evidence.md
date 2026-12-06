@@ -39,9 +39,9 @@ For [#329](https://github.com/atefth/graphql-desk/issues/329), the initial indep
 editor suite passed **472 tests** on 2026-11-06. After the standalone-folder
 correction below and deterministic polling-fixture correction, the combined
 independent suite passed **479 tests**, with no failures, skips or cancellations.
-The connected [project-config](../../editor/test/projectPyrightConfig.test.cjs),
-[managed-setting](../../editor/test/managedStubPath.test.cjs) and
-[lifecycle](../../editor/test/extensionLifecycle.test.cjs) fixtures cover routing
+The connected [project-config](../../editor/test/projectPyrightConfig.test.cts),
+[managed-setting](../../editor/test/managedStubPath.test.cts) and
+[lifecycle](../../editor/test/extensionLifecycle.test.cts) fixtures cover routing
 and interrupted owner writes.
 
 One local Windows development-host run passed all seven phases in VS Code

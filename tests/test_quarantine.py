@@ -1,5 +1,9 @@
 import ast
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 from graphql_desk.factory_generation import GeneratedFile
 from graphql_desk.quarantine import quarantine_generated_stubs
@@ -54,11 +58,64 @@ def base_arguments(source: str, class_name: str, alias: str) -> list[ast.expr]:
     return list(base.slice.elts) if isinstance(base.slice, ast.Tuple) else [base.slice]
 
 
-def is_object(node: ast.expr) -> bool:
-    return isinstance(node, ast.Name) and node.id == "object"
+_UNKNOWN = ["object", "object", "__graphql_desk_QuarantineMapping[str, object]"]
 
 
 class QuarantineTests(unittest.TestCase):
+    def test_quarantined_reader_and_fixture_generics_pass_strict_checkers(self) -> None:
+        source = (
+            "from graphql_desk.fragment_refs import FixtureDocument as "
+            "__graphql_desk_FixtureDocument\n"
+            "from graphql_desk.fragment_refs import ReadableFragmentDocument as "
+            "__graphql_desk_FragmentDocument\n"
+            "from typing_extensions import TypedDict\n"
+            "class Input(TypedDict):\n"
+            "    token: str\n"
+            "class Key: ...\n"
+            "class Selected(__graphql_desk_FixtureDocument[str, Input, Input]): ...\n"
+            "class Sibling(__graphql_desk_FixtureDocument[str, Input, Input]): ...\n"
+            "class Fields(__graphql_desk_FragmentDocument[Key, str, Input, Input], "
+            "__graphql_desk_FixtureDocument[str, Input, Input]): ...\n"
+        )
+        path = "docs.pyi"
+        selected, fields = owner(1), owner(20)
+        result = quarantine_generated_stubs(
+            (GeneratedFile(path, source),),
+            (
+                operation(selected, "Selected", path=path),
+                operation(fields, "Fields", path=path),
+            ),
+            (selected, fields),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / path).write_text(result[0].text, encoding="utf8")
+            (root / "check.py").write_text(
+                "# pyright: strict\n"
+                "from collections.abc import Mapping\n"
+                "from typing_extensions import assert_type\n"
+                "from docs import Fields, Input, Selected, Sibling\n"
+                "from graphql_desk.testing import unsafe_read_result\n"
+                "def check(selected: Selected, fields: Fields, sibling: Sibling, "
+                "data: Mapping[str, object], valid: Input) -> None:\n"
+                "    assert_type(unsafe_read_result(selected, data), object)\n"
+                "    assert_type(unsafe_read_result(fields, data), object)\n"
+                "    assert_type(unsafe_read_result(sibling, valid), str)\n",
+                encoding="utf8",
+            )
+            for args in (
+                ("mypy", "--strict", "--no-incremental"),
+                ("pyright", "--pythonpath", sys.executable),
+            ):
+                check = subprocess.run(
+                    (sys.executable, "-m", *args, path, "check.py"),
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf8",
+                )
+                self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+
     def test_quarantines_selected_operation_and_preserves_sibling(self) -> None:
         source = (
             "from graphql_desk.fragment_refs import FixtureDocument as "
@@ -76,13 +133,14 @@ class QuarantineTests(unittest.TestCase):
             (first,),
         )
         output = result[0].text
-        self.assertTrue(
-            all(
-                is_object(arg)
+        self.assertEqual(
+            [
+                ast.unparse(arg)
                 for arg in base_arguments(
                     output, "FirstDocument", "__graphql_desk_FixtureDocument"
                 )
-            )
+            ],
+            _UNKNOWN,
         )
         self.assertEqual(
             [
@@ -118,11 +176,11 @@ class QuarantineTests(unittest.TestCase):
             result, "FieldsDocument", "__graphql_desk_FragmentDocument"
         )
         self.assertEqual(ast.unparse(fragment[0]), "FieldsIdentity")
-        self.assertTrue(all(is_object(arg) for arg in fragment[1:]))
+        self.assertEqual([ast.unparse(arg) for arg in fragment[1:]], _UNKNOWN)
         fixture = base_arguments(
             result, "FieldsDocument", "__graphql_desk_FixtureDocument"
         )
-        self.assertTrue(all(is_object(arg) for arg in fixture))
+        self.assertEqual([ast.unparse(arg) for arg in fixture], _UNKNOWN)
 
     def test_quarantines_all_records_in_a_canonical_declaration_group(self) -> None:
         source = (
@@ -142,14 +200,18 @@ class QuarantineTests(unittest.TestCase):
             (first,),
         )[0].text
         for symbol in ("FirstDocument", "AliasDocument"):
-            self.assertTrue(
-                all(
-                    is_object(arg)
+            self.assertEqual(
+                [
+                    ast.unparse(arg)
                     for arg in base_arguments(
                         result, symbol, "__graphql_desk_FixtureDocument"
                     )
-                )
+                ],
+                _UNKNOWN,
             )
+        self.assertEqual(
+            result.count("import Mapping as __graphql_desk_QuarantineMapping"), 1
+        )
 
     def test_unknown_ambiguous_missing_and_unsupported_records_fail_closed(
         self,

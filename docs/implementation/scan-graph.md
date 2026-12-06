@@ -10,6 +10,10 @@ responsibility.
 Each operation and fragment retains its project/schema identity, source module,
 mapped authored locations, variables/defaults, direct fragment spreads, and a
 SHA-256 hash of its printed definition truncated to 16 lowercase hex characters.
+Scan uses the GraphQL.js 16.12.0 spelling for variable defaults and definition
+hashes. Existing hashes can change when the older GraphQL-core printer produced
+different text, for example with input objects or lists. Persisted IDs use
+their own format.
 Definition IDs include project, schema, kind, and name; repeated names receive
 stable numeric suffixes, with the originating call's source range breaking ties
 for otherwise identical definitions. Anonymous operations use the same
@@ -79,6 +83,9 @@ Machine reports include schema-qualified coverage, operation and
 fragment records, rule data, and discovery/parse warnings. Coverage rounds
 integer percentages to nearest with half values rounded up, and an empty schema
 reports 100%. Named schema coordinates stay distinct.
+Graph `onType` edges connect each selected field to its owning schema type
+and each fragment to its type condition. The second edge preserves the
+existing Python graph behavior.
 
 Configured entrypoints use project-root-relative Python paths, matching the
 configuration contract. For an explicitly selected external source root, report
@@ -99,7 +106,9 @@ imported fragment through source resolution, schema indexing, graph edges, and
 the user-facing report. A second configured-project fixture repeats the same
 operation source with two explicitly composed same-name fragments, then reruns
 project resolution with reversed module snapshot order; operation/fragment IDs
-and composition-bound spread edges remain identical. Lower-level graph fixtures remain for malformed and
-synthetic collision cases. Pinned upstream output conformance, the full
-source/import corpus, broader CLI acceptance, and product-scale performance
-remain open. SCAN-01 and overall gql.tada parity remain open.
+and composition-bound spread edges remain identical. Lower-level graph
+fixtures cover malformed and synthetic collision cases. The single-schema
+differential compares executable pinned scan results across definitions, all
+eight rules, and graph edges. Scan remains experimental. The full source/import
+corpus, broader CLI acceptance, and product-scale performance remain open.
+[Upstream scan corpus](../../tests/fixtures/upstream_scan/README.md).
