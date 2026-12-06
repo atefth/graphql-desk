@@ -166,6 +166,7 @@ async function verifyTyping(workspace: string, document: vscode.TextDocument, sa
     item.source === "Pylance" && item.severity === vscode.DiagnosticSeverity.Error);
   const errorsOn = (line: number) => errors().filter(item => item.range.start.line === line);
   const diagnosticCode = ({ code }: vscode.Diagnostic) => typeof code === "object" ? code.value : code;
+  const oneAssignmentError = (items: vscode.Diagnostic[]) => items.length === 1 && diagnosticCode(items[0]) === "reportAssignmentType";
   async function reportTypingState() {
     const stubPath = vscode.workspace.getConfiguration("python", python.uri).get<string>("analysis.stubPath", "");
     const generated = path.resolve(workspace, stubPath, "graphql_desk_generated");
@@ -180,11 +181,11 @@ async function verifyTyping(workspace: string, document: vscode.TextDocument, sa
     await reportTypingState();
     throw error;
   });
-  const [assignment] = await observe(() => errorsOn(9), value => value.length === 1, "Pylance must reject nullable result assignment to str");
+  const [assignment] = await observe(() => errorsOn(9), oneAssignmentError, "Pylance must reject nullable result assignment to str");
   const code = diagnosticCode(assignment);
   assert.equal(code, "reportAssignmentType");
   assert.equal(await observe(siblingType, value => value === "ID", "Pylance must infer the independently declared sibling"), "ID");
-  const [siblingError] = await observe(() => errorsOn(16), values => values.length === 1, "Pylance must reject sibling str as int");
+  const [siblingError] = await observe(() => errorsOn(16), oneAssignmentError, "Pylance must reject sibling str as int");
   assert.equal(diagnosticCode(siblingError), "reportAssignmentType");
 
   const editor = await vscode.window.showTextDocument(document);
