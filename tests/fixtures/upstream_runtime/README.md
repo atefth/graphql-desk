@@ -28,6 +28,7 @@ the exact archives need to be prepared. With an existing npm cache, add
 
 ```text
 npm --cache .graphql-desk-local/cache/npm --logs-max=0 pack --ignore-scripts --pack-destination .tmp/upstream-runtime-archives https://registry.npmjs.org/gql.tada/-/gql.tada-1.11.4.tgz https://registry.npmjs.org/@0no-co/graphql.web/-/graphql.web-1.3.4.tgz
+npm --prefix editor run build
 node scripts/replay_upstream_runtime.cjs .tmp/upstream-runtime-archives
 python -m unittest discover -s tests -p test_upstream_runtime_conformance.py
 ```

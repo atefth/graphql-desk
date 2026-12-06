@@ -252,6 +252,8 @@ generation files at deactivation. Rapid edits, retirement of older generations,
 and installed Pylance behavior on Linux and macOS remain open.
 [Windows fixture and artifact digests](https://github.com/atefth/graphql-desk/issues/78#issuecomment-7020977481)
 
+Build the editor host fixtures with npm --prefix editor run build after installing the locked editor dependencies.
+
 To repeat the installed Pylance check on Windows x64, Ubuntu x64 or macOS
 Arm64, pass
 `--pylance-extensions <absolute-repository-cache>` to
