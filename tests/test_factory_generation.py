@@ -216,6 +216,83 @@ class FactoryGenerationTests(unittest.TestCase):
             )
             self.check(root)
 
+    def test_editor_companion_keeps_abstract_branches_independent(self) -> None:
+        config, contexts, _, _ = self.multi_schema()
+        config = replace(config, schemas=(config.schemas[0],))
+        context = replace(
+            contexts[0],
+            schema=extend_schema(
+                contexts[0].schema,
+                parse(
+                    "extend type Query { alpha: Choice!, beta: Choice! } "
+                    "union Choice = A | B "
+                    "type A { first: String! } type B { second: Int! }"
+                ),
+            ),
+        )
+        source = (
+            "from generated.alpha import graphql\n"
+            "fragment = graphql('fragment F on Query { alpha { __typename "
+            "... on A { first } ... on B { second } } }')\n"
+            "doc = graphql('query Q { beta { __typename "
+            "... on A { firstCopy: first } ... on B { secondCopy: second } } }')\n"
+        )
+        modules = (ModuleSnapshot("p", "consumer", "file:///consumer.py", 1, source),)
+        index = index_fragments(
+            resolve_project(
+                modules, bindings=(project_bindings(config, project_id="p"),)
+            ),
+            schemas={("p", "alpha"): context},
+        )
+        artifacts = generate_project_factory_artifacts(
+            config,
+            (context,),
+            index,
+            modules=modules,
+            project_id="p",
+            editor_stub_bytes=1024 * 1024,
+            editor_ast_module_bytes=1024 * 1024,
+            _editor_companion_file_limit=1,
+        )
+        self.assertEqual(artifacts.diagnostics, ())
+        self.assertEqual(len(artifacts.provenance), 2)
+        self.assertEqual(
+            {item.declaration_path for item in artifacts.provenance},
+            {"generated/sources/consumer.pyi"},
+        )
+        check = """from typing import get_args, get_type_hints
+from generated.sources.consumer import DocFixtureInput, DocResult, FragmentResult
+
+fragment: FragmentResult = {'alpha': {'__typename': 'A', 'first': 'value'}}
+fixture: DocFixtureInput = {'beta': {'__typename': 'A', 'firstCopy': 'value'}}
+
+def read_doc(result: DocResult) -> str | int:
+    value = result['beta']
+    if value['__typename'] == 'A':
+        return value['firstCopy']
+    return value['secondCopy']
+
+fragment_a, fragment_b = get_args(get_type_hints(FragmentResult)['alpha'])
+doc_a, doc_b = get_args(get_type_hints(DocResult)['beta'])
+assert set(get_type_hints(fragment_a)) == {'__typename', 'first'}
+assert set(get_type_hints(fragment_b)) == {'__typename', 'second'}
+assert set(get_type_hints(doc_a)) == {'__typename', 'firstCopy'}
+assert set(get_type_hints(doc_b)) == {'__typename', 'secondCopy'}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write(root, artifacts, modules)
+            (root / "check.py").write_text(check, encoding="utf8")
+            self.check(root)
+            runtime = subprocess.run(
+                [sys.executable, "-B", "check.py"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                encoding="utf8",
+            )
+            self.assertEqual(runtime.returncode, 0, runtime.stdout + runtime.stderr)
+
     def multi_schema(
         self,
     ) -> tuple[

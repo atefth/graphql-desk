@@ -630,7 +630,11 @@ def _render_operation_types(
             for variant_fields in alternatives:
                 branch = class_name
                 if abstract or correlated:
-                    branch = f"__graphql_desk_variant_{variant_index}"
+                    branch = (
+                        f"{name}Variant{variant_index}"
+                        if _companion_headers is not None
+                        else f"__graphql_desk_variant_{variant_index}"
+                    )
                     variant_index += 1
                 branches.append(branch)
                 groups: dict[str, list[_Field]] = {}
