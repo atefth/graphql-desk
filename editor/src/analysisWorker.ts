@@ -469,7 +469,7 @@ function createAnalysisWorker({ python, workspace, isTrusted, timeoutMs = 10000,
     process.stdin.on("error", failed);
     process.stdout.on("error", failed);
     process.stderr.on("error", failed);
-    process.stderr.on("data", chunk => { globalThis.process.stderr.write(`Worker stderr: ${String(chunk)}\n`); failed(); });
+    process.stderr.on("data", failed);
     process.stdout.on("data", chunk => {
       if (child !== process) return;
       try {
