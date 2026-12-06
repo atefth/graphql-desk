@@ -332,6 +332,27 @@ function wordRange(text: string, offset: number): Span {
   return { start, end };
 }
 
+function selectedSiblingFields(source: string, span: Span): ReadonlySet<string> | undefined {
+  let ast: gql.DocumentNode;
+  try { ast = gql.parse(source); }
+  catch { return undefined; }
+  let selections: readonly gql.SelectionNode[] | undefined;
+  gql.visit(ast, {
+    SelectionSet(node) {
+      if (!node.loc || span.start <= node.loc.start || node.loc.end <= span.end) return false;
+      selections = node.selections;
+    },
+  });
+  if (!selections) return undefined;
+  const active = selections.find(node => node.loc && node.loc.start <= span.start && span.end <= node.loc.end);
+  if (active && (active.kind !== gql.Kind.FIELD || active.alias ||
+      active.name.loc?.start !== span.start || active.name.loc.end !== span.end)) return undefined;
+  // Only an unconditional leaf owns the plain response key in this selection set.
+  return new Set(selections.flatMap(node => node !== active && node.kind === gql.Kind.FIELD &&
+    !node.alias && !node.selectionSet && !node.directives?.length && !node.arguments?.length
+    ? [node.name.value] : []));
+}
+
 function editableRange(bundle: Bundle, call: Call, span: Span, snapshot: Snapshot): Span | null {
   const origins = toHost(bundle, call, span);
   if (origins.length !== 1) return null;
@@ -809,8 +830,11 @@ function createLanguageFeatures({ analyze, isCurrent, isTrusted, clientDirective
             }
           }
         }
+        const selected = suggestions.some(item => item.kind === gls.CompletionItemKind.Field)
+          ? selectedSiblingFields(call.source, span) : undefined;
         return suggestions
           .filter((item) => /^[$@]?[_A-Za-z][_0-9A-Za-z]*$/.test(item.label))
+          .filter((item) => item.kind !== gls.CompletionItemKind.Field || !selected?.has(item.label))
           .map((item) => ({ label: item.label, detail: item.detail, documentation: item.documentation,
             deprecated: Boolean(item.isDeprecated), kind: item.kind,
             insertText: /[$@]/.test(call.source[span.start - 1] ?? "") ? item.label.replace(/^[$@]/, "") : item.label,

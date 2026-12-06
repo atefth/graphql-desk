@@ -360,6 +360,34 @@ test("incomplete GraphQL inside valid Python still completes with a unique mappe
   assert.equal(items.some((item) => "command" in item), false);
 });
 
+test("field completion hides only plain sibling fields already selected", async () => {
+  const cases = [
+    ["{ user { id\n |nam } }", false],
+    ["{ user { id\n | } }", false],
+    ["{ user { alias: id\n |nam } }", true],
+    ["{ user { id\n alias: |nam } }", true],
+    ["{ first: user { id } second: user {\n |nam } }", true],
+    ["{ user { id @skip(if: true)\n |nam } }", true],
+    ["{ user { id\n |nam", true],
+  ] as const;
+  for (const [query, offersId] of cases) {
+    const marked = 'from graphql_desk import gql\nq=gql("""' + query + '""")';
+    const offset = marked.indexOf("|");
+    const value = bundle(marked.replace("|", ""));
+    const items = await createLanguageFeatures(options(value)).complete(document(value), offset);
+    assert.equal(items.some(item => item.label === "id"), offersId, query);
+    const name = items.find(item => item.label === "name");
+    assert.ok(name, query);
+    assert.deepEqual(name.range, { start: offset, end: offset + (query.includes("|nam") ? 3 : 0) }, query);
+  }
+
+  const source = "from graphql_desk import gql\nq=gql('{ user { id } }')";
+  const value = bundle(source);
+  const start = source.indexOf("id");
+  const alternatives = await createLanguageFeatures(options(value)).complete(document(value), start + 1);
+  assert.deepEqual(alternatives.find(item => item.label === "id")?.range, { start, end: start + 2 });
+});
+
 test("blank GraphQL completion preserves exact zero-width escape and CRLF endpoints", async () => {
   const cases = [
     ["'|'", "query"], ["r'|'", "query"], ["' |'", "query"],
