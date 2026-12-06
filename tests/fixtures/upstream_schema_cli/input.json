@@ -1,0 +1,100 @@
+{
+  "schema": "schema { query: Query }\nenum Sort { NEWEST OLDEST }\ninput Filter { sort: Sort inner: Filter }\ntype Query {\n  item(filter: Filter = {sort: NEWEST, inner: {sort: OLDEST}}): String!\n  label: String @deprecated(reason: \"by 100%\")\n}\n",
+  "configured": "type Query { untouched: Int }\n",
+  "invalid": "type Query { missingColon String }\n",
+  "introspection": {
+    "__schema": {
+      "queryType": {
+        "name": "Query"
+      },
+      "mutationType": null,
+      "subscriptionType": null,
+      "types": [
+        {
+          "kind": "OBJECT",
+          "name": "Query",
+          "description": null,
+          "interfaces": [],
+          "fields": [
+            {
+              "name": "title",
+              "description": null,
+              "args": [],
+              "type": {
+                "kind": "NON_NULL",
+                "name": null,
+                "ofType": {
+                  "kind": "SCALAR",
+                  "name": "String",
+                  "ofType": null
+                }
+              },
+              "isDeprecated": false,
+              "deprecationReason": null
+            }
+          ]
+        },
+        {
+          "kind": "SCALAR",
+          "name": "String",
+          "description": null
+        }
+      ],
+      "directives": []
+    }
+  },
+  "cases": [
+    {
+      "name": "captured-default",
+      "args": [
+        "generate-schema",
+        "source.graphql"
+      ]
+    },
+    {
+      "name": "github-default",
+      "args": [
+        "generate-schema",
+        "source.graphql"
+      ],
+      "github": true
+    },
+    {
+      "name": "explicit-sdl",
+      "args": [
+        "generate-schema",
+        "source.graphql",
+        "--output",
+        "explicit.graphql"
+      ]
+    },
+    {
+      "name": "raw-introspection",
+      "args": [
+        "generate",
+        "schema",
+        "raw.json",
+        "-o",
+        "explicit.graphql"
+      ]
+    },
+    {
+      "name": "wrapped-introspection",
+      "args": [
+        "generate-schema",
+        "wrapped.json",
+        "--output",
+        "explicit.graphql"
+      ]
+    },
+    {
+      "name": "malformed-sdl",
+      "args": [
+        "generate-schema",
+        "invalid.graphql",
+        "--output",
+        "explicit.graphql"
+      ]
+    }
+  ]
+}
