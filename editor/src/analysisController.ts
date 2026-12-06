@@ -12,12 +12,15 @@ type RemoteTarget = { project: string; schema_name: string; environment_names: s
 type CapturedBuffer = { path: string; version: number; text: string; is_dirty: boolean };
 type CapturedRequest = { workspace: string; candidates: string[]; buffers: CapturedBuffer[];
   documents: { id: string; path: string; version: number; is_dirty: boolean }[]; editor_fallback: unknown;
+  standalone_candidate_ids: string[];
+  standalone_excluded_roots: string[];
   managed_pyright_config_path?: string; managed_pyright_stub_path?: string;
   managed_pyright_previous_stub_path_present?: boolean; managed_pyright_previous_stub_path?: string | null };
-type Captured = { request: CapturedRequest; texts: Map<string, CapturedBuffer>; diskCandidates: Set<string> };
+type Captured = { request: CapturedRequest; texts: Map<string, () => CapturedBuffer>; diskCandidates: Set<string> };
 type AnalysisRequest = CapturedRequest & { id: string; schema_buffers: CapturedBuffer[]; remote_revisions: RemoteRevision[] };
 type Prepared = { id: string; remote_schemas: RemoteTarget[]; remote_revisions: RemoteRevision[];
   required_buffers: string[]; local_schemas: { path: string }[]; configuration_diagnostics: unknown[];
+  local_documents?: { path: string; canonical_path: string }[];
   project_preferences: { project: string; client_directives: string[] }[] };
 // Replies expose only fields consumed here; other validated worker payloads stay opaque.
 type WorkerReplies = { prepare: Prepared; analyze: AnalysisBundle; current: { current: boolean };
@@ -29,7 +32,7 @@ type WorkerMessage<O extends keyof WorkerReplies> = { op: O; workspace: string }
 type Worker = { request<O extends keyof WorkerReplies>(message: WorkerMessage<O>, options?: { signal: AbortSignal }): Promise<WorkerReplies[O]>;
   invalidate(): void; dispose(): void };
 type Cached = { bundle: AnalysisBundle; request: AnalysisRequest; ticket: number;
-  preferences: Prepared["project_preferences"]; pollingPrepared: boolean; schemaPaths: string[]; signature: string; revisionSignature: string };
+  preferences: Prepared["project_preferences"]; pollingPrepared: boolean; inputPaths: string[]; signature: string; revisionSignature: string };
 type Pending = { key: string | symbol; action: () => unknown; kind: string; ticket: number; configRequest: boolean;
   promise: Promise<unknown>; resolve(value: unknown): void; reject(reason?: unknown): void };
 type Poll = { target: RemoteTarget; interval: number; due: number };
@@ -38,6 +41,7 @@ type State = { root: string; folder: WorkspaceFolder; python: string; setting: s
   running: boolean; pending: Map<string | symbol, Pending>; cached: Cached | null; artifactsAbort: AbortController | null;
   targets: RemoteTarget[]; credentials: Map<string, { fingerprint: string; revision: string }>;
   revisions: RemoteRevision[]; watches: Map<string, Disposable[]>; sourcePolls: Map<string, StatListener>;
+  standalonePaths: Set<string>;
   sourceDiskCandidates?: Set<string>; polls: Map<string, Poll>; pollTimer: NodeJS.Timeout | null;
   pollAbort: AbortController | null; polling: boolean; pollPaused: boolean };
 type SelectedEnvironment = { id: string; path: string };
@@ -71,6 +75,7 @@ const { createAnalysisWorker }: { createAnalysisWorker(options: WorkerOptions): 
 const { MAX_GENERATION_MANIFEST_BYTES, isGenerationManifestFormat }: typeof import("./analysisGenerations") = require("./analysisGenerations");
 const activationFailed = Symbol("python-extension-activation-failed");
 const MAX_PENDING_GENERATION_REMOVALS = 8192;
+const isStandaloneGraphqlUri = (uri?: Uri | null) => uri?.scheme === "file" && path.extname(uri.fsPath).toLowerCase() === ".graphql";
 
 const key = (target: { project: string; schema_name: string }) => JSON.stringify([target.project, target.schema_name]);
 const canonical = (value: string): string => {
@@ -282,7 +287,13 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
     if (!["file", "untitled"].includes(uri.scheme) || !path.isAbsolute(uri.fsPath)) return null;
     return canonical(uri.fsPath);
   };
-  const watchesSchema = (state: State, filename: string) => [...state.watches.keys()].some(watched => canonical(watched) === filename);
+  const watchesInput = (state: State, filename: string) => [...state.watches.keys()].some(watched => canonical(watched) === filename);
+  const isDeclaredStandalone = (uri: Uri) => {
+    if (!isStandaloneGraphqlUri(uri) || !trusted()) return false;
+    const filename = canonical(uri.fsPath);
+    const folder = workspaceOwner(filename);
+    return !!folder && states.get(canonical(folder.uri.fsPath))?.standalonePaths.has(filename) === true;
+  };
   const isGraphqlDocument = (filename: string) => /\.(?:graphql|graphqls|gql)$/i.test(filename);
   function verifiedManagedArtifactDocument(folder: WorkspaceFolder | undefined, filename: string) {
     if (!folder || !filename) return false;
@@ -298,18 +309,20 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
     if (!artifactRoot) return false;
     return isVerifiedArtifact(filename, artifactRoot) || isVerifiedGenerationFile(filename, artifactRoot);
   }
-  async function stateFor(snapshot: Snapshot, skip?: Skip) {
-    const ticket = epoch;
-    if (!trusted()) { skip?.("workspace-untrusted"); return null; }
-    const uri = vscode.Uri.parse(snapshot.uri);
-    if (uri.scheme !== "file" || !path.isAbsolute(uri.fsPath)) { skip?.("document-not-file-backed"); return null; }
-    const filename = canonical(uri.fsPath);
+  function workspaceOwner(filename: string) {
     // Worker facts use real paths; lexical aliases must not hide a deeper owner.
     const owners = (vscode.workspace.workspaceFolders ?? [])
       .filter(item => item.uri.scheme === "file" && inside(canonical(item.uri.fsPath), filename))
       .sort((left, right) => canonical(right.uri.fsPath).length - canonical(left.uri.fsPath).length);
     const deepest = owners.filter(item => canonical(item.uri.fsPath) === (owners[0] && canonical(owners[0].uri.fsPath)));
-    const folder = deepest.length === 1 ? deepest[0] : null;
+    return deepest.length === 1 ? deepest[0] : null;
+  }
+  async function stateFor(snapshot: Snapshot, skip?: Skip) {
+    const ticket = epoch;
+    if (!trusted()) { skip?.("workspace-untrusted"); return null; }
+    const uri = vscode.Uri.parse(snapshot.uri);
+    if (uri.scheme !== "file" || !path.isAbsolute(uri.fsPath)) { skip?.("document-not-file-backed"); return null; }
+    const folder = workspaceOwner(canonical(uri.fsPath));
     if (!folder || folder.uri.scheme !== "file") { skip?.("document-outside-workspace"); return null; }
     const root = canonical(folder.uri.fsPath);
     const setting = configuredPython(folder);
@@ -329,7 +342,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
     if (!state) {
       state = { root, folder, python, setting, worker: workerFactory({ python, workspace: root, isTrusted: trusted, configFiles: true }),
         running: false, pending: new Map(), cached: null, artifactsAbort: null, targets: [], credentials: new Map(), revisions: [], watches: new Map(), sourcePolls: new Map(),
-        polls: new Map(), pollTimer: null, pollAbort: null, polling: false, pollPaused: false };
+        standalonePaths: new Set(), polls: new Map(), pollTimer: null, pollAbort: null, polling: false, pollPaused: false };
       states.set(root, state);
     }
     return state;
@@ -412,25 +425,30 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
     const matches = vscode.workspace.textDocuments.filter(document => localPath(document) === canonical(parsed.fsPath));
     return matches.length === 1 ? matches[0].uri : parsed;
   }
-  function captureSignature(captured: Captured, schemaPaths: string[] = []) {
+  function captureSignature(captured: Captured, inputPaths: string[], standalonePaths: Set<string>) {
     // Dirty status is irrelevant when the buffer still matches its on-disk input.
     const matchesDisk = (buffer: CapturedBuffer) => {
       try { return fs.readFileSync(buffer.path, "utf8") === buffer.text; }
       catch { return false; }
     };
     const relevantPaths = new Set(captured.request.buffers.map(buffer => canonical(buffer.path)));
-    const schemaPathSet = new Set(schemaPaths.map(canonical));
+    const inputPathSet = new Set(inputPaths.map(canonical));
     const buffers = captured.request.buffers.filter(buffer => buffer.is_dirty && !matchesDisk(buffer));
-    const documents = captured.request.documents.filter(document => document.is_dirty &&
-      (relevantPaths.has(canonical(document.path)) || schemaPathSet.has(canonical(document.path))) &&
-      !matchesDisk(captured.texts.get(document.id)!));
-    const schemaBuffers = [...captured.texts].filter(([, buffer]) => buffer.is_dirty && schemaPathSet.has(canonical(buffer.path)) &&
-      !matchesDisk(buffer)).sort(([left], [right]) => left.localeCompare(right));
+    const documents = captured.request.documents.filter(document => {
+      if (!document.is_dirty) return false;
+      const filename = canonical(document.path);
+      if (standalonePaths.has(filename)) return true;
+      return (relevantPaths.has(filename) || inputPathSet.has(filename)) && !matchesDisk(captured.texts.get(document.id)!());
+    });
+    const inputBuffers = documents.filter(document => inputPathSet.has(canonical(document.path)))
+      .map(document => [document.id, captured.texts.get(document.id)!()]);
     return JSON.stringify([captured.request.workspace, captured.request.candidates, buffers,
-      documents, captured.request.editor_fallback, [...schemaPathSet].sort(), schemaBuffers]);
+      documents, captured.request.editor_fallback, [...inputPathSet].sort(), inputBuffers,
+      captured.request.standalone_candidate_ids, captured.request.standalone_excluded_roots]);
   }
   function captureSignatureChanges(left: string, right: string) {
-    const names = ["workspace", "candidates", "dirty-buffers", "dirty-documents", "editor-fallback", "schema-paths", "dirty-schemas"];
+    const names = ["workspace", "candidates", "dirty-buffers", "dirty-documents", "editor-fallback", "input-paths", "dirty-inputs",
+      "standalone-hints", "standalone-exclusions"];
     try {
       const before: unknown[] = JSON.parse(left);
       const after: unknown[] = JSON.parse(right);
@@ -502,7 +520,15 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
       if (filename.endsWith(".py") && inside(state.root, filename) &&
           (document.isDirty || document.uri.scheme === "untitled") && !isGeneratedRuntime(filename)) candidates.add(filename);
     }
-    const allowed = new Set(candidates);
+    const allowed = new Set([canonical(path.join(state.root, "pyproject.toml")), ...candidates]);
+    const workspacePath = path.resolve(state.folder.uri.fsPath);
+    for (const document of documents) {
+      const filename = localPath(document)!;
+      if (document.isDirty && document.uri.scheme === "file" &&
+          path.basename(document.uri.fsPath).toLowerCase() === "pyproject.toml" &&
+          path.basename(filename).toLowerCase() === "pyproject.toml" &&
+          inside(workspacePath, path.resolve(document.uri.fsPath)) && inside(state.root, filename)) allowed.add(filename);
+    }
     for (const filename of candidates) {
       if (!inside(state.root, filename)) throw new Error("Source escapes workspace");
       let parent = path.dirname(filename);
@@ -517,9 +543,18 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
     // The first document filter admitted only non-null local paths; IDs also key texts.
     const inventory = documents.map(document => ({ id: document.uri.toString(), path: localPath(document)!, version: document.version, is_dirty: document.isDirty }));
     inventory.sort((a, b) => a.id.localeCompare(b.id));
+    // Keep external SDL buffer metadata, but discover raw document projects only in their owning folder.
+    const standalone_candidate_ids = inventory.filter(document =>
+      isStandaloneGraphqlUri(vscode.Uri.parse(document.id)) && path.extname(document.path).toLowerCase() === ".graphql" &&
+      workspaceOwner(document.path)?.uri.toString() === state.folder.uri.toString()).map(document => document.id);
+    const standalone_excluded_roots = [...new Set((vscode.workspace.workspaceFolders ?? [])
+      .filter(folder => folder.uri.scheme === "file")
+      .map(folder => canonical(folder.uri.fsPath))
+      .filter(folder => folder !== state.root && inside(state.root, folder)))].sort();
     const buffers = documents.filter(document => allowed.has(localPath(document)!)).map(document => ({ path: localPath(document)!, version: document.version, text: document.getText(), is_dirty: document.isDirty }));
     buffers.sort((a, b) => a.path.localeCompare(b.path));
     const request: CapturedRequest = { workspace: state.root, candidates: [...candidates].sort(), buffers, documents: inventory,
+      standalone_candidate_ids, standalone_excluded_roots,
       editor_fallback: vscode.workspace.getConfiguration("graphqlDesk", state.folder.uri).get("project", null) };
     const managedToml = managedProjectTomlStubPaths.get(state.root);
     if (managedToml) {
@@ -530,7 +565,17 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
         request.managed_pyright_previous_stub_path = managedToml.previousValue;
       }
     }
-    const texts = new Map(documents.map(document => [document.uri.toString(), { path: localPath(document)!, version: document.version, text: document.getText(), is_dirty: document.isDirty }]));
+    const texts = new Map(documents.map(document => {
+      const filename = localPath(document)!;
+      const version = document.version;
+      const dirty = document.isDirty;
+      let captured: CapturedBuffer | undefined;
+      const read = () => {
+        if (document.isClosed || document.version !== version || document.isDirty !== dirty) throw new Error("Open document changed");
+        return captured ??= { path: filename, version, text: document.getText(), is_dirty: dirty };
+      };
+      return [document.uri.toString(), read] as const;
+    }));
     return { request, texts, diskCandidates };
   }
   // Coalesce analysis work; config transactions need each captured text's reply.
@@ -653,7 +698,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
     check(ticket, token, state, pollAbort?.signal);
     const wanted = revisions(state);
     const revisionSignature = JSON.stringify(wanted);
-    if (!refreshTarget && state.cached && captureSignature(captured, state.cached.schemaPaths) === state.cached.signature &&
+    if (!refreshTarget && state.cached && captureSignature(captured, state.cached.inputPaths, state.standalonePaths) === state.cached.signature &&
         state.cached.revisionSignature === revisionSignature) {
       if (allowPolling && !state.cached.pollingPrepared) { reconcilePolling(state); state.cached.pollingPrepared = true; }
       return state.cached;
@@ -668,12 +713,19 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
       check(ticket, token, state, abort?.signal);
       state.targets = prepared.remote_schemas;
       state.revisions = prepared.remote_revisions;
+      const standalonePaths = new Set((prepared.local_documents ?? []).map(document => canonical(document.canonical_path)));
+      const inputPaths = [...prepared.local_schemas, ...(prepared.local_documents ?? [])].map(input => input.path);
+      const authorizedPaths = new Set(inputPaths.map(canonical));
+      const documentPaths = new Map(captured.request.documents.map(item => [item.id, item.path]));
       const schema_buffers = prepared.required_buffers.map(id => {
-        if (!captured.texts.has(id)) throw new Error("Missing schema buffer");
-        return captured.texts.get(id)!;
+        const document = documentPaths.get(id);
+        const read = captured.texts.get(id);
+        if (!document || !read || !authorizedPaths.has(canonical(document))) throw new Error("Unexpected GraphQL input buffer");
+        return read();
       });
-      const watchPaths = new Set(prepared.local_schemas.map(schema => schema.path));
-      // Keep prior schema repair watches until every invalid project config is fixed.
+      state.standalonePaths = standalonePaths;
+      const watchPaths = new Set(inputPaths);
+      // Keep prior input repair watches until every invalid project config is fixed.
       if (prepared.configuration_diagnostics.length) {
         for (const filename of state.watches.keys()) watchPaths.add(filename);
       }
@@ -707,15 +759,14 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
       check(ticket, token, state, abort?.signal);
       const latest = await capture(state);
       check(ticket, token, state, abort?.signal);
-      const schemaPaths = prepared.local_schemas.map(schema => schema.path);
-      if (captureSignature(latest, schemaPaths) !== captureSignature(captured, schemaPaths)) throw new Error("Capture changed");
+      if (captureSignature(latest, inputPaths, standalonePaths) !== captureSignature(captured, inputPaths, standalonePaths)) throw new Error("Capture changed");
       configurationDiagnostics(state.folder.uri.toString(), prepared.configuration_diagnostics);
       const latestRevisions = revisions(state);
       if (state.revisions.some(active => !latestRevisions.some(current => key(current) === key(active) && current.revision === active.revision))) throw new Error("Credentials changed during analysis");
       if (refreshStatus && !pollAbort) report(refreshStatus === "ready" ? "Schema refreshed." : "Schema refresh failed; this schema is unavailable for analysis.");
       // Bind newly discovered targets before computing the credential freshness key.
       const result = { bundle, request, ticket, preferences: prepared.project_preferences, pollingPrepared: allowPolling,
-        schemaPaths, signature: captureSignature(captured, schemaPaths),
+        inputPaths, signature: captureSignature(captured, inputPaths, standalonePaths),
         revisionSignature: JSON.stringify(latestRevisions) };
       state.cached = result;
       const candidates = new Set(captured.request.candidates);
@@ -734,9 +785,14 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
     if (!trusted() || token?.isCancellationRequested) return null;
     const state = await stateFor(value);
     if (!state || token?.isCancellationRequested) return null;
+    const uri = vscode.Uri.parse(value.uri);
+    const standalone = isStandaloneGraphqlUri(uri);
+    if (standalone && state.cached && !isDeclaredStandalone(uri) &&
+        state.cached.request.documents.some(document => canonical(document.path) === canonical(uri.fsPath))) return null;
     try {
       const result = await enqueue(state, () => build(state));
       if (token?.isCancellationRequested || !trusted() || states.get(state.root) !== state) return null;
+      if (standalone && !isDeclaredStandalone(uri)) return null;
       if (result) status(result.bundle.unavailable_schemas.length ? "Schema unavailable" : null);
       return result?.bundle ?? null;
     }
@@ -753,7 +809,8 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
         check(cached.ticket, undefined, state);
         const latest = await capture(state);
         check(cached.ticket, undefined, state);
-        if (captureSignature(latest, cached.schemaPaths) !== cached.signature || JSON.stringify(revisions(state)) !== cached.revisionSignature) { clearCache(state, "current-snapshot-stale"); return false; }
+        if (captureSignature(latest, cached.inputPaths, state.standalonePaths) !== cached.signature ||
+            JSON.stringify(revisions(state)) !== cached.revisionSignature) { clearCache(state, "current-snapshot-stale"); return false; }
         // A concurrent publication may rotate only GraphQL Desk's owned TOML stubPath
         // after this analysis snapshot was captured. Keep the snapshot's content, but
         // ask freshness to normalize the exact currently-owned setting value.
@@ -761,7 +818,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
         check(cached.ticket, undefined, state);
         const final = await capture(state);
         check(cached.ticket, undefined, state);
-        const current = reply.current && captureSignature(final, cached.schemaPaths) === captureSignature(latest, cached.schemaPaths) &&
+        const current = reply.current && captureSignature(final, cached.inputPaths, state.standalonePaths) === cached.signature &&
           JSON.stringify(revisions(state)) === cached.revisionSignature;
         if (!current) clearCache(state, "current-check-failed");
         return current;
@@ -790,7 +847,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
         check(cached.ticket, token, state);
         const latest = await capture(state);
         check(cached.ticket, token, state);
-        const signature = captureSignature(latest, cached.schemaPaths);
+        const signature = captureSignature(latest, cached.inputPaths, state.standalonePaths);
         if (signature !== cached.signature || JSON.stringify(revisions(state)) !== cached.revisionSignature) {
           clearCache(state, "artifacts-capture-stale");
           skip(`analysis-snapshot-stale:${captureSignatureChanges(cached.signature, signature)}`); return null;
@@ -806,7 +863,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
         failureReason = "artifact-freshness-check-failed";
         const final = await capture(state);
         check(cached.ticket, token, state);
-        const finalSignature = captureSignature(final, cached.schemaPaths);
+        const finalSignature = captureSignature(final, cached.inputPaths, state.standalonePaths);
         if (finalSignature !== cached.signature || JSON.stringify(revisions(state)) !== cached.revisionSignature) {
           clearCache(state, "artifacts-final-capture-stale");
           skip("analysis-snapshot-stale"); return null;
@@ -985,6 +1042,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
     for (const [uri, folder] of folders) if (!folderWatches.has(uri)) {
       const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, "**/*"));
       const sourceChanged = (resource: Uri) => {
+        if (isStandaloneGraphqlUri(resource) && ![...states.values()].some(state => watchesInput(state, canonical(resource.fsPath)))) return;
         if (resource?.scheme === "file" && pendingGenerationRemovals.size) {
           const filename = generationRemovalKey(resource.fsPath);
           if (pendingGenerationRemovals.delete(filename)) {
@@ -1127,6 +1185,8 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
       if (event !== "onDidChangeConfiguration" && extensionSettingsDocument(document)) return;
       const filename = event !== "onDidChangeConfiguration" && document ? localPath(document) : null;
       if (filename && analysisGenerationStagingFile(filename)) return;
+      if (filename && document && isStandaloneGraphqlUri(document.uri) &&
+          ![...states.values()].some(state => watchesInput(state, filename))) return;
       if (filename && document?.uri?.scheme === "file" &&
           [".py", ".pyi", ".typed"].includes(path.extname(filename).toLowerCase())) {
         // Pylance can close a clean generated document after its owned file was removed.
@@ -1148,7 +1208,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
       if (document && event !== "onDidChangeConfiguration" && (!filename ||
           (!(vscode.workspace.workspaceFolders ?? []).some(folder => folder.uri.scheme === "file" &&
             inside(canonical(folder.uri.fsPath), filename)) &&
-           ![...states.values()].some(state => watchesSchema(state, filename))))) return;
+           ![...states.values()].some(state => watchesInput(state, filename))))) return;
       if (event !== "onDidChangeConfiguration" && document?.uri?.scheme === "file" &&
           ownedAnalysisPaths.has(canonical(document.uri.fsPath)) && !(event === "onDidChangeTextDocument" && document.isDirty)) return;
       if (event === "onDidChangeConfiguration" && change?.affectsConfiguration &&
@@ -1174,7 +1234,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
     }));
   }
   reconcileFolderWatches();
-  return { analyze, isCurrent, artifacts, doctor, quarantine, editPyrightConfig, configFile, resetConfigWorkspace, isTrusted: trusted, snapshot, mapSnapshot, resolveUri, clientDirectives, refresh, invalidate,
+  return { analyze, isCurrent, artifacts, doctor, quarantine, editPyrightConfig, configFile, resetConfigWorkspace, isTrusted: trusted, isDeclaredStandalone, snapshot, mapSnapshot, resolveUri, clientDirectives, refresh, invalidate,
     noteOwnedGenerationRemoval(removed: string) {
       if (disposed) return;
       // Hold one cleanup burst separately from the history of delivered events.
@@ -1230,6 +1290,6 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
     },
     dispose() { disposed = true; epoch += 1; for (const root of states.keys()) dropState(root); interpreters.clear(); for (const handles of folderWatches.values()) handles.forEach(handle => handle.dispose()); folderWatches.clear(); folderWatchRoots.clear(); ownedAnalysisPaths.clear(); ownedAnalysisDirectories.clear(); pendingGenerationRemovals.clear(); ownedProjectConfigHashes.clear(); pendingOwnedProjectConfigWrites.clear(); for (const temporary of ownedProjectConfigTemporaryPaths.values()) clearTimeout(temporary.timer); ownedProjectConfigTemporaryPaths.clear(); managedProjectTomlStubPaths.clear(); recentDiskInvalidations.clear(); subscriptions.forEach(item => item.dispose()); } };
 }
-export = { createAnalysisController };
+export = { createAnalysisController, isStandaloneGraphqlUri };
 
 

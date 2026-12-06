@@ -33,6 +33,7 @@ from .source_graph import (
     DocumentIdentity,
     GraphDiagnostic,
     ModuleDependency,
+    ModuleImport,
     ModuleSnapshot,
     ProjectSources,
     resolve_module_imports,
@@ -306,6 +307,7 @@ def _module_facts(
     roots: Mapping[str, Path],
     source_roots: Mapping[str, tuple[Path, ...]],
     entrypoints: Mapping[str, tuple[str, ...] | None],
+    standalone_imports: tuple[ModuleImport, ...],
 ) -> tuple[ScanModule, ...]:
     identities = {(item.project, item.module): item for item in modules}
     if len(identities) != len(modules):
@@ -336,10 +338,12 @@ def _module_facts(
         parent = Path(relative_path).parent.as_posix()
         areas[key] = "(root)" if parent == "." else parent
 
-    edges = resolve_module_imports(modules)
+    python_imports = resolve_module_imports(
+        tuple(item for item in modules if item.source_format == "python")
+    )
     outgoing: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
     incoming: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
-    for edge in edges:
+    for edge in (*python_imports, *standalone_imports):
         source = (edge.importer.project, edge.importer.module)
         target = (edge.imported.project, edge.imported.module)
         if source in identities and target in identities:
@@ -562,6 +566,12 @@ def build_scan_graph(
         )
     )
     ordered_definitions, assigned_ids = _assign_ids(definitions, definition_contexts)
+    standalone_imports = tuple(
+        ModuleImport(item.module, item.document.module)
+        for item in sources.document_imports
+        if (target := indexed.get(item.document)) is not None
+        and target.call.source_format == "graphql"
+    )
     return ScanGraph(
         ordered_definitions,
         _module_facts(
@@ -570,6 +580,7 @@ def build_scan_graph(
             roots,
             {} if source_roots is None else source_roots,
             {} if entrypoints is None else entrypoints,
+            standalone_imports,
         ),
         _fragment_edges(
             definitions, definition_contexts, definition_printed, assigned_ids

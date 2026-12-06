@@ -1065,7 +1065,11 @@ function registerLanguageFeatures(vscode: typeof import("vscode"), options: Regi
     isCurrent: async (...args) => !disposed && await options.isCurrent(...args) && !disposed,
   });
   const guardedEditCommand = `graphqlDesk.applyGuardedEdit.${++guardedEditCommandSequence}`;
-  const selector = [{ language: "python", scheme: "file" }, { language: "python", scheme: "untitled" }];
+  const selector = [
+    { language: "python", scheme: "file" },
+    { language: "python", scheme: "untitled" },
+    { language: "graphql", scheme: "file", pattern: "**/*.graphql" },
+  ];
   const snapshot = options.snapshot ?? ((document: TextDocument) => ({ uri: document.uri.toString(), version: document.version, text: document.getText() }));
   const range = (document: TextDocument, span: Span) => new vscode.Range(document.positionAt(span.start), document.positionAt(span.end));
   const collection = vscode.languages.createDiagnosticCollection("graphql-desk");
@@ -1176,7 +1180,8 @@ function registerLanguageFeatures(vscode: typeof import("vscode"), options: Regi
           return action;
         });
         if (!current()) return [];
-        if (document.uri.scheme === "file" && (!context.only || context.only.contains(vscode.CodeActionKind.RefactorExtract)) && selection &&
+        if (document.languageId === "python" && document.uri.scheme === "file" &&
+            (!context.only || context.only.contains(vscode.CodeActionKind.RefactorExtract)) && selection &&
             selection.start < selection.end && await service.extractFragment(snapshot(document), selection, token) && current()) {
           const action = new vscode.CodeAction("Extract GraphQL fragment", vscode.CodeActionKind.RefactorExtract);
           action.command = { command: "graphqlDesk.extractFragment", title: action.title,

@@ -45,7 +45,7 @@ const { createHash }: typeof import("node:crypto") = require("node:crypto");
 const { fileURLToPath }: typeof import("node:url") = require("node:url");
 const { TextDocument }: typeof import("vscode-languageserver-textdocument") = require("vscode-languageserver-textdocument");
 require("./minimatchCompatibility");
-const { createAnalysisController }: typeof import("./analysisController") = require("./analysisController");
+const { createAnalysisController, isStandaloneGraphqlUri }: typeof import("./analysisController") = require("./analysisController");
 const { registerLanguageFeatures }: typeof import("./languageFeatures") = require("./languageFeatures");
 const { createRenameLanguageClient }: typeof import("./renameLanguageClient") = require("./renameLanguageClient");
 const { registerHighlighting }: typeof import("./highlighting") = require("./highlighting");
@@ -959,7 +959,8 @@ function activate(context: ExtensionContext) {
     } else if (invalidateTypes) clearAllFactoryDiagnostics();
     const ticket = invalidateTypes ? ++generation : generation;
     const parsed = sourceUri ? vscode.Uri.parse(sourceUri) : null;
-    const targetedSource = parsed?.scheme === "file" && path.extname(parsed.fsPath).toLowerCase() === ".py";
+    const targetedSource = parsed?.scheme === "file" &&
+      (path.extname(parsed.fsPath).toLowerCase() === ".py" || controller.isDeclaredStandalone(parsed));
     const quarantineContext: QuarantineContext = { previousByFolder: new Map(), refined: new Set() };
     const quarantine = trackPublication(publications, (invalidateTypes ? quarantinePublishedTyping(sourceUri, ticket, !targetedSource,
       sourceRanges, null, null, !sourceUri) : Promise.resolve([]))
@@ -974,20 +975,18 @@ function activate(context: ExtensionContext) {
     for (const document of vscode.workspace.textDocuments) language?.close(document.uri);
     timer = setTimeout(() => {
       if (disposing || disposed) return;
-      const editors = vscode.window.visibleTextEditors.filter(editor => editor.document.languageId === "python");
-      const publishers = new Set<TextEditor>();
+      const editors = vscode.window.visibleTextEditors.filter(editor => editor.document.languageId === "python" ||
+        (editor.document.languageId === "graphql" && isStandaloneGraphqlUri(editor.document.uri)));
       const workspaceRoots = new Set<string>();
       for (const editor of editors) {
-        const folder = vscode.workspace.getWorkspaceFolder(editor.document.uri);
-        if (!folder) continue;
-        const root = path.resolve(folder.uri.fsPath);
-        if (workspaceRoots.has(root)) continue;
-        workspaceRoots.add(root);
-        publishers.add(editor);
-      }
-      for (const editor of editors) {
         void Promise.allSettled([language.refresh(editor.document), highlighting.refresh(editor)]).then(() => {
-          if (!publishers.has(editor) || disposing || disposed || ticket !== generation) return;
+          if (disposing || disposed || ticket !== generation || token.isCancellationRequested) return;
+          if (editor.document.languageId === "graphql" && !controller.isDeclaredStandalone(editor.document.uri)) return;
+          const folder = vscode.workspace.getWorkspaceFolder(editor.document.uri);
+          if (!folder) return;
+          const root = path.resolve(folder.uri.fsPath);
+          if (workspaceRoots.has(root)) return;
+          workspaceRoots.add(root);
           return quarantine.then(() => {
             if (disposing || disposed || ticket !== generation) return;
             return trackPublication(publications, publishTypes(editor, ticket, token, quarantineContext, recoveryAttempt));

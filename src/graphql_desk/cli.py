@@ -28,10 +28,14 @@ from .config import (
     parse_project_settings,
 )
 from .doctor import collect_project_health, terminal_health_report
-from .document_validation import validate_indexed_document
+from .document_validation import (
+    registered_document_validator,
+    validate_indexed_document,
+)
 from .factory_generation import FactoryArtifacts, generate_project_factory_artifacts
 from .field_usage import FieldUsageOptions, field_usage_diagnostics
 from .fragments import (
+    FragmentIndex,
     SchemaContext,
     index_fragments,
     unused_colocated_fragment_diagnostics,
@@ -65,7 +69,9 @@ from .source_graph import (
     ModuleSnapshot,
     resolve_project,
 )
+from .source_maps import SourceMapBuilder, offset_to_position
 from .source_selection import project_python_candidates, select_project_sources
+from .standalone import read_standalone_sources
 
 
 class _Parser(argparse.ArgumentParser):
@@ -176,6 +182,112 @@ def _project_diagnostic(
     code: str, message: str, *, schema: str | None = None
 ) -> CheckDiagnostic:
     return CheckDiagnostic("error", code, message, schema=schema)
+
+
+def _declared_document_paths(config: ProjectConfig) -> set[Path]:
+    return {path.resolve() for schema in config.schemas for path in schema.documents}
+
+
+def _standalone_indexes(
+    config: ProjectConfig,
+    contexts: Mapping[tuple[str, str | None], SchemaContext],
+    project: str,
+) -> tuple[tuple[ModuleSnapshot, ...], dict[str, FragmentIndex]]:
+    snapshots: list[ModuleSnapshot] = []
+    indexes: dict[str, FragmentIndex] = {}
+    for schema in config.schemas:
+        context = contexts.get((project, schema.name))
+        if not schema.documents or context is None:
+            continue
+        modules, sources = read_standalone_sources(config, schema, project)
+        snapshots.extend(modules)
+        indexes[schema.name] = index_fragments(
+            sources, schemas={(project, schema.name): context}
+        )
+    return tuple(snapshots), indexes
+
+
+def _extend_document_index(
+    python: FragmentIndex, standalone: Mapping[str, FragmentIndex]
+) -> FragmentIndex:
+    return FragmentIndex(
+        (
+            *python.documents,
+            *(item for index in standalone.values() for item in index.documents),
+        ),
+        (
+            *python.diagnostics,
+            *(item for index in standalone.values() for item in index.diagnostics),
+        ),
+        (
+            *python.unavailable,
+            *(item for index in standalone.values() for item in index.unavailable),
+        ),
+        python.rejected_calls,
+    )
+
+
+def _check_standalone_documents(
+    config: ProjectConfig,
+    context: SchemaContext,
+    workspace: Path,
+    modules: tuple[ModuleSnapshot, ...],
+    index: FragmentIndex,
+) -> tuple[CheckDiagnostic, ...]:
+    source_texts = {module.module: module.source for module in modules}
+    issues = list(index.diagnostics)
+    validator = registered_document_validator(
+        context,
+        owners={
+            DocumentIdentity(document.call.module, document.call.range): document
+            for document in index.documents
+        },
+        modules=SourceMapBuilder(modules),
+        client_directives=config.client_directives,
+        include_deprecations=True,
+    )
+    for document in index.documents:
+        try:
+            issues.extend(validator(document))
+        except (GraphQLError, RuntimeError, TypeError, ValueError):
+            issues.append(
+                GraphDiagnostic(
+                    document.call.module,
+                    "analysis-unavailable",
+                    "The configured GraphQL document could not be checked.",
+                    Span(0, 0),
+                )
+            )
+
+    diagnostics: list[CheckDiagnostic] = []
+    for issue in issues:
+        file = issue.module.module.removeprefix("graphql:")
+        path = config.root / file
+        source = source_texts.get(issue.module.module)
+        start = end = None
+        if source is not None and issue.code != "analysis-unavailable":
+            span = issue.range
+            start = offset_to_position(source, span.start, encoding="codepoint")
+            if span.end > span.start:
+                end = offset_to_position(source, span.end - 1, encoding="codepoint")
+        diagnostics.append(
+            CheckDiagnostic(
+                "warn" if issue.code in _WARNING_CODES else "error",
+                issue.code,
+                issue.message,
+                range=issue.range,
+                schema=context.schema_name,
+                file=file,
+                line=start.line + 1 if start else None,
+                column=start.character + 1 if start else None,
+                end_line=end.line + 1 if end else None,
+                end_column=end.character + 1 if end else None,
+                workflow_file=path.relative_to(workspace).as_posix()
+                if path.is_relative_to(workspace)
+                else None,
+            )
+        )
+    return tuple(diagnostics)
 
 
 def _version(distribution: str) -> str:
@@ -394,11 +506,7 @@ def check(
             )
             for source in files
         )
-        sources = resolve_project(
-            modules,
-            bindings=(project_bindings(project_config, project_id=project_id),),
-            collect_document_imports=project_config.check_colocated_fragments,
-        )
+
     except (OSError, RuntimeError, UnicodeError, ValueError):
         return (
             _project_diagnostic(
@@ -434,7 +542,7 @@ def check(
     def check_diagnostic(item: GraphDiagnostic) -> CheckDiagnostic:
         return _check_diagnostic(item, source_texts, source_files, workflow_files)
 
-    diagnostics = [check_diagnostic(item) for item in sources.diagnostics]
+    diagnostics: list[CheckDiagnostic] = []
     schema_contexts: dict[tuple[str, str | None], SchemaContext] = {}
     for schema_config in selected_schemas:
         try:
@@ -461,32 +569,65 @@ def check(
         if schema_config.name == "default":
             schema_contexts[(project_id, None)] = schema_context
 
-    calls = tuple(
-        call
-        for call in sources.calls
-        if (
-            schema is None
-            or call.schema_name == schema
-            or (schema == "default" and call.schema_name is None)
-        )
-        and (project_id, call.schema_name) in schema_contexts
-    )
-    persisted = tuple(
-        item
-        for item in sources.persisted
-        if schema is None
-        or item.schema_name == schema
-        or (schema == "default" and item.schema_name is None)
-    )
-    selected_sources = replace(
-        sources, calls=calls, diagnostics=(), persisted=persisted
-    )
     try:
+        standalone_modules, standalone = _standalone_indexes(
+            project_config, schema_contexts, project_id
+        )
+        sources = resolve_project(
+            modules,
+            bindings=(
+                project_bindings(
+                    project_config,
+                    project_id=project_id,
+                    standalone_documents=tuple(
+                        item
+                        for index in standalone.values()
+                        for item in index.documents
+                    ),
+                ),
+            ),
+            collect_document_imports=project_config.check_colocated_fragments,
+        )
+        diagnostics.extend(check_diagnostic(item) for item in sources.diagnostics)
+        selected_sources = replace(
+            sources,
+            calls=tuple(
+                call
+                for call in sources.calls
+                if (
+                    schema is None
+                    or call.schema_name == schema
+                    or (schema == "default" and call.schema_name is None)
+                )
+                and (project_id, call.schema_name) in schema_contexts
+            ),
+            diagnostics=(),
+            persisted=tuple(
+                item
+                for item in sources.persisted
+                if schema is None
+                or item.schema_name == schema
+                or (schema == "default" and item.schema_name is None)
+            ),
+        )
+        for name, standalone_index in standalone.items():
+            diagnostics.extend(
+                _check_standalone_documents(
+                    project_config,
+                    schema_contexts[(project_id, name)],
+                    workspace_root,
+                    standalone_modules,
+                    standalone_index,
+                )
+            )
         index = index_fragments(selected_sources, schemas=schema_contexts)
         diagnostics.extend(check_diagnostic(item) for item in index.diagnostics)
+        persisted_index = _extend_document_index(index, standalone)
         diagnostics.extend(
             check_diagnostic(item)
-            for item in collect_persisted_manifests(selected_sources, index).diagnostics
+            for item in collect_persisted_manifests(
+                selected_sources, persisted_index
+            ).diagnostics
         )
         diagnostics.extend(
             check_diagnostic(item)
@@ -550,6 +691,7 @@ def check(
             item.code,
             item.message,
             item.module,
+            item.file,
             item.range,
             item.schema,
         )
@@ -558,7 +700,7 @@ def check(
         sorted(
             unique.values(),
             key=lambda item: (
-                item.module.module if item.module else "",
+                item.module.module if item.module else item.file or "",
                 item.range.start if item.range else -1,
                 item.schema or "",
                 item.code,
@@ -847,8 +989,9 @@ def _report_diagnostics(
         before = source[: diagnostic.range.start]
         line = before.count("\n") + 1
         column = len(before.rsplit("\n", 1)[-1].removesuffix("\r")) + 1
+        name = diagnostic.module.module.removeprefix("graphql:")
         print(
-            f"{diagnostic.module.module}:{line}:{column}: {diagnostic.message}",
+            f"{name}:{line}:{column}: {diagnostic.message}",
             file=sys.stderr,
         )
 
@@ -860,10 +1003,14 @@ def _report_check_diagnostics(
 ) -> None:
     for diagnostic in _visible_check_diagnostics(diagnostics, level=level):
         location = ""
-        if diagnostic.module is not None and diagnostic.range is not None:
-            location = (
-                f"{diagnostic.module.module}:{diagnostic.line}:{diagnostic.column}: "
+        name = diagnostic.module.module if diagnostic.module else diagnostic.file
+        if name is not None and diagnostic.range is not None:
+            position = (
+                f":{diagnostic.line}:{diagnostic.column}"
+                if diagnostic.line is not None
+                else ""
             )
+            location = f"{name}{position}: "
         elif diagnostic.schema is not None:
             location = f"schema {diagnostic.schema}: "
         print(
@@ -890,9 +1037,10 @@ def _escape_workflow_value(value: str, *, property_value: bool = False) -> str:
 
 def _workflow_annotation(diagnostic: CheckDiagnostic) -> str | None:
     annotation_file = diagnostic.workflow_file
-    if diagnostic.module is not None and annotation_file is None:
-        return None
-    if diagnostic.module is None:
+    if diagnostic.module is not None or diagnostic.range is not None:
+        if annotation_file is None:
+            return None
+    else:
         annotation_file = diagnostic.file
     command = {"error": "error", "warn": "warning", "info": "notice"}[
         diagnostic.severity
@@ -940,6 +1088,23 @@ def _json_check_diagnostic(diagnostic: CheckDiagnostic) -> dict[str, str | int]:
     return {key: value for key, value in fields.items() if value is not None}
 
 
+def _check_annotation_destination(destination: Path, config_path: Path | None) -> None:
+    try:
+        selected = effective_project(Path.cwd(), explicit_config=config_path)
+    except (OSError, RuntimeError, ValueError):
+        # Check already reported the configuration failure. Keep its annotations.
+        return
+    if selected is None:
+        return
+    documents = _declared_document_paths(selected.config)
+    if documents and (
+        destination.resolve() in documents
+        or destination.exists()
+        and any(path.is_file() and destination.samefile(path) for path in documents)
+    ):
+        raise ValueError("Annotation output cannot overwrite a configured document")
+
+
 def _generate_persisted(
     config_path: Path | None,
     schema_name: str | None,
@@ -972,7 +1137,11 @@ def _generate_persisted(
         if not config.authoring_roots:
             raise ValueError("authoring_roots are required for source omission")
         authoring_modules = validate_authoring_separation(
-            selected_files, config.authoring_roots
+            selected_files,
+            config.authoring_roots,
+            retained_documents=f"{config.generated_package}.documents"
+            if any(schema.documents for schema in config.schemas)
+            else None,
         )
     modules = tuple(
         ModuleSnapshot(
@@ -987,6 +1156,7 @@ def _generate_persisted(
     )
     protected = {
         config.path.resolve(),
+        *_declared_document_paths(config),
         *(
             schema.origin.local_path.resolve()
             for schema in config.schemas
@@ -1001,8 +1171,6 @@ def _generate_persisted(
         raise ValueError("Persisted output cannot overwrite project inputs")
     selected_schemas = tuple(schema for schema, _ in destinations)
     selected_config = replace(config, schemas=selected_schemas)
-    bindings = project_bindings(selected_config, project_id=project_id)
-    sources = resolve_project(modules, bindings=(bindings,))
     schema_contexts: dict[tuple[str, str | None], SchemaContext] = {}
     for schema_config in selected_schemas:
         loaded_schema = (
@@ -1013,13 +1181,28 @@ def _generate_persisted(
         token = f"persisted-cli:{project_id}:{schema_config.name}"
         context = SchemaContext(schema_config.name, loaded_schema, token)
         schema_contexts[(project_id, schema_config.name)] = context
-        if bindings.default_schema == schema_config.name:
+        if selected_schemas == (schema_config,) and schema_config.name == "default":
             schema_contexts[(project_id, None)] = context
-    index = index_fragments(sources, schemas=schema_contexts)
+    standalone_modules, standalone = _standalone_indexes(
+        selected_config, schema_contexts, project_id
+    )
+    bindings = project_bindings(
+        selected_config,
+        project_id=project_id,
+        standalone_documents=tuple(
+            item for index in standalone.values() for item in index.documents
+        ),
+    )
+    sources = resolve_project(modules, bindings=(bindings,))
+    modules += standalone_modules
+    index = _extend_document_index(
+        index_fragments(sources, schemas=schema_contexts), standalone
+    )
     indexed = {
         DocumentIdentity(document.call.module, document.call.range): document
         for document in index.documents
     }
+
     validation_errors: list[GraphDiagnostic] = []
     for declaration in sources.persisted:
         document = indexed.get(declaration.document)
@@ -1198,6 +1381,7 @@ def _scan(
         resolved_destination = destination.resolve()
         protected = {
             project.path.resolve(),
+            *_declared_document_paths(project),
             *(
                 item.origin.local_path.resolve()
                 for item in project.schemas
@@ -1319,6 +1503,7 @@ def _generate_schema(
             protected.add(origin.local_path.resolve())
         if project is not None:
             protected.add(project.path.resolve())
+            protected.update(_declared_document_paths(project))
             package = project.root.joinpath(*project.generated_package.split("."))
             if destination.resolve().is_relative_to(package.resolve()):
                 raise ValueError("Schema output cannot modify the generated package")
@@ -1445,11 +1630,6 @@ def _generate_output(
         for source in source_files
     )
     bindings = project_bindings(config, project_id=project_id)
-    sources = resolve_project(
-        modules,
-        bindings=(bindings,),
-        collect_document_imports=config.check_colocated_fragments,
-    )
     contexts: dict[tuple[str, str | None], SchemaContext] = {}
     schema_contexts: list[SchemaContext] = []
     for schema in schemas:
@@ -1467,7 +1647,30 @@ def _generate_output(
         if bindings.default_schema == schema.name:
             contexts[(project_id, None)] = context
         schema_contexts.append(context)
+    standalone_modules, standalone = _standalone_indexes(config, contexts, project_id)
+    standalone_issues = tuple(
+        issue for index in standalone.values() for issue in index.diagnostics
+    )
+    if standalone_issues:
+        _report_diagnostics(standalone_issues, standalone_modules)
+        return 1
+    sources = resolve_project(
+        modules,
+        bindings=(
+            project_bindings(
+                config,
+                project_id=project_id,
+                standalone_documents=tuple(
+                    item for index in standalone.values() for item in index.documents
+                ),
+            ),
+        ),
+        collect_document_imports=config.check_colocated_fragments,
+    )
     index = index_fragments(sources, schemas=contexts)
+    if not to_stdout:
+        index = _extend_document_index(index, standalone)
+        modules += standalone_modules
     artifacts: FactoryArtifacts = generate_project_factory_artifacts(
         config,
         tuple(schema_contexts),
@@ -1478,6 +1681,11 @@ def _generate_output(
     diagnostics = artifacts.diagnostics
     if diagnostics:
         _report_diagnostics(diagnostics, modules)
+        standalone_owners = {
+            item.module for item in modules if item.source_format == "graphql"
+        }
+        if any(item.module.module in standalone_owners for item in diagnostics):
+            return 1
     if not artifacts.files:
         if not diagnostics:
             print("Schema output could not be generated.", file=sys.stderr)
@@ -1906,6 +2114,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 output_path = Path(arguments.annotations_output)
                 if not output_path.is_absolute():
                     output_path = Path.cwd() / output_path
+                _check_annotation_destination(output_path, config_path)
                 output_path.write_text(
                     "\n".join(annotations) + ("\n" if annotations else ""),
                     encoding="utf-8",

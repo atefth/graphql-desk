@@ -145,6 +145,25 @@ const analysisPage = (index: number, count: number, bytes: string | Buffer, tag 
 const analyze = { op: "analyze" as const, id: "job", schema_buffers: [] };
 const jsonLine = (value: unknown) => JSON.stringify(value) + "\n";
 
+test("prepare authenticates standalone document paths inside the selected workspace", async t => {
+  for (const outside of [false, true]) {
+    const fake = fakeSpawn();
+    const { worker, workspace } = setup(t, fake);
+    const filename = path.join(workspace, "viewer.graphql");
+    const prepared = {
+      ...reply,
+      local_documents: [{
+        project: "p", schema_name: "default", path: filename,
+        canonical_path: outside ? path.join(path.dirname(workspace), "outside.graphql") : filename,
+      }],
+    };
+    const result = worker.request(message(workspace));
+    fake.children[0].stdout.write(jsonLine(prepared));
+    if (outside) await assert.rejects(result, generic);
+    else assert.deepEqual(await result, prepared);
+  }
+});
+
 function indexedAnalysisFixture() {
   const complete = { ok: true, id: "job", unavailable_schemas: [], remote_schemas: [],
     ...bundle("from graphql_desk import gql\nfrom query_text import QUERY\nquery = gql(QUERY)\n", {
@@ -501,6 +520,7 @@ test("malformed, duplicate, nonfinite, invalid UTF8 and oversized replies kill s
 });
 
 test("stderr, process errors and unexpected exits are sanitized and force restart", async t => {
+  const stderr = t.mock.method(process.stderr, "write", () => true);
   for (const kind of ["stderr", "error", "exit", "stdin", "stdout"] as const) {
     const fake = fakeSpawn();
     const { worker, workspace } = setup(t, fake);
@@ -514,6 +534,7 @@ test("stderr, process errors and unexpected exits are sanitized and force restar
     fake.children[1].stdout.write(JSON.stringify(reply) + "\n");
     assert.deepEqual(await next, reply);
   }
+  assert.equal(stderr.mock.callCount(), 0, "worker faults must not write raw output to host stderr");
 });
 
 test("oversized request never spawns; mismatched analyze identity rejects", async t => {

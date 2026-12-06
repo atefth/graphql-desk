@@ -21,11 +21,18 @@ from .external_type_sources import (
 from .project import (
     ProjectConfigDiagnosticError,
     effective_project,
+    find_project,
     project_bindings,
     validate_project_ownership,
 )
-from .source_graph import ModuleSnapshot
+from .source import Span
+from .source_graph import GraphDiagnostic, ModuleDependency, ModuleSnapshot
 from .source_selection import SourceFile, select_project_sources
+from .standalone import (
+    MAX_DOCUMENT_BYTES,
+    StandaloneDocumentTooLarge,
+    read_standalone_document,
+)
 
 
 @dataclass(frozen=True)
@@ -118,6 +125,7 @@ class EditorPreparation:
     configuration_diagnostics: tuple[ConfigurationDiagnostic, ...] = ()
     remote_origins: tuple[RemoteSchemaOrigin, ...] = field(default=(), repr=False)
     project_preferences: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    local_documents: tuple[LocalSchemaPath, ...] = ()
 
 
 @dataclass
@@ -129,6 +137,16 @@ class _CapturedProjects:
     projects: tuple[tuple[ProjectConfig, tuple[SourceFile, ...]], ...]
     config_facts: tuple[tuple[str, str, str], ...]
     configuration_diagnostics: tuple[ConfigurationDiagnostic, ...]
+    local_documents: tuple[LocalSchemaPath, ...]
+
+
+@dataclass(frozen=True)
+class StandaloneCapture:
+    schema_name: str
+    module: ModuleSnapshot
+    diagnostic: GraphDiagnostic | None
+    disk_digest: str
+    live_digest: str
 
 
 @dataclass(frozen=True)
@@ -147,6 +165,7 @@ class EditorSnapshot:
     _remote_schemas: tuple[RemoteSchemaSnapshot, ...] = field(default=(), repr=False)
     project_configs: tuple[ProjectConfig, ...] = field(default=(), repr=False)
     external_mapping_modules: tuple[ModuleSnapshot, ...] = field(default=(), repr=False)
+    standalone_documents: tuple[StandaloneCapture, ...] = field(default=(), repr=False)
 
     @property
     def request(self) -> dict[str, object]:
@@ -253,6 +272,20 @@ def _read(path: Path) -> tuple[str, str]:
 
 def _text_digest(text: str) -> str:
     return _digest(text.encode("utf-8", "surrogatepass"))
+
+
+def _standalone_disk(
+    path: Path,
+) -> tuple[str, tuple[str, str] | None]:
+    try:
+        return read_standalone_document(path), None
+    except StandaloneDocumentTooLarge as error:
+        return "", ("document-too-large", str(error))
+    except (OSError, RuntimeError, ValueError):
+        return "", (
+            "document-unavailable",
+            "The configured GraphQL document could not be read.",
+        )
 
 
 def _owned_pyright_config_digest(
@@ -386,10 +419,18 @@ def _capture_projects(
     editor_fallback: Mapping[str, object] | None,
     managed_pyright_config_path: str | None = None,
     managed_pyright_stub_path: str | None = None,
+    standalone_candidates: tuple[Path, ...] = (),
+    standalone_excluded_roots: tuple[Path, ...] = (),
 ) -> _CapturedProjects:
     base = _path(workspace)
     if not base.is_dir():
         raise ValueError("Editor workspace must be a directory")
+    if any(_path(root) != root for root in standalone_excluded_roots):
+        raise ValueError("Standalone workspace boundaries changed during capture")
+
+    def owns_standalone(path: Path) -> bool:
+        return not any(path.is_relative_to(root) for root in standalone_excluded_roots)
+
     open_files: dict[Path, OpenBuffer] = {}
     for buffer in buffers:
         _check_version(buffer.version)
@@ -404,6 +445,17 @@ def _capture_projects(
     if any(not path.is_relative_to(base) for path in resolved_paths):
         raise ValueError("Editor source candidate escapes its workspace")
     directories = dict.fromkeys(path.parent for path in resolved_paths)
+    standalone_paths: set[Path] = set()
+    for path in standalone_candidates:
+        if path.suffix.lower() != ".graphql" or not path.is_relative_to(workspace):
+            continue
+        resolved = _path(path)
+        if (
+            resolved.is_relative_to(base)
+            and resolved.suffix.lower() == ".graphql"
+            and owns_standalone(resolved)
+        ):
+            standalone_paths.add(resolved)
     observations: dict[tuple[Path, str], _Observation] = {}
     configs: dict[Path, ProjectConfig] = {}
     config_facts: dict[str, tuple[str, str, str]] = {}
@@ -473,8 +525,12 @@ def _capture_projects(
             absent_digest,
         )
 
+    # Open GraphQL paths locate configs without authorizing document reads.
     # Complete the closed capture before any discovery or ownership helper runs.
-    for directory in directories:
+    discovery = dict.fromkeys(
+        (*directories, *(path.parent for path in sorted(standalone_paths)), base)
+    )
+    for directory in discovery:
         current = _path(directory)
         while True:
             capture_config(current / "pyproject.toml")
@@ -486,7 +542,7 @@ def _capture_projects(
         for path, resolved in zip(paths, resolved_paths, strict=True)
     ):
         raise ValueError("Editor source candidate changed during configuration capture")
-    for directory in directories:
+    for directory in discovery:
         try:
             selected = effective_project(
                 directory,
@@ -500,6 +556,12 @@ def _capture_projects(
         if selected is None:
             continue
         config = selected.config
+        if directory not in directories and not any(
+            owns_standalone(path) and (directory == base or path in standalone_paths)
+            for schema in config.schemas
+            for path in schema.documents
+        ):
+            continue
         if config.source_scope != "project":
             raise ValueError("Editor acquisition cannot authorize explicit CLI scope")
         identity = _identity(config.path)
@@ -514,6 +576,39 @@ def _capture_projects(
             _text_digest(repr(astuple(config))),
         )
     validate_project_ownership(configs.values())
+    local_documents: list[LocalSchemaPath] = []
+    for config in configs.values():
+        for schema in config.schemas:
+            for path in schema.documents:
+                # Another registered workspace owns this executable input.
+                if not owns_standalone(path):
+                    continue
+                # The config's resolved declaration is the only read authority.
+                if _path(path) != path or not path.is_relative_to(config.root):
+                    raise ValueError(
+                        "Standalone document changed during configuration capture"
+                    )
+                directory = path.parent
+                while True:
+                    capture_config(directory / "pyproject.toml")
+                    if directory == config.root:
+                        break
+                    directory = directory.parent
+                try:
+                    nearest = find_project(
+                        path.parent,
+                        workspace=config.root,
+                        config_texts=config_texts,
+                    )
+                except ProjectConfigDiagnosticError as caught_error:
+                    config_errors.setdefault(_identity(caught_error.path), caught_error)
+                    continue
+                if nearest is None or nearest.path == config.path:
+                    local_documents.append(
+                        LocalSchemaPath(
+                            config.path.as_uri(), schema.name, path, _identity(path)
+                        )
+                    )
     projects = tuple(
         (
             config,
@@ -557,6 +652,7 @@ def _capture_projects(
         projects,
         tuple(sorted(config_facts.values())),
         tuple(config_diagnostics),
+        tuple(local_documents),
     )
 
 
@@ -594,6 +690,10 @@ def _check_observations(observations: Iterable[_Observation]) -> None:
                 raise ValueError("Inputs changed during snapshot acquisition")
         elif observation.origin == "saved-missing":
             if observation.path.exists() or observation.path.is_symlink():
+                raise ValueError("Inputs changed during snapshot acquisition")
+        elif observation.origin == "standalone-disk":
+            text, failure = _standalone_disk(observation.path)
+            if (failure[0] if failure else _text_digest(text)) != observation.digest:
                 raise ValueError("Inputs changed during snapshot acquisition")
         elif (
             observation.origin == "disk"
@@ -653,6 +753,7 @@ def _preparation(captured: _CapturedProjects) -> EditorPreparation:
             (config.path.as_uri(), tuple(dict.fromkeys(config.client_directives)))
             for config, _ in captured.projects
         ),
+        captured.local_documents,
     )
 
 
@@ -664,6 +765,8 @@ def prepare_editor_snapshot(
     editor_fallback: Mapping[str, object] | None = None,
     managed_pyright_config_path: str | None = None,
     managed_pyright_stub_path: str | None = None,
+    standalone_candidates: tuple[Path, ...] = (),
+    standalone_excluded_roots: tuple[Path, ...] = (),
 ) -> EditorPreparation:
     """List configured local schema paths before reading source/schema contents.
 
@@ -680,6 +783,8 @@ def prepare_editor_snapshot(
         editor_fallback,
         managed_pyright_config_path,
         managed_pyright_stub_path,
+        standalone_candidates,
+        standalone_excluded_roots,
     )
     _check_observations(captured.observations.values())
     return _preparation(captured)
@@ -697,6 +802,8 @@ def acquire_editor_snapshot(
     remote_schemas: tuple[RemoteSchemaSnapshot, ...] = (),
     managed_pyright_config_path: str | None = None,
     managed_pyright_stub_path: str | None = None,
+    standalone_candidates: tuple[Path, ...] = (),
+    standalone_excluded_roots: tuple[Path, ...] = (),
 ) -> EditorSnapshot:
     """Acquire exact analyzer facts without processes, imports, writes or fetching.
 
@@ -723,6 +830,8 @@ def acquire_editor_snapshot(
         editor_fallback,
         managed_pyright_config_path,
         managed_pyright_stub_path,
+        standalone_candidates,
+        standalone_excluded_roots,
     )
     base, paths = captured.workspace, captured.paths
     if previous is not None:
@@ -756,6 +865,7 @@ def acquire_editor_snapshot(
     schemas: list[dict[str, object]] = []
     unavailable: list[tuple[str, str]] = []
     external_mapping_modules: list[ModuleSnapshot] = []
+    standalone_documents: list[StandaloneCapture] = []
 
     def contents(path: Path) -> tuple[str, int]:
         key = _identity(path)
@@ -968,6 +1078,65 @@ def acquire_editor_snapshot(
                     "text": text,
                 }
             )
+    project_roots = {
+        config.path.as_uri(): config.root for config, _ in captured.projects
+    }
+    for document in captured.local_documents:
+        path, canonical_path = document.path, document.canonical_path
+        buffer = open_files.get(canonical_path)
+        text, failure = _standalone_disk(path)
+        disk_digest = failure[0] if failure else _text_digest(text)
+        live_digest = disk_digest
+        observations[(path, "standalone-disk")] = _Observation(
+            path,
+            canonical_path,
+            "standalone-disk",
+            None,
+            disk_digest,
+        )
+        version = generation
+        if buffer is not None:
+            text = buffer.text
+            failure = (
+                ("document-too-large", "The configured GraphQL document exceeds 8 MiB.")
+                if len(text) > MAX_DOCUMENT_BYTES
+                or len(text.encode("utf-8", "surrogatepass")) > MAX_DOCUMENT_BYTES
+                else None
+            )
+            version = buffer.version
+            live_digest = failure[0] if failure else _text_digest(text)
+            observations[(path, "standalone-buffer")] = _Observation(
+                path,
+                canonical_path,
+                "standalone-buffer",
+                version,
+                live_digest,
+            )
+        relative = path.relative_to(project_roots[document.project]).as_posix()
+        module = ModuleSnapshot(
+            document.project,
+            f"graphql:{relative}",
+            path.as_uri(),
+            version,
+            "" if failure else text,
+            source_format="graphql",
+        )
+        diagnostic = (
+            GraphDiagnostic(
+                ModuleDependency(
+                    module.project, module.module, module.uri, module.version
+                ),
+                *failure,
+                Span(0, 0),
+            )
+            if failure
+            else None
+        )
+        standalone_documents.append(
+            StandaloneCapture(
+                document.schema_name, module, diagnostic, disk_digest, live_digest
+            )
+        )
     # Helpers consumed one captured config map; remaining reads are best effort.
     # Mandatory full reacquisition and the latest-job guard still govern publish.
     _check_observations(observations.values())
@@ -994,6 +1163,7 @@ def acquire_editor_snapshot(
         remote_schemas,
         tuple(config for config, _ in captured.projects),
         tuple(external_mapping_modules),
+        tuple(standalone_documents),
     )
     return snapshot.reuse_disk_sources(previous) if previous is not None else snapshot
 
@@ -1010,6 +1180,8 @@ def is_editor_snapshot_current(
     managed_pyright_previous_stub_path: str | None = None,
     managed_pyright_previous_stub_path_present: bool = False,
     managed_pyright_previous_stub_path_known: bool = False,
+    standalone_candidates: tuple[Path, ...] = (),
+    standalone_excluded_roots: tuple[Path, ...] = (),
 ) -> bool:
     """Reobserve finite inputs; a true result still needs the latest-job guard."""
     try:
@@ -1023,6 +1195,8 @@ def is_editor_snapshot_current(
             remote_schemas=remote_schemas,
             managed_pyright_config_path=managed_pyright_config_path,
             managed_pyright_stub_path=managed_pyright_stub_path,
+            standalone_candidates=standalone_candidates,
+            standalone_excluded_roots=standalone_excluded_roots,
         )
     except (OSError, ValueError, RuntimeError):
         return False

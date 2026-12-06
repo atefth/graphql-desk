@@ -76,6 +76,20 @@ for unsaved edits. The corresponding aliases are in
 not replace the original application module. See the
 [same-source example](../../examples/typed_client/authoring/operations.py).
 
+## Verify a clean wheel install
+
+Use the [offline build and clean installation replay](../release/installable-artifacts.md#offline-build-and-clean-installation)
+after provisioning the locked development environment and repository-local
+cache. The replay builds a wheel directly and rebuilds one from the source
+archive. It installs each in a fresh environment with only runtime dependencies.
+On each install it runs `graphql-desk init` in a disposable project, checks that
+an invalid field is reported, repairs the query, generates operation types and
+executes the original Python operation against a local schema.
+
+The replay verifies the installed CLI and generated artifacts. The typed-client
+example above exercises Pyright, mypy and client bindings. Native editor
+lifecycle and public release acceptance have separate checks.
+
 ## Run the development editor extension
 
 Install GraphQL Desk into the Python environment selected by VS Code's Python

@@ -9,6 +9,7 @@
   "main": "./src/extension.js",
   "activationEvents": [
     "onLanguage:python",
+    "onLanguage:graphql",
     "onCommand:graphqlDesk.refreshSchema",
     "onCommand:graphqlDesk.doctor"
   ],
@@ -19,6 +20,9 @@
     }
   },
   "contributes": {
+    "languages": [
+      { "id": "graphql", "aliases": ["GraphQL"], "extensions": [".graphql"] }
+    ],
     "commands": [
       {"command": "graphqlDesk.refreshSchema", "title": "GraphQL Desk: Refresh Schema"},
       {"command": "graphqlDesk.doctor", "title": "GraphQL Desk: Doctor"},
@@ -62,7 +66,7 @@
   },
   "overrides": {
     "vscode-languageclient": {
-      "minimatch": "11.0.1"
+      "minimatch": "11.0.10"
     }
   },
   "devDependencies": {

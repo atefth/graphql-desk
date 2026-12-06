@@ -86,6 +86,9 @@ class GeneratedFile:
     text: str
 
 
+NAMED_TYPE_SUFFIXES = ("Result", "Variables")
+
+
 @dataclass(frozen=True)
 class SourceCompanionExport:
     relative_path: str
@@ -785,6 +788,66 @@ def _recoverable_index(
         return False
 
 
+def _named_graphql_exports(
+    context: SchemaContext,
+    documents: list[IndexedDocument],
+    declarations: dict[DocumentIdentity, tuple[str, str, str]],
+    rejected: set[DocumentIdentity],
+) -> tuple[str, str] | None:
+    runtime: list[str] = []
+    stubs: list[str] = []
+    exported: list[str] = []
+    names: set[str] = set()
+    for document in documents:
+        call = document.call
+        definition = document.selected_operation or document.primary_fragment
+        identity = DocumentIdentity(call.module, call.range)
+        if (
+            call.source_format != "graphql"
+            or identity in rejected
+            or definition is None
+            or definition.name is None
+        ):
+            continue
+        category = "fragment" if definition.kind == "fragment" else "operation"
+        value = f"{category}_{definition.name}"
+        if value in names:
+            raise ValueError(f"Duplicate standalone GraphQL name {definition.name!r}")
+        names.add(value)
+        module, symbol, _ = declarations[identity]
+        source = "\n\n".join(
+            (
+                call.source,
+                *(
+                    fact.printed
+                    for fact in document.definitions
+                    if fact.document != identity
+                ),
+            )
+        )
+        runtime.append(f"{value} = __graphql_desk_factory({source!r})\n")
+        stub_alias = f"__GraphQLDesk{len(stubs)}"
+        stubs.append(
+            f"from {module} import {symbol}Document as {stub_alias}\n"
+            f"{value}: {stub_alias}\n"
+        )
+        exported.append(value)
+        for suffix in NAMED_TYPE_SUFFIXES:
+            alias = f"{category.title()}_{definition.name}{suffix}"
+            runtime.append(f"from {module} import {symbol}{suffix} as {alias}\n")
+            stubs.append(f"from {module} import {symbol}Public{suffix} as {alias}\n")
+            exported.append(alias)
+    if not runtime:
+        return None
+    header = (
+        "from graphql_desk import init_graphql as __graphql_desk_init_graphql\n"
+        "__graphql_desk_factory = "
+        f"__graphql_desk_init_graphql({context.schema_name!r})\n"
+    )
+    exports = f"\n__all__ = {exported!r}\n"
+    return header + "".join(runtime) + exports, "".join(stubs) + exports
+
+
 def _generate_factory_artifacts(
     context: SchemaContext,
     index: FragmentIndex,
@@ -883,6 +946,9 @@ def _generate_factory_artifacts(
         return value
 
     try:
+        python_modules = tuple(
+            snapshot for snapshot in modules if snapshot.source_format == "python"
+        )
         annotation_symbols = {
             item.symbol
             for item in resolve_type_symbols(
@@ -892,7 +958,7 @@ def _generate_factory_artifacts(
                     "typing_extensions.Final",
                     "typing_extensions.Literal",
                 ),
-                modules=modules,
+                modules=python_modules,
                 project_id=project_id,
             )
             if item.status == "external" and item.target == item.symbol
@@ -911,7 +977,7 @@ def _generate_factory_artifacts(
         )
         if symbols:
             for resolution in resolve_type_symbols(
-                symbols, modules=modules, project_id=project_id
+                symbols, modules=python_modules, project_id=project_id
             ):
                 if resolution.status not in {"resolved", "external"}:
                     raise ValueError(
@@ -938,11 +1004,14 @@ def _generate_factory_artifacts(
                 or document.schema_identity != (project_id, context.schema_name)
                 or document.context_token != context.token
                 or snapshot is None
+                or snapshot.source_format != call.source_format
                 or (snapshot.uri, snapshot.version)
                 != (call.module.uri, call.module.version)
             ):
                 raise ValueError("Indexed document/source/schema identities differ")
-            if not all(_identifier(part) for part in call.module.module.split(".")):
+            if call.source_format == "python" and not all(
+                _identifier(part) for part in call.module.module.split(".")
+            ):
                 raise ValueError(
                     "Source module must be a normalized dotted Python name"
                 )
@@ -956,9 +1025,10 @@ def _generate_factory_artifacts(
                 ) != (dependency.uri, dependency.version):
                     raise ValueError("Indexed dependency source snapshot differs")
             source_maps.build(call)
-            diagnostics.extend(
-                _precision_diagnostics(document, snapshot, annotation_symbols)
-            )
+            if call.source_format == "python":
+                diagnostics.extend(
+                    _precision_diagnostics(document, snapshot, annotation_symbols)
+                )
             identity = DocumentIdentity(call.module, call.range)
             selected = document.selected_operation
             primary = document.primary_fragment
@@ -996,12 +1066,13 @@ def _generate_factory_artifacts(
                 if any(ref.target in rejected for ref in document.call.fragments):
                     rejected.add(identity)
             groups: dict[
-                tuple[str, str | None, tuple[DocumentIdentity, ...]],
+                tuple[str, str, str | None, tuple[DocumentIdentity, ...]],
                 list[DocumentIdentity],
             ] = {}
             for document in documents:
                 selected = document.selected_operation
                 group_signature = (
+                    document.call.source_format,
                     document.call.source,
                     selected.name if selected else None,
                     tuple(
@@ -1081,23 +1152,27 @@ def _generate_factory_artifacts(
             module = f"{generated_package}._documents.{context.schema_name}.d{number}"
             name = "GraphqlDesk"
             companion_block = None
-            if shared_schema and call.module.module in companion_sources:
+            if (
+                shared_schema
+                and call.source_format == "python"
+                and call.module.module in companion_sources
+            ):
                 path = f"{base}/sources/{call.module.module.replace('.', '/')}"
                 module = path.replace("/", ".")
                 companion_block = companions.get(path)
                 if companion_block is None:
                     companion_block = companions[path] = _CompanionBlocks()
                 name = f"D{number}_"
-            while any(
-                name + suffix in context.schema.type_map
-                for suffix in (
-                    "Result",
-                    "Variables",
-                    "Document",
-                    "Identity",
-                    "FragmentRef",
-                )
-            ):
+            suffixes: tuple[str, ...] = (
+                "Result",
+                "Variables",
+                "Document",
+                "Identity",
+                "FragmentRef",
+            )
+            if call.source_format == "graphql":
+                suffixes += tuple(f"Public{suffix}" for suffix in NAMED_TYPE_SUFFIXES)
+            while any(name + suffix in context.schema.type_map for suffix in suffixes):
                 name += "Generated"
             primary = document.primary_fragment
             if identity in rejected:
@@ -1313,6 +1388,17 @@ def _generate_factory_artifacts(
                         "    def _graphql_desk_reader(self) -> "
                         f"{helpers.reader_name}: ...\n"
                     )
+                definition = primary or document.selected_operation
+                if (
+                    call.source_format == "graphql"
+                    and definition is not None
+                    and definition.name is not None
+                ):
+                    # The editor can widen public aliases without rewriting TypedDicts.
+                    stub += "\n" + "".join(
+                        f"{name}Public{suffix} = {name}{suffix}\n"
+                        for suffix in NAMED_TYPE_SUFFIXES
+                    )
                 if companion_block is None:
                     put(path + ".pyi", stub)
                 else:
@@ -1422,6 +1508,9 @@ def _generate_factory_artifacts(
         for document in documents:
             error_call = document.call
             identity = DocumentIdentity(document.call.module, document.call.range)
+            if document.call.source_format == "graphql":
+                canonical_owners[identity] = identity
+                continue
             reference_keys: list[str] = []
             for reference in document.call.fragments:
                 owner = owners[reference.target]
@@ -1626,6 +1715,13 @@ def _generate_factory_artifacts(
                     editor_asts=EditorAstStubs(editor_asts.max_bytes),
                     _share_editor_leaves=_share_editor_leaves,
                 )
+        named = _named_graphql_exports(context, documents, declarations, rejected)
+        if named is not None:
+            runtime_text, stub_text = named
+            exports_path = f"{base}/documents/{context.schema_name}"
+            packages(exports_path + ".py")
+            put(exports_path + ".py", runtime_text)
+            put(exports_path + ".pyi", stub_text)
     except (ValueError, RecursionError, KeyError) as error:
         if documents:
             assert error_call is not None
@@ -1665,7 +1761,7 @@ def _generate_factory_artifacts(
                 _operation_dependencies(
                     context,
                     document,
-                    modules=modules,
+                    modules=python_modules,
                     project_id=project_id,
                     scalars=scalars,
                     enums=enums,

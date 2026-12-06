@@ -245,14 +245,14 @@ function registerHighlighting(
     [scope, vscode.window.createTextEditorDecorationType({ color: new vscode.ThemeColor(color) })]));
   return {
     async refresh(editor: TextEditor, token?: CancellationToken) {
-      if (disposed || editor.document.languageId !== "python") return;
       const document = editor.document;
+      if (disposed || (document.languageId !== "python" && document.languageId !== "graphql")) return;
       const uri = document.uri.toString();
       const version = document.version;
       const generation = (generations.get(uri) ?? 0) + 1;
       generations.set(uri, generation);
-      const snapshot = options.snapshot ? options.snapshot(document) : { uri, version, text: document.getText() };
-      const items = await service.highlight(snapshot, token);
+      const items = document.languageId === "graphql" && !options.isTrusted() ? [] :
+        await service.highlight(options.snapshot?.(document) ?? { uri, version, text: document.getText() }, token);
       if (disposed || document.isClosed || generations.get(uri) !== generation || document.version !== version || token?.isCancellationRequested) return;
       for (const [scope, decoration] of decorations) editor.setDecorations(decoration,
         items.filter((item) => item.scope === scope).map((item) =>

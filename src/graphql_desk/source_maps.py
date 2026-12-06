@@ -22,6 +22,7 @@ from .source_graph import (
     ModuleSnapshot,
     ResolvedCall,
     ResolvedParseCall,
+    StringContribution,
 )
 
 Encoding = Literal["codepoint", "utf-8", "utf-16"]
@@ -397,6 +398,28 @@ def _build_source_map(
             raise ValueError("Missing or stale module snapshot")
         selected[identity] = found.source
     _check(call.range, len(selected[call.module]))
+    if isinstance(call, ResolvedCall) and call.source_format == "graphql":
+        if (
+            snapshots[(call.module.project, call.module.module)].source_format
+            != "graphql"
+        ):
+            raise ValueError("Standalone definition requires a GraphQL snapshot")
+        if call.contributions != (
+            StringContribution(call.module, call.range, call.source),
+        ):
+            raise ValueError("A standalone definition must have one physical origin")
+        source = selected[call.module]
+        if source[call.range.start : call.range.end] != call.source:
+            raise ValueError("Standalone definition differs from its snapshot")
+        return SourceMap(
+            call.source,
+            (
+                MappingAtom(
+                    Span(0, len(call.source)), HostSpan(call.module, call.range), True
+                ),
+            ),
+            tuple((identity, len(text)) for identity, text in selected.items()),
+        )
     if not call.contributions:
         raise ValueError("Missing string contributions")
     tokens: dict[ModuleDependency, tuple[tuple[int, Span], ...]] = {}

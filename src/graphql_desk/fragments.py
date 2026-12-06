@@ -150,8 +150,9 @@ def _parse(call: ResolvedCall, context: SchemaContext) -> _Parsed:
     facts: list[DefinitionFact] = []
     operations: list[DefinitionFact] = []
     names: set[tuple[str, str]] = set()
-    # The index keeps Python call spans and never returns the GraphQL AST.
-    for node in parse(call.source, no_location=True).definitions:
+    for node in parse(
+        call.source, no_location=call.source_format == "python"
+    ).definitions:
         if not isinstance(node, (OperationDefinitionNode, FragmentDefinitionNode)):
             raise _error(
                 call,
@@ -519,6 +520,50 @@ def _index_fragments(
                     rules=_RULES,
                 )
                 if errors:
+                    if call.source_format == "graphql":
+                        origins = {
+                            id(node.loc.source): fact.document
+                            for node, fact in zip(nodes, facts)
+                            if node.loc is not None
+                        }
+                        errors_at_source: list[GraphDiagnostic] = []
+                        for error in errors:
+                            mapped: list[GraphDiagnostic] = []
+                            for error_node in error.nodes or ():
+                                location = error_node.loc
+                                origin = (
+                                    origins.get(id(location.source))
+                                    if location
+                                    else None
+                                )
+                                if location is not None and origin is not None:
+                                    offset = origin.call_range.start
+                                    mapped.append(
+                                        GraphDiagnostic(
+                                            origin.module,
+                                            "graphql-validation",
+                                            error.message,
+                                            Span(
+                                                offset + location.start,
+                                                offset + location.end,
+                                            ),
+                                        )
+                                    )
+                            errors_at_source.extend(
+                                mapped
+                                or [
+                                    GraphDiagnostic(
+                                        call.module,
+                                        "graphql-validation",
+                                        error.message,
+                                        call.range,
+                                    )
+                                ]
+                            )
+                        failed.add(identity)
+                        diagnostics.extend(errors_at_source)
+                        causes[identity] = tuple(errors_at_source)
+                        continue
                     raise _error(
                         call,
                         "invalid-fragments",
