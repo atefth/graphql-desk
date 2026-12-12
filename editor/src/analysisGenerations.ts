@@ -759,9 +759,12 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       const selected = await managed.selectGeneration(directory, isCurrent, verified);
       if (!selected) return false;
       if (isCurrent() === true) rememberSelection(verified, analysisId);
-      // Undo can select an older generation. Keep the actual predecessor across this switch.
-      const predecessor = existing.find(item => normalized(item.directory) === priorSelection) ?? existing[0];
-      for (const old of existing) {
+      // Recovery can select an older generation. Keep the actual predecessor across this switch.
+      const retained = currentGenerations(managed);
+      if (!retained.some(item => item.directory === directory && item.manifestFingerprint === verified.manifestFingerprint)) return true;
+      const others = retained.filter(item => item.directory !== directory);
+      const predecessor = others.find(item => normalized(item.directory) === priorSelection) ?? others[0];
+      for (const old of others) {
         if (old === predecessor) continue;
         try {
           // Persisting each removal yields to setting changes and newer analysis requests.

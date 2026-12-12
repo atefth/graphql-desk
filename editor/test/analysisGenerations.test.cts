@@ -286,17 +286,17 @@ test("deduplicates only when both captured inputs and generated stubs match", as
   assert.ok(latest.manifest.files.some(item => item.path === "graphql_desk_generated/_documents/default/d0.pyi"));
 });
 
-test("undo reuses the exact generation and keeps it readable across the next selection", async t => {
+test("reselecting an exact snapshot keeps it readable across the next selection", async t => {
   const f = fixture(t);
   await publish(f, files("str"), "first");
   const first = f.publisher.current(f.managed)[0];
   await publish(f, files("int"), "second");
   const second = f.managed.selectedSetting;
   const select = t.mock.method(f.managed, "selectGeneration");
-  assert.equal(await publish(f, files("str"), "undo"), true);
+  assert.equal(await publish(f, files("str"), "restored"), true);
   assert.equal(select.mock.callCount(), 1);
   assert.equal(f.publisher.verification(f.managed)?.directory, first.directory);
-  assert.equal(f.publisher.verification(f.managed)?.analysisId, "undo");
+  assert.equal(f.publisher.verification(f.managed)?.analysisId, "restored");
   assert.equal(await publish(f, files("str"), "unchanged"), false);
   assert.equal(select.mock.callCount(), 1);
   assert.equal(f.publisher.verification(f.managed)?.analysisId, "unchanged");
@@ -304,6 +304,19 @@ test("undo reuses the exact generation and keeps it readable across the next sel
   assert.deepEqual(f.publisher.current(f.managed).map(item => item.manifest.sequence), [3, 1]);
   assert.deepEqual(fs.readFileSync(path.join(first.directory, "complete.json")), first.manifestBytes);
   assert.equal(fs.existsSync(path.resolve(f.workspace, second)), false);
+});
+
+test("identical text with a newer document version cannot reuse old provenance", async t => {
+  const f = fixture(t);
+  await publish(f, files("str"), "first");
+  await publish(f, files("int"), "second");
+  const updated = operationManifest();
+  updated[0].operations[0].owner.module.version++;
+  assert.equal(await publish(f, files("str"), "undo", () => true, fingerprint(files("str")), updated), true);
+  const latest = f.publisher.current(f.managed)[0];
+  assert.equal(latest.manifest.sequence, 3);
+  assert.deepEqual(latest.manifest.operationManifest, updated);
+  assert.equal(f.publisher.verification(f.managed)?.directory, latest.directory);
 });
 
 test("recovery never selects older compiler output even transiently", async t => {
