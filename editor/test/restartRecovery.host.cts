@@ -3,7 +3,7 @@ import fs = require("node:fs/promises");
 import path = require("node:path");
 import vscode = require("vscode");
 
-import { type HostResult, hoverText, requiredEnv, until } from "./recoveryHost.cjs";
+import { type HostResult, consumerStub, hoverText, requiredEnv, until } from "./recoveryHost.cjs";
 
 export async function run() {
   const workspace = requiredEnv("GRAPHQL_DESK_TEST_WORKSPACE");
@@ -26,14 +26,13 @@ export async function run() {
     await extension.activate();
     const hover = (position = new vscode.Position(8, 2)) => hoverText(consumerUri, position);
     const hasSelectedType = (text: string) => /\bselected:\s*(?:String|str)\b/.test(text);
-    const generatedPath = () => path.join(workspace,
-      vscode.workspace.getConfiguration("python", consumerUri).get("analysis.stubPath", ".graphql-desk/typings"),
-      "graphql_desk_generated", "_documents", "default", "d0.pyi");
+    const generatedRoot = () => path.resolve(workspace,
+      vscode.workspace.getConfiguration("python", consumerUri).get("analysis.stubPath", ".graphql-desk/typings"));
     if (phase === "after-input-change") {
       const source = await fs.readFile(consumerUri.fsPath, "utf8");
       const otherIdPosition = document.positionAt(source.indexOf("other_id = ") + 2);
       results.lifecycle.staleInputQuarantined = await until(async () => {
-        const stub = await fs.readFile(generatedPath(), "utf8").catch(() => "");
+        const stub = await consumerStub(generatedRoot());
         const selectedHover = await hover();
         const siblingHover = await hover(otherIdPosition);
         const diagnostic = vscode.languages.getDiagnostics(consumerUri).some(item =>
@@ -57,7 +56,7 @@ export async function run() {
       assert.ok(results.lifecycle.changedInputRepair, JSON.stringify(results.lifecycle.repairProbe));
     } else {
       await until(async () => {
-        const stub = await fs.readFile(generatedPath(), "utf8").catch(() => "");
+        const stub = await consumerStub(generatedRoot());
         return stub.includes("'selected': 'String'") && hasSelectedType(await hover());
       }, "a fresh VS Code process resolves the retained generated typing with Pylance", 45000);
       results.lifecycle.generatedStubAvailableAfterRestart = true;

@@ -5,15 +5,12 @@ import vscode = require("vscode");
 import workerModule = require("../src/analysisWorker");
 import projectConfigModule = require("../src/projectPyrightConfig");
 import managedPaths = require("../src/managedStubPath");
-import { hoverText, requiredEnv } from "./recoveryHost.cjs";
+import { type PublishedManifest, consumerStubPath, hoverText, requiredEnv } from "./recoveryHost.cjs";
 
 const { isManagedGeneration } = managedPaths;
 type WorkerRequestArgs = Parameters<ReturnType<typeof workerModule.createAnalysisWorker>["request"]>;
 type OwnerRecord = { phase?: string; currentStubPath?: string; pythonStubPath?: { current?: string; pending?: string } };
 type ProjectConfig = { stubPath?: string; extraPaths: string[]; executionEnvironments: { extraPaths: string[] }[] };
-type PublishedManifest = { files: { path: string }[]; analysisId?: string; operationManifest?: { operations: {
-  binding: string | null; operation_name: string | null; status: string;
-}[] }[] };
 type GenerationObservation = {
   setting?: string; current?: ProjectConfig; pythonSetting?: string; text?: string; generatedStubExists?: boolean;
   generatedStub?: string; generatedFiles?: string[]; generationAnalysisId?: string; operationCount?: number;
@@ -191,18 +188,18 @@ async function runFixture() {
     try {
       const text = await hover();
       const generationRoot = path.resolve(workspace, setting);
-      const stubFile = path.join(generationRoot, "graphql_desk_generated", "_documents", "default", "d0.pyi");
-      const manifest = JSON.parse(await fs.readFile(path.join(generationRoot, "complete.json"), "utf8")) as PublishedManifest;
+      const manifest: PublishedManifest = JSON.parse(await fs.readFile(path.join(generationRoot, "complete.json"), "utf8"));
+      const stubFile = consumerStubPath(generationRoot, manifest);
       const importLine = document.getText().split(/\r?\n/).find(line => line.startsWith("from graphql_desk_generated.default import graphql"));
       const graphqlOffset = document.getText().indexOf("graphql('query Pick");
       const definitions = graphqlOffset < 0 ? [] : await vscode.commands.executeCommand<vscode.Location[]>("vscode.executeDefinitionProvider", document.uri,
         document.positionAt(graphqlOffset));
-      const generatedStub = await fs.readFile(stubFile, "utf8").catch(() => "");
+      const generatedStub = stubFile ? await fs.readFile(stubFile, "utf8") : "";
       return { setting, current, pythonSetting: await pythonStubPath(), text,
-        generatedStubExists: await fs.access(stubFile).then(() => true, () => false),
+        generatedStubExists: stubFile !== null,
         generatedStub: generatedStub.split(/\r?\n/).filter(line => /selected/.test(line)).join("\n"),
         generatedFiles: manifest.files.map(item => item.path),
-        generationAnalysisId: manifest.analysisId,
+        generationAnalysisId: typeof manifest.analysisId === "string" ? manifest.analysisId : undefined,
         operationStatuses: manifest.operationManifest?.flatMap(group => group.operations.map(operation =>
           ({ binding: operation.binding, operation: operation.operation_name, status: operation.status }))),
         operationCount: manifest.operationManifest?.reduce((sum, group) => sum + group.operations.length, 0) ?? 0,
@@ -220,7 +217,7 @@ async function runFixture() {
   let initialType: string | undefined;
   let refreshedType: string | undefined;
   let current: GenerationObservation;
-  const precisePick = (value: GenerationObservation) => value?.operationStatuses?.some(item => item.operation === "Pick" && item.status === "precise") &&
+  const precisePick = (value: GenerationObservation) => value?.operationStatuses?.some(item => item.binding === "doc" && item.operation === "Pick" && item.status === "precise") &&
     value.pythonSetting === value.setting;
   const nullablePick = (value: GenerationObservation) => precisePick(value) && value.text?.includes("None") && value.generatedStub?.includes("None");
   if (phase === "before-restart") {
@@ -311,7 +308,7 @@ async function runFixture() {
     "Both artifact attempts fail for the unsaved schema before deactivation");
   const failedGeneration = await until(generation, value => value?.setting !== current.setting &&
     value.pythonSetting === value.setting && value.generationAnalysisId?.startsWith("quarantine-") &&
-    value.operationStatuses?.some(operation => operation.operation === "Pick" && operation.status === "unavailable") &&
+    value.operationStatuses?.some(operation => operation.binding === "doc" && operation.operation === "Pick" && operation.status === "unavailable") &&
     /Never|NoReturn|Unknown|object/.test(value.text ?? ""), "Failed analysis leaves unavailable typing selected before deactivation");
   const dirtySchema = schemaDocument.getText();
   assert.equal(schemaDocument.isDirty, true);

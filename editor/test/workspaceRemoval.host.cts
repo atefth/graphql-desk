@@ -3,7 +3,7 @@ import path = require("node:path");
 import fs = require("node:fs/promises");
 import vscode = require("vscode");
 
-import { type HostResult, hoverText, requiredEnv, until } from "./recoveryHost.cjs";
+import { type HostResult, consumerStub, hoverText, requiredEnv, until } from "./recoveryHost.cjs";
 
 async function updateFolders(start: number, deleteCount: number) {
   let changed = false;
@@ -98,11 +98,12 @@ export async function run() {
     await until(async () => {
       const remainingHover = await hover();
       const selected = await remainingGeneration();
-      const declaration = selected && await fs.readFile(path.join(selected, "graphql_desk_generated", "_documents", "default", "d0.pyi"), "utf8").catch(() => "");
+      const declaration = selected && await consumerStub(selected);
+      const preciseDeclaration = Boolean(declaration?.includes("'selected': 'String'"));
       results.lifecycle.remainingWorkspaceProbe = { generation: selected && path.basename(selected),
-        preciseDeclaration: Boolean(declaration?.includes("'selected': 'String'")), diagnostics: vscode.languages.getDiagnostics(consumerUri).map(d => d.message) };
+        preciseDeclaration, diagnostics: vscode.languages.getDiagnostics(consumerUri).map(d => d.message) };
       results.lifecycle.remainingWorkspaceHover = remainingHover;
-      return /String/.test(remainingHover) && selected !== null;
+      return /String/.test(remainingHover) && selected !== null && preciseDeclaration;
     }, "remaining workspace retains live typing", 30000);
     results.lifecycle.removedWorkspaceCleanupPreservesDirtySource = true;
     results.outcome = "managed-workspace-removal-observed";
