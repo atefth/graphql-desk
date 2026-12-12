@@ -8,16 +8,16 @@ const { randomUUID } = crypto;
 const MAX_STUB_BYTES = 1024 * 1024;
 
 function identity(file: string) {
-  const stat = fs.lstatSync(file);
+  const stat = fs.lstatSync(file, { bigint: true });
   if (stat.isSymbolicLink()) throw new Error("Analysis path is a symbolic link");
   return stat;
 }
 
-function same(first: fs.Stats, second: fs.Stats) { return first.dev === second.dev && first.ino === second.ino; }
+function same(first: fs.BigIntStats, second: fs.BigIntStats) { return first.dev === second.dev && first.ino === second.ino; }
 function normalized(value: string) { return process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value); }
 
 function parents(directory: string) {
-  const result: [string, fs.Stats][] = [];
+  const result: [string, fs.BigIntStats][] = [];
   for (let current = directory;; current = path.dirname(current)) {
     const stat = identity(current);
     if (!stat.isDirectory()) throw new Error("Analysis parent is not a directory");
@@ -46,7 +46,7 @@ function createOwnedAnalysisStub(vscode: StubHost, workspaceRoot: string, stubRo
     if (document.uri.toString() === vscode.Uri.file(target).toString()) return true;
     if (!document.uri.fsPath) return false;
     if (normalized(document.uri.fsPath) === normalized(target)) return true;
-    try { return same(fs.statSync(document.uri.fsPath), fs.statSync(target)); }
+    try { return same(fs.statSync(document.uri.fsPath, { bigint: true }), fs.statSync(target, { bigint: true })); }
     catch { return false; }
   }
   function bytes(text: string) {
@@ -68,7 +68,7 @@ function createOwnedAnalysisStub(vscode: StubHost, workspaceRoot: string, stubRo
   environment();
   fs.mkdirSync(directory); // Exclusive: existing data and restart leftovers are never adopted.
   const directoryIdentity = identity(directory);
-  function removable(target: string, stat: fs.Stats, intended: Buffer, partial = false) {
+  function removable(target: string, stat: fs.BigIntStats, intended: Buffer, partial = false) {
     try {
       environment(target);
       if (!same(directoryIdentity, identity(directory))) return false;
@@ -79,11 +79,11 @@ function createOwnedAnalysisStub(vscode: StubHost, workspaceRoot: string, stubRo
         : content.equals(intended));
     } catch { return false; }
   }
-  let fileIdentity: fs.Stats | undefined;
+  let fileIdentity: fs.BigIntStats | undefined;
   let initialized = false;
   try {
     const descriptor = fs.openSync(file, "wx");
-    fileIdentity = fs.fstatSync(descriptor);
+    fileIdentity = fs.fstatSync(descriptor, { bigint: true });
     try { fs.writeFileSync(descriptor, expected); initialized = true; fs.fsyncSync(descriptor); }
     finally { fs.closeSync(descriptor); }
   } catch (error) {
@@ -117,11 +117,11 @@ function createOwnedAnalysisStub(vscode: StubHost, workspaceRoot: string, stubRo
         check();
         if (isCurrent() !== true) return false;
         const temporary = path.join(directory, `.graphql-desk-${randomUUID()}.tmp`);
-        let temporaryIdentity: fs.Stats | undefined;
+        let temporaryIdentity: fs.BigIntStats | undefined;
         let written = false;
         try {
           const descriptor = fs.openSync(temporary, "wx");
-          temporaryIdentity = fs.fstatSync(descriptor);
+          temporaryIdentity = fs.fstatSync(descriptor, { bigint: true });
           try { fs.writeFileSync(descriptor, next); written = true; fs.fsyncSync(descriptor); }
           finally { fs.closeSync(descriptor); }
           // No await between the final freshness/ownership checks and replacement.

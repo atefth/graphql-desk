@@ -518,7 +518,8 @@ function createAnalysisWorker({ python, workspace, isTrusted, timeoutMs = 10000,
             return;
           }
           if (!validReply(reply, active.request)) throw failure();
-          if (active.replyPages || active.request.op === "artifacts") checkReplyDeadline(active);
+          // A single large frame can occupy the event loop past the timer.
+          if (active.request.op === "analyze" || active.request.op === "artifacts") checkReplyDeadline(active);
           pending = null;
           active.cleanup();
           active.resolve(reply);

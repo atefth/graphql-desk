@@ -3,7 +3,7 @@ import assert = require("node:assert/strict");
 import fs = require("node:fs/promises");
 import os = require("node:os");
 import path = require("node:path");
-import { spawn as spawnProcess } from "node:child_process";
+import { execFileSync, spawn as spawnProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
@@ -35,6 +35,110 @@ const message = (workspace: string) => ({ op: "prepare" as const, workspace, can
 const reply = { ok: true, id: "job", local_schemas: [], remote_schemas: [], required_buffers: [], configuration_diagnostics: [] };
 const generic = { message: "GraphQL Desk worker request failed" };
 type PrepareReply = Omit<typeof reply, "remote_schemas"> & { remote_schemas: { project: string; schema_name: string }[] };
+
+function latencyMs(samples: number[]) {
+  const values = [...samples].sort((a, b) => a - b);
+  const at = (fraction: number) => values[Math.ceil(values.length * fraction) - 1];
+  return { count: values.length, p50: at(0.5), p95: at(0.95), max: at(1) };
+}
+
+test("worker timing uses nearest ranks and keeps cold and warm samples separate", () => {
+  const values = Array.from({ length: 100 }, (_, i) => 100 - i);
+  assert.deepEqual(latencyMs(values), { count: 100, p50: 50, p95: 95, max: 100 });
+  assert.deepEqual(latencyMs(values.slice(0, 5)), { count: 5, p50: 98, p95: 100, max: 100 });
+});
+
+// Opt in after compiling. Measure actual wire requests with production deadlines.
+// A failed or stale sample aborts the run before any percentile summary is emitted.
+const profile = process.env.GRAPHQL_DESK_WORKER_PROFILE;
+if (profile) test("PERF-01 worker latency", async t => {
+  assert.ok(profile === "small" || profile === "large");
+  const smoke = process.env.GRAPHQL_DESK_WORKER_SMOKE === "1";
+  const parent = path.join(root, "editor", ".tmp");
+  await fs.mkdir(parent, { recursive: true });
+  assert.equal(await fs.realpath(parent), path.join(await fs.realpath(root), "editor", ".tmp"));
+  const temporary = await fs.mkdtemp(path.join(parent, "worker-profile-"));
+  t.after(() => fs.rm(temporary, { recursive: true, force: true, maxRetries: 3 }));
+  const workspace = path.join(temporary, "fixture");
+  execFileSync(python, ["-B", path.join(root, "scripts", "make_performance_fixture.py"), profile, workspace]);
+  const manifest = await fs.readFile(path.join(workspace, "manifest.json"));
+  const fixture = createHash("sha256").update(manifest).digest("hex");
+  const candidates = (await fs.readdir(workspace)).filter(name => name.endsWith(".py")).sort().map(name => path.join(workspace, name));
+  const moduleName = "call_alpha_0009";
+  const source = path.join(workspace, moduleName + ".py");
+  const original = await fs.readFile(source, "utf8");
+  t.diagnostic(JSON.stringify({ profile, smoke, fixture, os: [process.platform, os.release(), process.arch],
+    cpu: os.cpus()[0]?.model, cores: os.cpus().length, memory: os.totalmem(), node: process.version,
+    python: execFileSync(python, ["-I", "-B", "--version"], { encoding: "utf8" }).trim() }));
+
+  type Measurement = { prepare: number; analyze: number; artifacts: number; total: number };
+  const measure = async (worker: ReturnType<typeof createAnalysisWorker>, version: number): Promise<Measurement> => {
+    const alias = "profileEdit" + version;
+    const text = original.replace("on User { id }", "on User { " + alias + ": id }");
+    assert.notEqual(text, original);
+    const open = { path: source, version, is_dirty: true };
+    const capture = { ...message(workspace), candidates, buffers: [{ ...open, text }], documents: [{ ...open, id: "editing" }] };
+    let phase = "prepare";
+    const start = performance.now();
+    let phaseStart = start;
+    try {
+      const { id } = await worker.request(capture) as PrepareReply;
+      const prepared = phaseStart = performance.now();
+      phase = "analyze";
+      const job = { ...capture, id, schema_buffers: [] };
+      const analysis = await worker.request({ ...job, op: "analyze" }) as {
+        request: { modules: (ModuleIdentity & { source: string })[]; schemas: { token: string; version: number }[] };
+        response: { diagnostics: unknown[] };
+      };
+      const analyzed = phaseStart = performance.now();
+      phase = "artifacts";
+      const result = await worker.request({ ...job, op: "artifacts" }) as {
+        input_fingerprint: string; projects: { diagnostics: unknown[]; files: { relative_path: string; text: string }[];
+          provenance: { owner: { module: ModuleIdentity }; operation_name: string; status: string }[] }[];
+      };
+      const finished = phaseStart = performance.now();
+      phase = "verification";
+      const edited = analysis.request.modules.find(item => item.module === moduleName);
+      assert.equal(edited?.version, version);
+      assert.equal(edited.source, text);
+      assert.deepEqual(analysis.response.diagnostics, []);
+      assert.deepEqual(result.projects.flatMap(project => project.diagnostics), []);
+      const rows = result.projects.flatMap(project => project.provenance);
+      assert.equal(rows.length, profile === "large" ? 3000 : 150);
+      assert.ok(rows.every(row => row.status === "precise"));
+      const fragment = rows.find(row => row.operation_name === "FAlpha0009");
+      assert.deepEqual(fragment?.owner.module, { project: edited.project, module: moduleName, uri: edited.uri, version });
+      assert.ok(result.projects.some(project => project.files.some(file =>
+        file.relative_path.includes("/_documents/alpha/") && file.relative_path.endsWith(".pyi") &&
+        file.text.includes("'" + alias + "':"))));
+      assert.deepEqual(await worker.request({ ...job, op: "current" }), { ok: true, current: true });
+      const ms = { prepare: prepared - start, analyze: analyzed - prepared, artifacts: finished - analyzed, total: finished - start };
+      t.diagnostic(JSON.stringify({ version, fixture, schemas: analysis.request.schemas.map(({ token, version }) => ({ token, version })),
+        input: result.input_fingerprint, ms }));
+      return ms;
+    } catch (error) {
+      t.diagnostic(JSON.stringify({ failed: phase, version, fixture, phaseMs: performance.now() - phaseStart, elapsedMs: performance.now() - start }));
+      throw error;
+    }
+  };
+
+  const cold: Measurement[] = [], warm: Measurement[] = [];
+  const processes = smoke ? 1 : 5;
+  for (let i = 1; i <= processes; i++) {
+    const worker = createAnalysisWorker({ python, workspace, isTrusted: () => true });
+    try {
+      cold.push(await measure(worker, 1));
+      if (i === processes) {
+        await measure(worker, 2);
+        for (let edit = 0; edit < (smoke ? 2 : 100); edit++) warm.push(await measure(worker, edit + 3));
+      }
+    } finally { worker.dispose(); }
+  }
+  for (const [phase, samples] of Object.entries({ cold, warm })) {
+    const totals = (["prepare", "analyze", "artifacts", "total"] as const).map(key => [key, latencyMs(samples.map(row => row[key]))]);
+    t.diagnostic(JSON.stringify({ profile, smoke, phase, ms: Object.fromEntries(totals) }));
+  }
+});
 
 test("hung process times out and a fresh worker succeeds", async t => {
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "graphql-desk-hung-worker-"));
@@ -227,6 +331,25 @@ test("analysis pages accept a large escaped string without treating string conte
   const fake = fakeSpawn(child => child.stdout.write(frames.join("")));
   const { worker, workspace } = setup(t, fake);
   assert.deepEqual(await worker.request({ ...message(workspace), ...analyze }), complete);
+});
+
+test("single-frame analysis rejects an expired reply even before the timeout callback runs", async t => {
+  const { complete } = indexedAnalysisFixture();
+  const frame = jsonLine(complete);
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const fake = fakeSpawn();
+  const { worker, workspace } = setup(t, fake, { timeoutMs: 10 });
+  const send = () => worker.request({ ...message(workspace), ...analyze });
+  const timely = send();
+  now += 9;
+  fake.children[0].stdout.write(frame);
+  assert.deepEqual(await timely, complete);
+  const request = send();
+  now += 10;
+  fake.children[0].stdout.write(frame);
+  await assert.rejects(request, generic);
+  assert.equal(fake.children[0].killed, true);
 });
 
 test("analysis pages check the deadline before decompressing, parsing and publishing", async t => {

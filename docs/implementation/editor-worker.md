@@ -151,7 +151,9 @@ original module identity through the captured table on the wire. The reader
 checks the table against the request snapshot, restores the original identities,
 and validates the complete reply before returning it. Other reply types retain
 single-frame delivery. Larger indexed replies fail closed. Paging shares the
-same deadline as a single reply.
+same deadline as a single reply. Both single-frame and paged analysis and
+artifact replies check the monotonic deadline again after validation, since
+decoding can delay the timer callback.
 Reply decoding rejects invalid UTF-8, duplicate keys, nonfinite numbers, unexpected
 top-level shapes and mismatched analysis IDs. Errors, stderr, process exit,
 timeout or abort terminate the process and return only a generic error. The next
@@ -185,3 +187,29 @@ filesystem links for metadata. Duplicate disk notifications share the existing
 fingerprint cache. Polling adds roughly one metadata check per selected module
 per five seconds; project-scale idle CPU and latency remain unverified under
 the open performance acceptance #77.
+
+### Measuring worker latency (#77)
+
+From the repository root, use the installed development environment and
+compile the editor with `npm --prefix editor run build`. Set
+`GRAPHQL_DESK_WORKER_PROFILE` to `small` or `large` for this invocation:
+
+```sh
+node --test --test-name-pattern=PERF-01 editor/test/analysisWorker.test.cjs
+```
+
+The test starts five fresh Python workers sequentially. After one additional
+warmup it measures 100 unsaved edits to the deepest fragment in the first
+chain on the last worker. Set `GRAPHQL_DESK_WORKER_SMOKE=1` for a single cold
+start and two warm edits. Capture the TAP diagnostics to retain the fixture
+manifest hash, environment, request timings, versions and fingerprints.
+The test deletes its own temporary fixture. Each sample covers preparation
+through receipt of the generated types. The separate currentness check and
+assertions run outside that interval. An error reports the phase and elapsed
+time and prevents a partial percentile summary.
+
+This uses the production worker timeout of 10 seconds per request. PERF-01
+separately requires visible timeout handling at five seconds for large requests.
+It excludes writing files, debounce, language service and Pylance latency.
+The [reference budgets](../contracts/support-performance-and-evidence.md)
+also require a dedicated machine, editor measurements and memory evidence.
