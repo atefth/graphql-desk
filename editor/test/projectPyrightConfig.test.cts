@@ -3043,7 +3043,11 @@ for (const mismatched of [false, true]) test(`durable forward intent ${mismatche
   assert.deepEqual(fs.readFileSync(ownerPath), diskOwner);
   assert.equal(h.f.configFile.calls.length, permissionCalls);
   const publisher = createAnalysisGenerations(h.f.vscode, h.f.root, reopened.root);
-  assert.equal(await publisher.recover(reopened, () => true, "c".repeat(64), "d".repeat(64), []), true);
+  const groups = new Map([["example_generated", [
+    { relative_path: "example_generated/default.py", text: 'value = "runtime"\n' },
+    { relative_path: "example_generated/default.pyi", text: "value: str | None\n" },
+  ]]]);
+  assert.equal(await publisher.publish(groups, "recovered", () => true, reopened, "c".repeat(64), "d".repeat(64), []), true);
   assert.equal(reopened.selectedSetting, target);
   assert.equal(h.f.pythonStubPath, target);
   assert.equal(cold.get(ownerKey).phase, "active");

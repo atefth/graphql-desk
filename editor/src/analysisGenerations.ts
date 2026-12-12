@@ -287,6 +287,10 @@ function generationFiles(vscode: GenerationHost, workspace: string, directory: s
           visit(file, childRelative);
           continue;
         }
+        if (vscode.workspace.textDocuments.some(document => document.isDirty && ["file", "untitled"].includes(document.uri.scheme) &&
+            (document.uri.fsPath && normalized(document.uri.fsPath) === normalized(file) || document.uri.toString() === vscode.Uri.file(file).toString()))) {
+          throw new Error("Generation contains user edits; preserved");
+        }
         if (file === manifestPath) {
           if (!child.isFile() || !same(child, stat)) throw new Error("Invalid generation manifest");
           continue;
@@ -295,10 +299,6 @@ function generationFiles(vscode: GenerationHost, workspace: string, directory: s
         if (typeof sha256 !== "string") throw new Error("Generation contains foreign files; preserved");
         if (!child.isFile() || child.size > MAX_FILE_BYTES + 160 || totalBytes + child.size > MAX_TOTAL_BYTES) {
           throw new Error("Invalid generated file");
-        }
-        if (vscode.workspace.textDocuments.some(document => document.isDirty && ["file", "untitled"].includes(document.uri.scheme) &&
-            (document.uri.fsPath && normalized(document.uri.fsPath) === normalized(file) || document.uri.toString() === vscode.Uri.file(file).toString()))) {
-          throw new Error("Generation contains user edits; preserved");
         }
         const bytes = fs.readFileSync(file);
         totalBytes += bytes.length;
@@ -582,7 +582,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     if (vscode.workspace.textDocuments.some(document => !document.isClosed && document.uri.scheme === "file" &&
         inside(generationRoot, normalized(document.uri.fsPath)))) return false;
     const preflight = generationFiles(vscode, workspace, generation.directory);
-    if (preflight.manifest.id !== generation.manifest.id || !preflight.manifestBytes.equals(generation.manifestBytes) ||
+    if (!same(preflight.manifestIdentity, generation.manifestIdentity) || !preflight.manifestBytes.equals(generation.manifestBytes) ||
         !same(preflight.identity, generation.identity) || preflight.files.size !== generation.files.size || preflight.directories.size !== generation.directories.size) return false;
     for (const [relative, record] of generation.files) {
       const current = preflight.files.get(relative);
@@ -625,23 +625,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     return true;
   }
 
-  async function recoverNow(managed: ManagedRoot, isCurrent?: () => boolean, inputFingerprint?: string, savedSourceFingerprint?: string, operationManifest?: unknown) {
-    if (!managed.ownsSetting || typeof isCurrent !== "function" || isCurrent() !== true ||
-        typeof inputFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(inputFingerprint) ||
-        typeof savedSourceFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(savedSourceFingerprint)) return false;
-    const stored = storeOperations(operationManifest);
-    if (!stored) return false;
-    await cleanupStagedGenerations(managed);
-    verifyRoot();
-    const newest = currentGenerations(managed).find(item => item.manifest.inputFingerprint === inputFingerprint &&
-      item.manifest.savedSourceFingerprint === savedSourceFingerprint && item.operationFingerprint === stored.fingerprint);
-    if (!newest || path.resolve(managed.selectedSetting ? path.resolve(workspace, managed.selectedSetting) : "") === newest.directory) return false;
-    if (isCurrent() !== true) return false;
-    verifyRoot();
-    return managed.selectGeneration(newest.directory, isCurrent, newest);
-  }
-
-  async function publishNow(packages: Packages, analysisId: unknown, isCurrent: (() => boolean) | undefined, managed: ManagedRoot, inputFingerprint?: string, savedSourceFingerprint?: string, operationManifest?: unknown) {
+  async function publishNow(packages: Packages, analysisId: unknown, isCurrent: (() => boolean) | undefined, managed: ManagedRoot, inputFingerprint?: string, savedSourceFingerprint?: string, operationManifest?: unknown, recoverOnly = false) {
     if (!managed.ownsSetting || typeof isCurrent !== "function" || isCurrent() !== true ||
         typeof inputFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(inputFingerprint) ||
         typeof savedSourceFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(savedSourceFingerprint)) return false;
@@ -678,14 +662,19 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     }
     outputFiles.sort((a, b) => a.path.localeCompare(b.path));
     const outputFingerprint = digest(Buffer.from(JSON.stringify(outputFiles)));
-    if (existing[0]?.manifest.inputFingerprint === inputFingerprint &&
-        existing[0]?.manifest.savedSourceFingerprint === savedSourceFingerprint &&
-        existing[0]?.manifest.artifactFingerprint === outputFingerprint &&
-        existing[0]?.operationFingerprint === stored.fingerprint &&
-        path.resolve(workspace, managed.selectedSetting) === existing[0].directory) {
-      if (isCurrent() === true) rememberSelection(existing[0], analysisId);
-      return false;
+    const previous = normalized(path.resolve(workspace, managed.selectedSetting));
+    const matches = existing.filter(item => item.manifest.inputFingerprint === inputFingerprint &&
+      item.manifest.savedSourceFingerprint === savedSourceFingerprint &&
+      item.manifest.artifactFingerprint === outputFingerprint && item.operationFingerprint === stored.fingerprint);
+    const reusable = matches.find(item => normalized(item.directory) === previous) ?? matches[0];
+    if (reusable) {
+      if (isCurrent() !== true) return false;
+      const changed = normalized(reusable.directory) !== previous;
+      if (changed && !await managed.selectGeneration(reusable.directory, isCurrent, reusable)) return false;
+      if (!recoverOnly && isCurrent() === true) rememberSelection(reusable, analysisId);
+      return changed;
     }
+    if (recoverOnly) return false;
     // Leftover directories are never adopted, but their names still reserve their sequence.
     const diskSequences = fs.readdirSync(generationsRoot).map(name => {
       const match = /^g-(\d+)-[0-9a-f-]{36}$/.exec(name);
@@ -766,12 +755,23 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       fs.unlinkSync(markerPath);
       await managed.forgetStaging(directory, digest(markerBytes));
       if (isCurrent() !== true) return false;
+      const priorSelection = normalized(path.resolve(workspace, managed.selectedSetting));
       const selected = await managed.selectGeneration(directory, isCurrent, verified);
       if (!selected) return false;
       if (isCurrent() === true) rememberSelection(verified, analysisId);
-      const obsolete = currentGenerations(managed).slice(GENERATIONS_TO_KEEP);
-      for (const old of obsolete) {
+      // Recovery can select an older generation. Keep the actual predecessor across this switch.
+      const retained = currentGenerations(managed);
+      if (!retained.some(item => item.directory === directory && item.manifestFingerprint === verified.manifestFingerprint)) return true;
+      const others = retained.filter(item => item.directory !== directory);
+      const predecessor = others.find(item => normalized(item.directory) === priorSelection) ?? others[0];
+      for (const old of others) {
+        if (old === predecessor) continue;
         try {
+          // Persisting each removal yields to setting changes and newer analysis requests.
+          if (isCurrent() !== true || !managed.ownsSetting || managed.stillOwnsSetting?.() === false ||
+              path.resolve(workspace, managed.selectedSetting) !== directory ||
+              !managed.ownsGeneration(directory, verified.manifestFingerprint)) break;
+          if (!managed.ownsGeneration(old.directory, old.manifestFingerprint)) continue;
           if (removeGeneration(old)) await managed.forgetGeneration(old.directory, old.manifestFingerprint);
         } catch { /* Keep any generation whose ownership is no longer exact. */ }
       }
@@ -822,7 +822,8 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
 
   return {
     publish: (...args: Parameters<typeof publishNow>) => serialize(() => publishNow(...args)),
-    recover: (...args: Parameters<typeof recoverNow>) => serialize(() => recoverNow(...args)),
+    recover: (managed: ManagedRoot, packages: Packages, isCurrent?: () => boolean, input?: string, saved?: string, operations?: unknown) =>
+      serialize(() => publishNow(packages, null, isCurrent, managed, input, saved, operations, true)),
     current: (managed: ManagedRoot) => currentGenerations(managed),
     verification,
   };
