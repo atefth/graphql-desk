@@ -422,12 +422,13 @@ assert get_type_hints(item)["__R"] == Literal["GOLD"]
             declaration(after[shared], fragment.declaration_symbol),
         )
         self.assertIn(
-            "FixtureDocument[object, object, "
-            "__graphql_desk_QuarantineMapping[str, object]]",
+            "FixtureDocument[__graphql_desk_Q, __graphql_desk_Q, "
+            "__graphql_desk_QuarantineMapping[str, __graphql_desk_Q]]",
             declaration(after[shared], operation.declaration_symbol) or "",
         )
         self.assertEqual(
             after[shared]
+            .removeprefix("from builtins import object as __graphql_desk_Q\n")
             .replace(
                 "from collections.abc import Mapping as "
                 "__graphql_desk_QuarantineMapping\n",

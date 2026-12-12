@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
 from typing import cast
@@ -897,8 +897,8 @@ class EditorWorkerTests(unittest.TestCase):
         )
         second_files = cast(list[dict[str, object]], second["files"])
         self.assertIn(
-            "FixtureDocument[object, object, "
-            "__graphql_desk_QuarantineMapping[str, object]]",
+            "FixtureDocument[__graphql_desk_Q, __graphql_desk_Q, "
+            "__graphql_desk_QuarantineMapping[str, __graphql_desk_Q]]",
             first_text,
         )
         self.assertEqual(second_text, cast(str, second_files[0]["text"]))
@@ -3145,6 +3145,45 @@ if TYPE_CHECKING:
                     gzip.decompress(base64.b64decode(encoded, validate=True))
                 )
             self.assertEqual(restored, raw)
+
+    def test_worker_replies_never_share_mutable_provenance_with_cached_types(
+        self,
+    ) -> None:
+        self.config.write_text(
+            self.config.read_text(encoding="utf8")
+            + 'scalars={Token={input="builtins.str",output="builtins.int"}}\n',
+            encoding="utf8",
+        )
+        self.schema.write_text("scalar Token type Query { token: Token }")
+        self.source.write_text(
+            "from graphql_desk_generated.default import graphql\n"
+            "doc = graphql('query Read { token }')\n"
+        )
+        capture = self.capture()
+        identifier = self.prepare(capture)
+        self.assertTrue(self.analyze(capture, identifier)["ok"])
+        request: dict[str, object] = {
+            "op": "artifacts",
+            **capture,
+            "id": identifier,
+            "schema_buffers": [],
+        }
+        reply = self.worker.handle(request)
+        expected = deepcopy(reply)
+        (project,) = cast(list[dict[str, object]], reply["projects"])
+        (row,) = cast(list[dict[str, object]], project["provenance"])
+        self.assertEqual(row["status"], "precise")
+        for key in (
+            "dependencies",
+            "source_exports",
+            "schema_dependencies",
+            "mapping_dependencies",
+            "config_dependencies",
+        ):
+            items = cast(Sequence[dict[str, object]], row[key])
+            items[0].clear()
+        row.clear()
+        self.assertEqual(self.worker.handle(request), expected)
 
     def test_large_artifact_provenance_replays_in_the_original_wire_shape(self) -> None:
         fragment = self.root / "fragment.py"

@@ -255,7 +255,7 @@ export async function run() {
   };
   const hasSelected = (generation: Generation) => generation.files.some(([file, text]) =>
     file.includes(`${path.sep}_documents${path.sep}`) && text.split("\n").some(line =>
-      line.startsWith("class GraphqlDeskDocument(") && line.includes("FixtureDocument[") && !line.includes("FixtureDocument[object,")));
+      line.startsWith("class GraphqlDeskDocument(") && line.includes("FixtureDocument[") && !line.includes("FixtureDocument[__graphql_desk_Q,")));
   const hasUnavailable = (generation: Generation, operationName: string) => generation.manifest?.operationManifest
     ?.some(group => group.operations.some(operation => operation.operation_name === operationName && operation.status === "unavailable")) ?? false;
   const assertRootTypedDocumentExport = (generation: Generation) => {

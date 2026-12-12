@@ -3,10 +3,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
-from graphql import build_schema
+from graphql import build_schema, extend_schema, parse
 
 from graphql_desk.config import parse_project_config
 from graphql_desk.factory_generation import (
@@ -16,6 +16,7 @@ from graphql_desk.factory_generation import (
 from graphql_desk.fragments import SchemaContext, index_fragments
 from graphql_desk.quarantine import quarantine_generated_stubs
 from graphql_desk.standalone import read_standalone_sources
+from tests import test_factory_generation as factories
 
 
 def owner(start: int) -> dict[str, object]:
@@ -67,10 +68,124 @@ def base_arguments(source: str, class_name: str, alias: str) -> list[ast.expr]:
     return list(base.slice.elts) if isinstance(base.slice, ast.Tuple) else [base.slice]
 
 
-_UNKNOWN = ["object", "object", "__graphql_desk_QuarantineMapping[str, object]"]
+_UNKNOWN = [
+    "__graphql_desk_Q",
+    "__graphql_desk_Q",
+    "__graphql_desk_QuarantineMapping[str, __graphql_desk_Q]",
+]
 
 
 class QuarantineTests(unittest.TestCase):
+    def test_quarantines_python_companions_including_packed_exports(self) -> None:
+        config, contexts, modules, index = (
+            factories.FactoryGenerationTests().multi_schema()
+        )
+        alpha, beta = contexts
+        shadowed = extend_schema(alpha.schema, parse("enum object { A B }"))
+        generated = generate_project_factory_artifacts(
+            config,
+            (replace(alpha, schema=shadowed), beta),
+            index,
+            modules=modules,
+            project_id="p",
+            editor_stub_bytes=1024**2,
+            editor_ast_module_bytes=1024**2,
+            _editor_companion_file_limit=1,
+        )
+        self.assertEqual(generated.diagnostics, ())
+        by_module = {
+            (row.owner.module.module, row.binding): row for row in generated.provenance
+        }
+        packed = by_module["first.shared", "same"]
+        self.assertEqual(packed.declaration_path, "generated/sources/first/shared.pyi")
+        fragment = by_module["main", "alpha_fields"]
+        owners = (packed.owner, fragment.owner, by_module["main", "alpha_query"].owner)
+        records = tuple(asdict(row) for row in generated.provenance)
+        result = quarantine_generated_stubs(generated.files, records, owners)
+        self.assertEqual(quarantine_generated_stubs(result, records, owners), result)
+        files = {item.relative_path: item.text for item in result}
+        assert fragment.declaration_path is not None
+        self.assertNotIn("def _graphql_desk_reader", files[fragment.declaration_path])
+        companion = "generated/sources/main.pyi"
+        self.assertIn(" as AlphaFieldsFragmentRef", files[companion])
+        self.assertIn("read_alpha_fields: __graphql_desk_Q", files[companion])
+        self.assertIn(
+            "unsafe_read_alpha_query_result: __graphql_desk_Q", files[companion]
+        )
+        with self.assertRaisesRegex(ValueError, "Incomplete source companion"):
+            quarantine_generated_stubs(
+                generated.files, ({**asdict(fragment), "source_exports": []},), owners
+            )
+        for extra in (
+            "; Other = int",
+            "\nAlphaFieldsResult = list[int]",
+            "\nfrom x import X as AlphaFieldsResult, Y",
+        ):
+            with (
+                self.subTest(extra=extra),
+                self.assertRaisesRegex(
+                    ValueError, "Unexpected generated companion export"
+                ),
+            ):
+                quarantine_generated_stubs(
+                    tuple(
+                        GeneratedFile(
+                            file.relative_path,
+                            file.text.replace(
+                                " as AlphaFieldsResult\n",
+                                f" as AlphaFieldsResult{extra}\n",
+                            ),
+                        )
+                        if file.relative_path == companion
+                        else file
+                        for file in generated.files
+                    ),
+                    records,
+                    owners,
+                )
+        with self.assertRaisesRegex(ValueError, "companion file is missing"):
+            quarantine_generated_stubs(
+                tuple(
+                    file for file in generated.files if file.relative_path != companion
+                ),
+                records,
+                owners,
+            )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for file in result:
+                path = root / file.relative_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(file.text, encoding="utf8")
+            (root / "check.py").write_text(
+                """# pyright: strict
+from typing_extensions import assert_type
+from generated.sources.main import (
+    AlphaFieldsResult, AlphaQueryResult, AlphaQueryVariables, AlphaQueryFixtureInput,
+    BetaFieldsResult, BetaQueryResult,
+    read_alpha_fields, unsafe_read_alpha_query_result,
+)
+from generated.sources.first.shared import SameResult
+from generated.sources.second.shared import SameResult as OtherResult
+
+def check(a: AlphaFieldsResult, b: AlphaQueryResult, c: AlphaQueryVariables,
+          d: AlphaQueryFixtureInput, e: SameResult, f: BetaFieldsResult,
+          g: BetaQueryResult, h: OtherResult) -> None:
+    assert_type(a, object)
+    assert_type(b, object)
+    assert_type(c, object)
+    assert_type(d, object)
+    assert_type(e, object)
+    assert_type(read_alpha_fields, object)
+    assert_type(unsafe_read_alpha_query_result, object)
+    assert_type(f["value"], bytes)
+    assert_type(g["item"]["value"], bytes)
+    assert_type(h["item"]["value"], bytes)
+""",
+                encoding="utf8",
+            )
+            self.check_consumers(root)
+
     def test_quarantines_named_graphql_exports_without_widening_sibling(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -194,22 +309,25 @@ def check(
 """,
                 encoding="utf8",
             )
-            # Use this fixture as the root even when TEMP is inside a hidden folder.
-            (root / "pyrightconfig.json").write_text(
-                '{"include": ["check.py"]}', encoding="utf8"
+            self.check_consumers(root)
+
+    def check_consumers(self, root: Path) -> None:
+        # Use this fixture as the root even when TEMP is inside a hidden folder.
+        (root / "pyrightconfig.json").write_text(
+            '{"include": ["check.py"]}', encoding="utf8"
+        )
+        for args in (
+            ("mypy", "--strict", "--no-incremental"),
+            ("pyright", "--pythonpath", sys.executable, "--project", "."),
+        ):
+            check = subprocess.run(
+                (sys.executable, "-m", *args, "check.py"),
+                cwd=root,
+                capture_output=True,
+                text=True,
+                encoding="utf8",
             )
-            for args in (
-                ("mypy", "--strict", "--no-incremental"),
-                ("pyright", "--pythonpath", sys.executable, "--project", "."),
-            ):
-                check = subprocess.run(
-                    (sys.executable, "-m", *args, "check.py"),
-                    cwd=root,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf8",
-                )
-                self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
     def test_quarantined_reader_and_fixture_generics_pass_strict_checkers(self) -> None:
         source = (
