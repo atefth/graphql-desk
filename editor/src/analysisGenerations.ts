@@ -33,14 +33,14 @@ type ManagedRoot = { readonly ownsSetting: boolean; readonly selectedSetting: st
   recordGeneration(directory: string, fingerprint: string, receipt?: { refreshOf: string; markerTemporary: string }): boolean | PromiseLike<boolean>;
   forgetGeneration(directory: string, fingerprint: string): boolean | PromiseLike<boolean>;
   ownsStaging(directory: string, fingerprint: string): boolean;
-  recordStaging(directory: string, fingerprint: string, temporary: string, refreshOf?: string): boolean | PromiseLike<boolean>;
+  recordStaging(directory: string, fingerprint: string, temporary: string, refreshOf?: string, active?: Pick<SelectionProof, "directory" | "manifestFingerprint">): boolean | PromiseLike<boolean>;
   forgetStaging(directory: string, fingerprint: string): boolean | PromiseLike<boolean>;
   stagingEntries?(): Record<string, StagingRecord>;
   stillOwnsSetting?(): boolean;
-  selectGeneration(directory: string, isCurrent: () => boolean, verification: ReadGeneration): boolean | PromiseLike<boolean> };
+  selectGeneration(directory: string, isCurrent: () => boolean, verification: ReadGeneration, expectedSetting?: string): boolean | PromiseLike<boolean> };
 type ArtifactFile = { relative_path: string; text: string };
 type Packages = Iterable<[string, readonly ArtifactFile[]]>;
-type SnapshotKey = { selected?: string; inputFingerprint: string; savedSourceFingerprint: string; artifactFingerprint: string; operationFingerprint: string };
+type SnapshotKey = { allowRefresh: boolean; inputFingerprint: string; savedSourceFingerprint: string; artifactFingerprint: string; operationFingerprint: string };
 type SelectionProof = Pick<ReadGeneration, "directory" | "manifestFingerprint" | "identity" | "manifestIdentity"> & { analysisId: unknown };
 
 // The existing safe-integer guards also narrow untrusted JSON numbers.
@@ -250,13 +250,12 @@ function generationFiles(vscode: GenerationHost, workspace: string, directory: s
       !Array.isArray(raw.operationManifest)) throw new Error("Invalid generation manifest");
   // A mismatch can rule out reuse before walking thousands of files. A match
   // still needs the complete on-disk verification below.
-  const selected = expectedKey?.selected === normalized(directory);
   if (expectedKey && (raw.artifactFingerprint !== expectedKey.artifactFingerprint ||
-      !selected && (raw.inputFingerprint !== expectedKey.inputFingerprint ||
+      !expectedKey.allowRefresh && (raw.inputFingerprint !== expectedKey.inputFingerprint ||
         raw.savedSourceFingerprint !== expectedKey.savedSourceFingerprint))) return null;
   const storedOperations = operationsBytes(raw.operationManifest);
   const operationFingerprint = digest(storedOperations);
-  if (expectedKey && !selected && operationFingerprint !== expectedKey.operationFingerprint) return null;
+  if (expectedKey && !expectedKey.allowRefresh && operationFingerprint !== expectedKey.operationFingerprint) return null;
   const operationManifest = readOperations(raw.format, raw.operationManifest, storedOperations);
   if (!operationManifest) throw new Error("Invalid generation manifest");
   const manifest: GenerationManifest = { ...raw, operationManifest };
@@ -613,21 +612,25 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
   }
 
   // Keep the entire package tree in place when only source provenance changed.
-  async function refreshReceipt(managed: ManagedRoot, selected: ReadGeneration, bytes: Buffer, isCurrent: () => boolean) {
-    const { directory, manifest: { id }, manifestFingerprint: refreshOf } = selected;
+  async function refreshReceipt(managed: ManagedRoot, target: ReadGeneration, bytes: Buffer, isCurrent: () => boolean, active?: SelectionProof) {
+    const { directory, manifest: { id }, manifestFingerprint: refreshOf } = target;
+    const authorized = (hash: string) => active
+      ? !generationOpen(target) && managed.ownsGeneration(directory, hash) && selectedAndOwned(managed, active.directory, active.manifestFingerprint) &&
+        verification(managed)?.directory === active.directory
+      : selectedAndOwned(managed, directory, hash);
     const manifest = path.join(directory, MANIFEST);
     const markerTemporary = `.graphql-desk-${randomUUID()}-receipt-${randomUUID()}.tmp`;
     const temporary = path.join(generationsRoot, markerTemporary);
     const fingerprint = digest(bytes);
     const entry = { fingerprint, markerTemporary, refreshOf };
     if (!isCurrent()) return null;
-    if (!await managed.recordStaging(directory, fingerprint, markerTemporary, refreshOf)) throw new Error("Could not stage receipt");
+    if (!await managed.recordStaging(directory, fingerprint, markerTemporary, refreshOf, active)) throw new Error("Could not stage receipt");
     let committed = false;
     let created: fs.BigIntStats | undefined;
     try {
       if (!isCurrent()) return null;
       verifyRoot();
-      if (!receiptPending(managed, id, entry) || !selectedAndOwned(managed, directory, refreshOf) ||
+      if (!receiptPending(managed, id, entry) || !authorized(refreshOf) ||
           openFile(manifest) || openFile(temporary)) throw new Error("Receipt no longer writable");
       const fd = fs.openSync(temporary, "wx");
       try {
@@ -637,9 +640,9 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       } finally { fs.closeSync(fd); }
       if (!isCurrent()) return null;
       verifyRoot();
-      const before = selected.verify();
-      if (!sameInventory(selected, before) || before.manifestIdentity.nlink !== 1n || openFile(manifest) ||
-          !receiptPending(managed, id, entry) || !selectedAndOwned(managed, directory, refreshOf) ||
+      const before = target.verify();
+      if (!sameInventory(target, before) || before.manifestIdentity.nlink !== 1n || openFile(manifest) ||
+          !receiptPending(managed, id, entry) || !authorized(refreshOf) ||
           !checkTemporary(temporary, fingerprint, created)) throw new Error("Receipt changed during staging; preserved");
       fs.renameSync(temporary, manifest);
       committed = true;
@@ -652,7 +655,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     }
     const result = await settleReceipt(managed, id, entry);
     verifyRoot();
-    if (result.manifestFingerprint !== fingerprint || !selectedAndOwned(managed, directory, fingerprint) ||
+    if (result.manifestFingerprint !== fingerprint || !authorized(fingerprint) ||
         !sameInventory(result, result.verify())) throw new Error("Receipt changed after registration; preserved");
     return result;
   }
@@ -709,12 +712,16 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     return true;
   }
 
-  function removeGeneration(generation: ReadGeneration) {
-    verifyRoot();
+  function generationOpen(generation: ReadGeneration) {
     const generationRoot = normalized(generation.directory);
     // An open document can still resolve imports from anywhere in its generation.
-    if (vscode.workspace.textDocuments.some(document => !document.isClosed && document.uri.scheme === "file" &&
-        inside(generationRoot, normalized(document.uri.fsPath)))) return false;
+    return vscode.workspace.textDocuments.some(document => !document.isClosed && document.uri.scheme === "file" &&
+      inside(generationRoot, normalized(document.uri.fsPath)));
+  }
+
+  function removeGeneration(generation: ReadGeneration) {
+    verifyRoot();
+    if (generationOpen(generation)) return false;
     if (!sameInventory(generation, generation.verify())) return false;
     const generationNow = fileStat(generation.directory);
     if (generationNow.isSymbolicLink() || !same(generation.identity, generationNow)) throw new Error("Generation directory changed; preserved");
@@ -795,30 +802,47 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       if (manifestBytes.length > MAX_GENERATION_MANIFEST_BYTES) throw new Error("Oversized generation manifest");
       return manifestBytes;
     };
+    const select = async (target: ReadGeneration, expectedSetting?: string) => {
+      const accepted = await managed.selectGeneration(target.directory, isCurrent, target, expectedSetting);
+      // Live callers treat false as an unchanged selection and publish diagnostics.
+      if (!accepted && !recoverOnly && isCurrent()) throw new Error("Generation selection rejected");
+      return accepted;
+    };
+    const allowRefresh = !recoverOnly && !!managed.stagingEntries;
     const candidates = currentGenerations(managed, { key: { inputFingerprint, savedSourceFingerprint,
       artifactFingerprint: outputFingerprint, operationFingerprint: stored.fingerprint,
-      selected: !recoverOnly && managed.stagingEntries ? previous : undefined } });
+      allowRefresh } });
     const selected = candidates.find(item => normalized(item.directory) === previous);
     const exact = (item: ReadGeneration) => item.manifest.inputFingerprint === inputFingerprint &&
       item.manifest.savedSourceFingerprint === savedSourceFingerprint && item.operationFingerprint === stored.fingerprint;
-    if (selected && selected.manifest.format === stored.format && !exact(selected) && selected.manifestIdentity.nlink === 1n &&
-        !openFile(path.join(selected.directory, MANIFEST)) && !managed.stagingEntries?.()[selected.manifest.id]) {
+    const reusable = selected && exact(selected) ? selected : candidates.find(exact);
+    // An undo can restore the same package at a newer source version. Refresh
+    // only its receipt, leaving both file trees readable throughout the switch.
+    const inactive = allowRefresh && !selected && !reusable
+      ? candidates.find(item => !generationOpen(item) && item.manifest.format === stored.format) : undefined;
+    const active = inactive && selectedProof && selectedAndOwned(managed, selectedProof.directory, selectedProof.manifestFingerprint)
+      ? selectedProof : undefined;
+    const target = active ? inactive : selected;
+    if (allowRefresh && target && target.manifest.format === stored.format && !exact(target) && target.manifestIdentity.nlink === 1n &&
+        !openFile(path.join(target.directory, MANIFEST)) && !managed.stagingEntries?.()[target.manifest.id]) {
       const bytes = operationsBytes(stored.value);
       const operations = readOperations(stored.format, stored.value, bytes);
       if (!operations || digest(bytes) !== stored.fingerprint) throw new Error("Operation manifest changed before refresh");
       for (const group of operations) for (const operation of group.operations) {
         if (operation.declaration_path && !paths.has(operation.declaration_path)) throw new Error("Generation operation declaration is missing");
       }
-      const updated = await refreshReceipt(managed, selected, encodeManifest(selected.manifest.id, selected.manifest.sequence), isCurrent);
+      const expectedSetting = managed.selectedSetting;
+      const updated = await refreshReceipt(managed, target, encodeManifest(target.manifest.id, target.manifest.sequence),
+        isCurrent, selected ? undefined : active);
       if (!updated || !isCurrent()) return false;
-      rememberSelection(updated, analysisId);
+      if (!selected && !await select(updated, expectedSetting)) return false;
+      if (isCurrent()) rememberSelection(updated, analysisId);
       return true;
     }
-    const reusable = selected && exact(selected) ? selected : candidates.find(exact);
     if (reusable) {
       if (isCurrent() !== true) return false;
       const changed = normalized(reusable.directory) !== previous;
-      if (changed && !await managed.selectGeneration(reusable.directory, isCurrent, reusable)) return false;
+      if (changed && !await select(reusable)) return false;
       if (!recoverOnly && isCurrent() === true) rememberSelection(reusable, analysisId);
       return changed;
     }
@@ -902,8 +926,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       await managed.forgetStaging(directory, digest(markerBytes));
       if (isCurrent() !== true) return false;
       const priorSelection = normalized(path.resolve(workspace, managed.selectedSetting));
-      const selected = await managed.selectGeneration(directory, isCurrent, verified);
-      if (!selected) return false;
+      if (!await select(verified)) return false;
       if (isCurrent() === true) rememberSelection(verified, analysisId);
       // Recovery can select an older generation. Keep the actual predecessor across this switch.
       const retained = currentGenerations(managed);

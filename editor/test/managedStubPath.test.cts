@@ -585,6 +585,22 @@ async function selectedGeneration(t: test.TestContext) {
   return { f, managed, directory, id, previous, next, receipt, marker: receipt.replace("-receipt-", "-marker-") };
 }
 
+test("inactive receipt staging requires both generations and the original selection", async t => {
+  const { managed, directory, next, previous, receipt } = await selectedGeneration(t);
+  const target = path.join(managed.root, "generations", "g-2-" + randomUUID());
+  const active = { directory, manifestFingerprint: previous };
+  const expected = managed.selectedSetting;
+  assert.equal(await managed.recordStaging(target, next, receipt, previous, active), false);
+  assert.ok(await managed.recordGeneration(target, previous));
+  assert.equal(await managed.recordStaging(target, next, receipt, previous, { ...active, directory: target }), false);
+  assert.equal(await managed.recordStaging(target, next, receipt, previous, { ...active, manifestFingerprint: next }), false);
+  assert.ok(await managed.recordStaging(target, next, receipt, previous, active));
+  assert.equal(managed.selectedSetting, expected);
+  assert.equal(managed.ownsGeneration(target, next), false);
+  assert.equal(await managed.selectGeneration(target, () => true, undefined, "stale"), false);
+  assert.equal(managed.selectedSetting, expected);
+});
+
 test("a receipt reserves only the next manifest and never grants marker ownership", async t => {
   const { f, managed, directory, id, previous, next, receipt, marker } = await selectedGeneration(t);
   const second = await createManagedStubPath(f.vscode, f.folder, f.workspaceState);

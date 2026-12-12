@@ -605,18 +605,123 @@ test("recovery skips unrelated payloads but verifies every matching snapshot", a
   assert.equal(fs.readFileSync(artifact, "utf8"), "changed by user");
 });
 
-test("identical text with a newer document version cannot reuse old provenance", async t => {
+test("undo leaves an inactive generation with an open editor and its receipt untouched", async t => {
+  const f = fixture(t);
+  await publish(f, files("str"), "first");
+  const first = f.publisher.current(f.managed)[0];
+  const file = path.join(first.directory, "graphql_desk_generated/default.pyi");
+  f.workspaceState.textDocuments.push({ uri: f.vscode.Uri.file(file), isDirty: false });
+  await publish(f, files("int"), "second");
+  assert.ok(await publish(f, files("str"), "undo", () => true, "c".repeat(64)));
+  assert.notEqual(f.publisher.verification(f.managed)?.directory, first.directory);
+  assert.deepEqual(first.verify().manifestBytes, first.manifestBytes);
+  assert.match(fs.readFileSync(file, "utf8"), /selected: str/);
+});
+
+test("a cancelled metadata refresh cannot block a subsequent undo", async t => {
   const f = fixture(t);
   await publish(f, files("str"), "first");
   await publish(f, files("int"), "second");
-  const updated = operationManifest();
-  updated[0].operations[0].owner.module.version++;
-  assert.equal(await publish(f, files("str"), "undo", () => true, fingerprint(files("str")), updated), true);
-  const latest = f.publisher.current(f.managed)[0];
-  assert.equal(latest.manifest.sequence, 3);
-  assert.deepEqual(latest.manifest.operationManifest, updated);
-  assert.equal(f.publisher.verification(f.managed)?.directory, latest.directory);
+  const register = f.managed.recordGeneration.bind(f.managed);
+  let current = true;
+  f.managed.recordGeneration = async (...args) => {
+    const ok = await register(...args);
+    current = false;
+    return ok;
+  };
+  assert.equal(await publish(f, files("int"), "stale", () => current, "a".repeat(64)), false);
+  assert.equal(f.publisher.verification(f.managed), null);
+  f.managed.recordGeneration = register;
+  assert.ok(await publish(f, files("str"), "undo", () => true, "b".repeat(64)));
+  const proof = f.publisher.verification(f.managed);
+  assert.equal(proof?.analysisId, "undo");
+  assert.equal(proof?.manifest.inputFingerprint, "b".repeat(64));
 });
+
+test("alternating edits keep both package trees readable with current provenance", async t => {
+  const f = fixture(t);
+  await publish(f, files("str"), "first");
+  const first = f.publisher.current(f.managed)[0];
+  await publish(f, files("int"), "second");
+  const second = f.publisher.current(f.managed)[0];
+  const reader = fs.openSync(path.join(first.directory, "graphql_desk_generated/default.pyi"), "r");
+  try {
+    for (let version = 2; version < 12; version++) {
+      const undo = version % 2 === 0;
+      const target = undo ? first : second;
+      const updated = operationManifest();
+      updated[0].operations[0].owner.module.version = version;
+      const pkg = files(undo ? "str" : "int");
+      const source = fingerprint(pkg);
+      const saved = version.toString(16).padStart(64, "0");
+      assert.equal(await f.publisher.recover(f.managed, pkg, () => true, source, saved, updated), false);
+      assert.ok(await f.publisher.publish(pkg, String(version), () => true, f.managed, source, saved, updated));
+      const proof = f.publisher.verification(f.managed);
+      assert.equal(proof?.directory, target.directory);
+      assert.equal(proof?.analysisId, String(version));
+      const latest = target.verify();
+      assert.deepEqual(latest.manifest.operationManifest, updated);
+      assert.equal(latest.manifest.savedSourceFingerprint, saved);
+      for (const tree of [first, second]) for (const { file, identity, bytes } of tree.files.values()) {
+        const now = fs.statSync(file, { bigint: true });
+        assert.deepEqual([now.dev, now.ino, now.mtimeNs], [identity.dev, identity.ino, identity.mtimeNs]);
+        assert.deepEqual(fs.readFileSync(file), bytes);
+      }
+      assert.equal(fs.readdirSync(path.dirname(first.directory)).length, 2);
+    }
+    assert.match(fs.readFileSync(reader, "utf8"), /selected: str/);
+  } finally { fs.closeSync(reader); }
+});
+
+for (const change of ["reselected", "disowned", "cancelled", "rejected", "interrupted"]) {
+  test(`inactive receipt refresh preserves the existing selection on failure: ${change}`, async t => {
+    const f = fixture(t);
+    await publish(f, files("str"), "first");
+    const first = f.publisher.current(f.managed)[0];
+    await publish(f, files("int"), "second");
+    const second = f.publisher.current(f.managed)[0];
+    const current = f.managed.selectedSetting;
+    let valid = true;
+    const stage = f.managed.recordStaging.bind(f.managed);
+    f.managed.recordStaging = async (...args) => {
+      const ok = await stage(...args);
+      if (change === "reselected") f.managed.selectedSetting = ".graphql-desk/typings";
+      if (change === "disowned") await f.managed.forgetGeneration(second.directory, second.manifestFingerprint);
+      return ok;
+    };
+    const register = f.managed.recordGeneration.bind(f.managed);
+    f.managed.recordGeneration = async (...args) => {
+      if (change === "interrupted") return false;
+      const result = await register(...args);
+      if (change === "cancelled") valid = false;
+      return result;
+    };
+    if (change === "rejected") f.managed.selectGeneration = async () => false;
+    const input = "f".repeat(64);
+    const attempt = publish(f, files("str"), "undo", () => valid, input);
+    if (change === "reselected" || change === "disowned") {
+      await assert.rejects(attempt, /Receipt no longer writable/);
+      assert.deepEqual(first.verify().manifestBytes, first.manifestBytes);
+    } else if (change === "interrupted") {
+      await assert.rejects(attempt, /Could not register refreshed receipt/);
+    } else if (change === "rejected") {
+      await assert.rejects(attempt, /Generation selection rejected/);
+    } else assert.equal(await attempt, false);
+    assert.deepEqual(second.verify().manifestBytes, second.manifestBytes);
+    assert.equal(f.managed.selectedSetting, change === "reselected" ? ".graphql-desk/typings" : current);
+    assert.notEqual(f.publisher.verification(f.managed)?.analysisId, "undo");
+    if (change === "interrupted") {
+      f.managed.recordGeneration = register;
+      const restart = createAnalysisGenerations(f.vscode, f.workspace, f.root);
+      assert.equal(await recover(restart, f.managed, files("str")), false);
+      assert.equal(f.managed.selectedSetting, current);
+      assert.equal(await restart.recover(f.managed, files("str"), () => true, input, savedSourceFingerprint, operationManifest()), true);
+      assert.equal(path.resolve(f.workspace, f.managed.selectedSetting), first.directory);
+    }
+    assert.deepEqual(f.managed.stagingEntries(), {});
+    assert.equal(fs.readdirSync(path.dirname(first.directory)).length, 2);
+  });
+}
 
 test("recovery never selects older compiler output even transiently", async t => {
   const f = fixture(t);
@@ -635,9 +740,12 @@ test("rejected reuse preserves both generations and does not attest the rejected
   await publish(f, files("str"), "first");
   await publish(f, files("int"), "second");
   f.managed.selectGeneration = async () => false;
-  assert.equal(await publish(f, files("str"), "rejected"), false);
+  assert.equal(await recover(f.publisher, f.managed, files("str")), false);
+  await assert.rejects(publish(f, files("str"), "rejected"), /Generation selection rejected/);
   assert.equal(f.publisher.verification(f.managed)?.analysisId, "second");
   assert.deepEqual(f.publisher.current(f.managed).map(item => item.manifest.sequence), [2, 1]);
+  await assert.rejects(publish(f, files("float"), "new"), /Generation selection rejected/);
+  assert.equal(f.publisher.verification(f.managed)?.analysisId, "second");
 });
 
 test("recovery does not select a complete generation from older captured inputs", async t => {
