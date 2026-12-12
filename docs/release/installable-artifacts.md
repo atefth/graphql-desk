@@ -158,7 +158,7 @@ runs.
 The CLI checks installability and installed contents. Extension-host activation
 and OS-level network isolation still require separate acceptance runs.
 
-## Remaining release acceptance
+## Package verification history
 
 The local Windows replay with CPython 3.13.7 and uv 0.8.19 passed against reviewed candidate
 tree `64a04a8911193abb881a769679a7a9b503c0070e`. It built an independent direct
@@ -239,18 +239,55 @@ runner and the test user must reach the same public address before the rule
 is applied. During verification, the runner must still reach that address
 and the test user must receive a permission error. The package checks then
 install the wheel and VSIX and run both editors in trusted and restricted
-workspaces. Native Windows 11 x64 has separate offline-tooling coverage.
-An OS-enforced offline replay on Windows 11 remains open.
+workspaces.
 
-On Windows 11 x64, the installed extension and wheel passed a Pylance startup
-check on both pinned editors. Pylance inferred the selected field type, rejected
-a string supplied for an integer variable, and resolved the definition inside
-the selected generation. Doctor reported ready and left the workspace files
-unchanged. Deactivation restored the project and workspace settings and
-preserved the source and neighboring files. The fixture still had managed
-generation files at deactivation. Rapid edits, retirement of older generations,
-and installed Pylance behavior on Linux and macOS remain open.
-[Windows fixture and artifact digests](https://github.com/atefth/graphql-desk/issues/78#issuecomment-7020977481)
+## Windows 11 offline verification
+
+On 2026-12-12, a disposable Windows 11 Enterprise x64 guest (build 26100)
+passed the installed package tests at [1b85198](https://github.com/atefth/graphql-desk/commit/1b851980e382db597fc351c1300780ba8174b3c5).
+The guest used CPython 3.13.7, uv 0.13.2 and Node 22.17.1. The host could
+connect directly to the npm registry on port 443. Before and after verification,
+the guest had no active non-loopback interface and the same IPv4 endpoint
+returned `NetworkUnreachable`.
+
+To replay, provision the pinned tools, locked caches and a clean checkout before
+starting [Windows Sandbox](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file)
+with `<Networking>Disable</Networking>`. Copy the inputs from a read-only share
+to guest-local storage. Set `UV_CACHE_DIR` and `NPM_CONFIG_CACHE` inside the
+guest checkout. Confirm the network controls above, run `uv sync --frozen --offline`
+and `npm --prefix editor ci --offline --ignore-scripts --no-fund --no-audit`,
+then build the fixtures and run the installed Pylance check below. Repeat the
+network controls before discarding the guest.
+
+Both the direct wheel and the wheel rebuilt from the source distribution
+installed in clean environments and passed the CLI checks. The VSIX verifier
+matched 1,218 files and 16 runtime packages. SHA-256 values for this run only:
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Both wheels | `e171060c7a62bc684c117a3608a9a21f9e43dcd6cbc804590e31ca0986faf72e` |
+| VSIX | `d237ff0e7898758c5a9082b32039bdbf26f50ca6a5ce5404647d723ad64ab353` |
+
+On VS Code 1.141.0 and 1.142.0, trusted activation produced the expected
+diagnostic and completion. Restricted activation highlighted six spans,
+launched no processes, made no workspace writes and imported no scalar module.
+The loopback control succeeded and the schema server received no product
+connections.
+
+On both editors Pylance inferred `String`, rejected a string for an integer
+variable and resolved the definition inside the active generation. Doctor
+reported ready without writes. Deactivation restored the settings and preserved
+source and neighboring files. Two verified generations remained in each fixture
+with no foreign paths. Retirement during rapid edits is tracked in
+[#355](https://github.com/atefth/graphql-desk/issues/355).
+
+[Hosted checks](https://github.com/atefth/graphql-desk/actions/runs/48986301437)
+cover the Python matrix, installed Pylance on Ubuntu and macOS, and
+network-blocked installation on Windows Server. The package checks establish
+installation and startup behavior. Publication requires a fresh review of the
+actual release artifacts and advisories.
+
+## Installed Pylance replay
 
 Build the editor host fixtures with npm --prefix editor run build after installing the locked editor dependencies.
 
@@ -272,7 +309,7 @@ The GraphQL Desk VSIX contains its own extension and runtime dependencies.
 
 The release contract targets CPython 3.10–3.14, VS Code 1.141/1.142, Windows 11
 x64, Ubuntu 24.04 x64 and macOS 15 Arm64. Windows 11 editor checks require a
-native Windows 11 host. Remote SSH, WSL and container path/URI checks remain open.
+native Windows 11 host. SSH, WSL and container hosts remain unverified and outside the support claim.
 
 ### Other editors and remote hosts
 

@@ -4,8 +4,8 @@ This is a reviewable inventory of the current locked runtime candidates for
 GraphQL Desk 0.1.0. It is not a license grant for GraphQL Desk, a legal-clearance
 opinion, or evidence of what a released wheel or VSIX contains. The owner selected
 the [MIT license](../../LICENSE) for GraphQL Desk on 2026-11-06; dependencies keep
-their own terms. Issue [#79](https://github.com/atefth/graphql-desk/issues/79)
-and artifact acceptance [#78](https://github.com/atefth/graphql-desk/issues/78) remain open.
+their own terms. See the [inventory review](https://github.com/atefth/graphql-desk/issues/79)
+and [package verification](https://github.com/atefth/graphql-desk/issues/78) for evidence.
 
 ## Scope and provenance
 
@@ -15,8 +15,8 @@ come from the exact requirements in `pyproject.toml` and `uv.lock`; these four
 packages currently have no transitive runtime requirements. `tomli` is required
 only when `python_full_version < '3.11'`; it is not a Python 3.11+ runtime
 requirement. npm entries are every non-dev location in `editor/package-lock.json`,
-including the `vscode-languageclient` minimatch override. They are candidates for
-extension packaging, not an assertion that a VSIX already bundles all of them.
+including the `vscode-languageclient` minimatch override. The VSIX verifier
+compares the packaged runtime files with the staged dependencies.
 
 Each record includes the version, upstream SPDX metadata, locked source URL and
 archive integrity, original license/notice paths and SHA256 of their actual
@@ -113,11 +113,10 @@ or summarize away an upstream copyright or license condition.
 
 The Python wheel currently declares these Python dependencies; it does not
 vendor them. Preserve the relevant notices when redistributing their code,
-wheels or another bundled form. A future VSIX must include notices for the npm
-code actually shipped. Under #78, inspect the final wheel/sdist/VSIX file lists,
-verify the hashes of the artifacts actually distributed, check for unexpected
-bundled code or missing notices, and test an isolated installation. This source
-inventory alone does not establish that final-artifact coverage or integrity.
+wheels or another bundled form. Include notices for the npm code shipped in
+the VSIX. For every release, inspect the wheel, source archive and VSIX file
+lists, verify the hashes of the artifacts actually distributed, check for
+unexpected bundled code or missing notices, and test an isolated installation.
 
 Hatchling/build, mypy, Pyright, Ruff, packaging, pip-audit, `gql` used by examples,
 `@vscode/test-electron` and their development-only dependencies are not declared
@@ -135,5 +134,5 @@ Existing dependency CI runs the Python license checker, hash-required
 `pip-audit` on the exported locked requirements and the editor dependency audit.
 Those checks are evidence for their exact run, not a permanent advisory-free
 claim. Review any new advisory or license change before release; no findings
-are waived here. Packaged workspace-trust, secret-redaction and adversarial
-acceptance and final artifact checks remain required before #79 can close.
+are waived here. Repeat the workspace trust, secret redaction, adversarial
+and final artifact checks for the release candidate.

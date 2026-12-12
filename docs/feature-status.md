@@ -1,6 +1,10 @@
 # Feature status and remaining work
 
-Implementation baseline: **92 foundation slices** are merged, with 447 Python tests and 175 Node tests. **0 of 12 broad parity gates have passed**. Counts below refer to the 12 requirements-ledger areas, not equally sized individual features or a percentage. Research proofs are evidence, not production features.
+For current delivery status see the [parity epic](https://github.com/atefth/graphql-desk/issues/1).
+The [installed package results](release/installable-artifacts.md#windows-11-offline-verification)
+cover both pinned editors on Windows 11, Ubuntu and macOS.
+
+Historical implementation baseline: **92 foundation slices** are merged, with 447 Python tests and 175 Node tests. **0 of 12 broad parity gates have passed**. Counts below refer to the 12 requirements-ledger areas, not equally sized individual features or a percentage. Research proofs are evidence, not production features.
 
 Merged #134–#137 preserve original-source validation and rejected resolver/index
 ownership, and type introspection selections. #138 assembles captured multi-schema
