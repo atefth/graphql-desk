@@ -16,6 +16,29 @@ class Span:
     end: int
 
 
+def python_line_starts(source: str) -> list[int]:
+    """Index physical Python newlines without copying each literal's text."""
+    return [0, *(m.end() for m in re.finditer(r"\r\n?|\n", source))]
+
+
+def python_span(source: str, starts: list[int], node: ast.AST) -> Span:
+    assert isinstance(node, (ast.expr, ast.stmt, ast.keyword))
+    assert node.end_lineno is not None and node.end_col_offset is not None
+
+    def offset(line: int, column: int) -> int:
+        start = starts[line - 1]
+        if source.isascii():
+            return start + column
+        # A UTF-8 byte column bounds the number of source characters.
+        prefix = source[start : start + column].encode("utf-8")
+        return start + len(prefix[:column].decode("utf-8"))
+
+    return Span(
+        offset(node.lineno, node.col_offset),
+        offset(node.end_lineno, node.end_col_offset),
+    )
+
+
 @dataclass(frozen=True)
 class ExtractedCall:
     source: str
@@ -160,10 +183,8 @@ def _scope_bindings(nodes: list[ast.stmt]) -> dict[str, str | None]:
 
 class _Extractor(ast.NodeVisitor):
     def __init__(self, source: str) -> None:
-        self.lines = re.split(r"(?<=\n)|(?<=\r)(?!\n)", source)
-        self.starts = [0]
-        for line in self.lines:
-            self.starts.append(self.starts[-1] + len(line))
+        self.source = source
+        self.starts = python_line_starts(source)
         self.bindings: dict[str, str | None] = {}
         self.allowed: dict[str, str | None] = {}
         self.calls: list[ExtractedCall] = []
@@ -175,16 +196,8 @@ class _Extractor(ast.NodeVisitor):
             return
         super().generic_visit(node)
 
-    def position(self, line: int, byte_column: int) -> int:
-        text = self.lines[line - 1]
-        return self.starts[line - 1] + len(text.encode("utf-8")[:byte_column].decode())
-
     def span(self, node: ast.expr) -> Span:
-        assert node.end_lineno is not None and node.end_col_offset is not None
-        return Span(
-            self.position(node.lineno, node.col_offset),
-            self.position(node.end_lineno, node.end_col_offset),
-        )
+        return python_span(self.source, self.starts, node)
 
     def visit_Module(self, node: ast.Module) -> None:
         self.allowed = _scope_bindings(node.body)

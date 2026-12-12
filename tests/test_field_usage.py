@@ -73,6 +73,37 @@ class FieldUsageTests(unittest.TestCase):
         self.assertEqual([field for field, _ in found], ["user"])
         self.assertIn("user.email", found[0][1])
 
+    def test_only_readers_and_shared_fragment_closures_need_graphql_syntax(
+        self,
+    ) -> None:
+        card = module(
+            "card",
+            "from graphql_desk import gql\n"
+            'card = gql("fragment Card on User { id }")\n',
+        )
+        unrelated = module(
+            "unrelated", 'from graphql_desk import gql\nq = gql("{ other { id } }")\n'
+        )
+        source = (
+            "from graphql_desk import gql\r\n"
+            "from graphql_desk.testing import read_result\r\n"
+            "from card import card\r\n"
+            'x = "\U0001f600"; q = gql("{ user { ...Card name email } }", [card])\r\n'
+        )
+        with patch("graphql_desk.field_usage._Module.bind") as bind:
+            self.assertEqual(warnings(source, extra=(card, unrelated)), [])
+            bind.assert_not_called()
+
+        read = source + 'result = read_result(q, {})\r\nresult["user"]["name"]\r\n'
+        with patch("graphql_desk.field_usage.parse", wraps=parse) as parse_document:
+            found = warnings(read, extra=(card, unrelated, module("second", read)))
+        self.assertEqual([field for field, _ in found], ["user"])
+        self.assertIn("user.email", found[0][1])
+        self.assertCountEqual(
+            [call.args[0] for call in parse_document.call_args_list],
+            ["fragment Card on User { id }", *["{ user { ...Card name email } }"] * 2],
+        )
+
     def test_direct_typed_execution_aliases_and_leaf_reads(self) -> None:
         for read in (
             'print(result["user"]["name"])',

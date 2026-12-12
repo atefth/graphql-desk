@@ -262,6 +262,28 @@ class EditorAnalysisTests(unittest.TestCase):
             ["invalid-python", "52005"],
         )
 
+    def test_field_usage_tracks_first_and_last_reader_across_edits(self) -> None:
+        source = (
+            "from graphql_desk import gql\r\n"
+            "from helpers import reader\r\n"
+            "q=gql('{ user { id name } }')\r\n"
+        )
+        read = source + "result=reader(q, {})\r\nprint(result['user']['id'])\r\n"
+        payload = request(source)
+        modules = array(payload["modules"])
+        modules.append(
+            module("helpers", "from graphql_desk.testing import read_result as reader")
+        )
+        resolver = IncrementalResolver()
+        for version, text in enumerate((source, read, source), start=1):
+            modules[0] = module("main", text, version=version)
+            warm = analyze_editor_snapshot(payload, resolver=resolver)
+            self.assertEqual(warm, analyze_editor_snapshot(payload))
+            self.assertEqual(
+                [object_(item)["code"] for item in array(warm["diagnostics"])],
+                ["52005"] if text == read else [],
+            )
+
     def test_shared_field_tree_still_requires_field_compiler_admission(self) -> None:
         payload = request(
             "from graphql_desk import gql\n"

@@ -16,7 +16,7 @@ from typing import Literal
 from graphql import GraphQLError, parse
 from graphql.language.ast import FragmentDefinitionNode
 
-from .source import Span
+from .source import Span, python_line_starts, python_span
 
 _REFLECTION = frozenset(
     f"builtins.{name}" for name in ("globals", "locals", "vars", "exec", "eval")
@@ -456,27 +456,10 @@ class _Module:
 
     @cached_property
     def _line_starts(self) -> list[int]:
-        # Type and parser lookups often need no spans. Index only physical
-        # Python newlines, without copying each line of a long GraphQL literal.
-        return [0, *(m.end() for m in re.finditer(r"\r\n?|\n", self.snapshot.source))]
+        return python_line_starts(self.snapshot.source)
 
     def span(self, node: ast.AST) -> Span:
-        assert isinstance(node, (ast.expr, ast.stmt, ast.keyword))
-        assert node.end_lineno is not None and node.end_col_offset is not None
-
-        def offset(line: int, column: int) -> int:
-            start = self._line_starts[line - 1]
-            source = self.snapshot.source
-            if source.isascii():
-                return start + column
-            # A UTF-8 byte column bounds the number of source characters.
-            prefix = source[start : start + column].encode("utf-8")
-            return start + len(prefix[:column].decode("utf-8"))
-
-        return Span(
-            offset(node.lineno, node.col_offset),
-            offset(node.end_lineno, node.end_col_offset),
-        )
+        return python_span(self.snapshot.source, self._line_starts, node)
 
 
 def _validate_request(
