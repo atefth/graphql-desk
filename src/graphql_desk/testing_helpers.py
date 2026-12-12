@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import unicodedata
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -631,6 +632,16 @@ def resolve_testing_helper_calls(
     modules: tuple[ModuleSnapshot, ...], index: FragmentIndex
 ) -> TestingHelperFacts:
     """Resolve explicit helper calls and immutable fragment tuples only."""
+    # Even aliases name the helper in an import or attribute. Python normalizes
+    # identifiers, so fall back to the full pass for noncanonical spellings.
+    # Keep every module in that pass: registries may live in other files.
+    if not any(
+        "read_result" in item.source
+        or "mask_fragments" in item.source
+        or not unicodedata.is_normalized("NFKC", item.source)
+        for item in modules
+    ):
+        return TestingHelperFacts((), ())
     module_facts: dict[tuple[str, str], _ModuleFacts] = {}
     trees: dict[tuple[str, str], ast.Module] = {}
     for snapshot in modules:

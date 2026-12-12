@@ -28,6 +28,41 @@ from graphql_desk.testing_helpers import (
 
 
 class TestingHelperCallTests(unittest.TestCase):
+    def test_skip_only_when_no_module_can_reference_a_helper(self) -> None:
+        def capture(source: str, version: int) -> ModuleSnapshot:
+            return ModuleSnapshot("p", "main", "file:///main.py", version, source)
+
+        modules = (capture("# café 🐍\nfrom graphql_desk import gql\nq=gql('{x}')", 1),)
+        index = index_fragments(resolve_project(()), schemas={})
+        with patch("graphql_desk.testing_helpers.ast.parse") as parser:
+            empty = resolve_testing_helper_calls(modules, index)
+            parser.assert_not_called()
+        self.assertEqual((empty.calls, empty.diagnostics), ((), ()))
+
+        # A comment forces a full pass without contributing any calls.
+        sentinel = ModuleSnapshot("p", "other", "file:///other.py", 1, "# read_result")
+        for source, code in (
+            (
+                "from graphql_desk.testing import read_reſult as r\nr(q, {}, ())",
+                "testing-document-not-static",
+            ),
+            (
+                "import graphql_desk as d\nd.maſk_fragments([], {})",
+                "testing-registry-not-static",
+            ),
+            ("def broken(:", None),
+            ("from graphql_desk import mask_fragments\nreturn", None),
+            ("# helper removed", None),
+        ):
+            with self.subTest(source=source):
+                edited = capture(source, 2)
+                actual = resolve_testing_helper_calls((edited,), index)
+                full = resolve_testing_helper_calls((edited, sentinel), index)
+                self.assertEqual(actual, full)
+                self.assertEqual(
+                    [item.code for item in actual.diagnostics], [code] if code else []
+                )
+
     def test_module_identity_tracks_bindings_and_ordered_registries(self) -> None:
         context = SchemaContext(
             "main", build_schema("type Query { a: Int! b: String! }"), "v1"

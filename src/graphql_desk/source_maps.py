@@ -225,6 +225,7 @@ def _literal(
     if match is None:
         raise ValueError("Unsupported Python string literal")
     raw = "r" in match[1].lower()
+    boundary = re.compile(r"\r" if raw else r"[\r\\]")
     cursor = match.end()
     end = len(token) - len(match[2])
     atoms: list[MappingAtom] = []
@@ -280,12 +281,8 @@ def _literal(
             else:
                 value = token[cursor:following]
         else:
-            while (
-                following < end
-                and token[following] != "\r"
-                and (raw or token[following] != "\\")
-            ):
-                following += 1
+            stop = boundary.search(token, following, end)
+            following = stop.start() if stop else end
             value = token[cursor:following]
             linear = True
         atoms.append(
