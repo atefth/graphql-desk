@@ -2971,6 +2971,7 @@ if TYPE_CHECKING:
         utf16 = {"start": 0, "end": 2}
         reply = {
             "ok": True,
+            "request": {"modules": [module] * 9, "calls": [{"raw": "é"}]},
             "response": {
                 "modules": [module],
                 "calls": [
@@ -2989,21 +2990,23 @@ if TYPE_CHECKING:
                             )
                         }
                     }
-                ],
+                ]
+                * 17,
             },
             "text": " café 😀\r\n" * 100,
         }
         raw = (json.dumps(reply, ensure_ascii=True) + "\n").encode("ascii")
         indexed = json.loads(raw)
-        for atoms in indexed["response"]["calls"][0]["map"].values():
-            atoms[0]["host"]["module"] = 0
+        for entry in indexed["response"]["calls"]:
+            for atoms in entry["map"].values():
+                atoms[0]["host"]["module"] = 0
         compact = (
             json.dumps(indexed, ensure_ascii=True, separators=(",", ":")) + "\n"
         ).encode("ascii")
         page_bytes = 512
         page_count = (len(compact) + page_bytes - 1) // page_bytes
         bad_owner = json.loads(raw)
-        bad_owner["response"]["calls"][0]["map"]["utf16"][0]["host"]["module"][
+        bad_owner["response"]["calls"][-1]["map"]["utf16"][0]["host"]["module"][
             "version"
         ] = 8
         self.assertGreater(len(raw), 2048)
@@ -3062,6 +3065,45 @@ if TYPE_CHECKING:
                 self.assertEqual(
                     (json.dumps(reply, ensure_ascii=True) + "\n").encode("ascii"), raw
                 )
+
+    def test_artifact_paging_preserves_exact_line_and_page_boundaries(self) -> None:
+        blank = {"ok": True, "projects": [{"text": ""}]}
+        overhead = len(json.dumps(blank, separators=(",", ":"))) + 1
+        for size in (1024, 1025, 1536, 2048, 2049):
+            result = {"ok": True, "projects": [{"text": "x" * (size - overhead)}]}
+            raw = (json.dumps(result, separators=(",", ":")) + "\n").encode()
+            writer = io.BytesIO()
+            with (
+                self.subTest(size=size),
+                patch.object(EditorWorker, "handle", return_value=result),
+                patch.multiple(
+                    editor_worker,
+                    MAX_LINE_BYTES=1024,
+                    REPLY_PAGE_BYTES=512,
+                    MAX_REPLY_PAGES=4,
+                ),
+            ):
+                serve(io.BytesIO(b'{"op":"artifacts"}\n'), writer)
+                if size == 1024:
+                    self.assertEqual(writer.getvalue(), raw)
+                elif size > 2048:
+                    self.assertEqual(
+                        json.loads(writer.getvalue()),
+                        {"ok": False, "error": "editor-request-failed"},
+                    )
+                else:
+                    frames = writer.getvalue().splitlines()
+                    self.assertEqual(len(frames), (size + 511) // 512)
+                    for index, frame in enumerate(frames):
+                        tag, position, count, data = json.loads(frame)
+                        self.assertEqual(
+                            (tag, position, count),
+                            ("gzip-artifacts-page", index, len(frames)),
+                        )
+                        self.assertEqual(
+                            gzip.decompress(base64.b64decode(data, validate=True)),
+                            raw[index * 512 : (index + 1) * 512],
+                        )
 
     def test_artifact_replies_cross_frames_and_reject_oversize_without_partial_output(
         self,

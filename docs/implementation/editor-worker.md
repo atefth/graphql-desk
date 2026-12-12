@@ -7,7 +7,7 @@ The worker performs finite acquisition and pure analysis. Only an explicit refre
 fetches a prepared remote schema; it does not execute project Python or write files.
 
 Standard input/output carry UTF-8 NDJSON, one request/reply per line. Both request
-and serialized reply, including newline, are limited to 8 MiB. Malformed, duplicate
+and each reply frame, including newline, are limited to 8 MiB. Malformed, duplicate
 key, nonfinite, invalid UTF-8 and oversized requests return only
 `{"ok": false, "error": "editor-request-failed"}` and invalidate active state.
 Oversized replies do the same. The reply limit does not bound peak analysis or
@@ -115,8 +115,10 @@ the supplied workspace path. If neither is outside, construction rejects.
 
 `request(message, {signal})` permits one active wire request; concurrent calls
 reject immediately without a queue. Individual request and reply frames retain
-the 8 MiB limit. A successful oversized analysis can use up to 16 ordered gzip
-pages of up to 4 MiB each when decoded. Both source-map encodings index their
+the 8 MiB limit. An oversized successful analysis or artifact reply can use up
+to 16 ordered gzip pages of up to 4 MiB each when decoded. The worker
+compresses complete pages during encoding and holds the frames until the
+whole reply passes the size checks. Both source-map encodings index their
 original module identity through the captured table on the wire. The reader
 checks the table against the request snapshot, restores the original identities,
 and validates the complete reply before returning it. Other reply types retain
