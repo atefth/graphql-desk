@@ -56,3 +56,4 @@ editor/test/standaloneDocuments.host.cjs
 editor/test/typingMatrix.host.cjs
 scripts/replay_upstream_runtime.cjs
 scripts/replay_upstream_scan.cjs
+scripts/replay_upstream_schema_cli.cjs
