@@ -1,0 +1,16 @@
+{
+  "schema": "type Query { book: Book! } type Book { id: ID! title: String! price: Int! }",
+  "base": "fragment Base on Book @_unmask { id }",
+  "card": "fragment Card on Book @_unmask { ...Base title }",
+  "cost": "fragment Cost on Book { ...Base price }",
+  "composed": "# preserve me – café\nquery GetBook{book{...Card ...Cost}}",
+  "inline": "query Inline{book{...Name}} fragment Name on Book @_unmask {title}",
+  "cases": [
+    { "name": "normalized", "args": [], "entries": [["opaque/1", "composed"], ["opaque/1", "composed"], ["title", "inline"]] },
+    { "name": "raw", "args": ["--disable-normalization"], "entries": [["opaque/1", "composed"], ["title", "inline"]] },
+    { "name": "conflict", "args": [], "entries": [["existing", "composed"], ["existing", "inline"]] },
+    { "name": "empty", "args": [], "entries": [] },
+    { "name": "dynamic-default", "args": [], "entries": [["valid", "composed"], [null, "inline"]] },
+    { "name": "dynamic-strict", "args": ["--fail-on-warn"], "entries": [["valid", "composed"], [null, "inline"]] }
+  ]
+}

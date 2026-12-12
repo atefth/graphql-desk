@@ -1,4 +1,4 @@
-# Published gql.tada schema CLI corpus
+# Published gql.tada schema and persisted CLI corpus
 
 This observation comes from the unmodified `gql.tada@1.11.4` package binary.
 The replay verifies every archive hash before unpacking the exact resolved
@@ -23,6 +23,21 @@ malformed SDL before generating a file. The Python test invokes
 whitespace do not imply schema changes. It uses the recorded observation and
 requires only Python.
 
+The persisted cases exercise TypeScript discovery with both a document
+argument and a type-only reference. The Python CLI uses bindings for both.
+The comparison covers a shared fragment imported through two other fragments,
+duplicate IDs, normalization, Unicode and removal of `@_unmask`. Three outcomes
+differ for pre-existing manifests.
+
+| Case | gql.tada 1.11.4 | GraphQL Desk |
+| --- | --- | --- |
+| Same ID for different operations | Last operation wins | Rejects and preserves the previous file |
+| No persisted operations | Leaves the previous file untouched | Writes an empty manifest |
+| Dynamic ID alongside a valid ID | Warns and writes only the valid entry | Rejects and preserves the previous file |
+
+With `--fail-on-warn` both commands reject the dynamic ID and leave the
+manifest untouched. Python already treats incomplete discovery as an error.
+
 To refresh the observation, put the exact archives listed in `reference.json`
 in the project-local archive directory. Use the commands below from the
 repository root after creating the destination directory. Remove
@@ -32,7 +47,8 @@ repository root after creating the destination directory. Remove
 npm --cache .graphql-desk-local/cache/npm --logs-max=0 pack --offline --ignore-scripts --pack-destination .tmp/upstream-schema-cli-archives gql.tada@1.11.4 @gql.tada/cli-utils@1.9.4 @gql.tada/internal@1.2.2 @0no-co/graphql.web@1.3.4 @0no-co/graphqlsp@1.18.0 graphql@16.12.0 typescript@5.9.3
 npm --prefix editor run build
 node scripts/replay_upstream_schema_cli.cjs .tmp/upstream-schema-cli-archives
-python -m unittest discover -s tests -p test_upstream_schema_cli.py
+node scripts/replay_upstream_schema_cli.cjs .tmp/upstream-schema-cli-archives --persisted
+python -m unittest tests.test_upstream_schema_cli tests.test_upstream_persisted_cli
 ```
 
 Pass `--print` to emit a candidate reference to standard output. This corpus

@@ -14,6 +14,10 @@ type SchemaInput = {
 };
 
 type ArchiveManifest = { name: string; version: string; bin?: Record<string, string> };
+type PersistedInput = {
+  schema: string; base: string; card: string; cost: string; composed: string; inline: string;
+  cases: { name: string; args: string[]; entries: [string | null, string][] }[];
+};
 
 const repository = fs.realpathSync(path.join(__dirname, ".."));
 const fixture = path.join(repository, "tests", "fixtures", "upstream_schema_cli");
@@ -53,11 +57,63 @@ function streamKind(output: string) {
   return "diagnostic";
 }
 
-function measure(task: string, scratch: string, input: SchemaInput, entry: string) {
+function cliEnvironment(scratch: string) {
   const env: NodeJS.ProcessEnv = { ...process.env, TEMP: scratch, TMP: scratch, TMPDIR: scratch, NO_COLOR: "1", TERM: "dumb" };
   for (const variable of ["GITHUB_ACTIONS", "CI", "FORCE_COLOR", "NODE_OPTIONS", "NODE_PATH"]) delete env[variable];
+  return env;
+}
+
+function measurePersisted(task: string, scratch: string, input: PersistedInput, entry: string) {
+  return Object.fromEntries(input.cases.map(({ name, args, entries }) => {
+    const project = path.join(task, name);
+    assert.equal(path.dirname(project), task);
+    fs.mkdirSync(project);
+    const manifest = path.join(project, "manifest.json");
+    const previous = '{"stale":"previous"}\n';
+    fs.writeFileSync(manifest, previous);
+    fs.writeFileSync(path.join(project, "schema.graphql"), input.schema);
+    fs.writeFileSync(path.join(project, "tsconfig.json"), JSON.stringify({ compilerOptions: {
+      moduleResolution: "node", types: [], strict: true,
+      plugins: [{ name: "gql.tada/ts-plugin", schema: "./schema.graphql" }],
+    } }));
+    fs.writeFileSync(path.join(project, "fields.ts"), [
+      'import { graphql } from "gql.tada";',
+      `const base = graphql(\`${input.base}\`);`,
+      `export const card = graphql(\`${input.card}\`, [base]);`,
+      `export const cost = graphql(\`${input.cost}\`, [base]);`,
+    ].join("\n"));
+    fs.writeFileSync(path.join(project, "operations.ts"), [
+      'import { graphql } from "gql.tada";',
+      'import { card, cost } from "./fields";',
+      `const composed = graphql(\`${input.composed}\`, [card, cost]);`,
+      `const inline = graphql(\`${input.inline}\`);`,
+      'declare const dynamicId: string;',
+      ...entries.map(([id, document]) => {
+        const key = id === null ? "dynamicId" : JSON.stringify(id);
+        return document === "inline"
+          ? `graphql.persisted<typeof inline>(${key});`
+          : `graphql.persisted(${key}, ${document});`;
+      }),
+    ].join("\n"));
+    const result = spawnSync(process.execPath, [entry, "generate-persisted", "--output", "manifest.json", ...args], {
+      cwd: project, env: cliEnvironment(scratch), encoding: "utf8", timeout: 20000, maxBuffer: 1024 * 1024,
+    });
+    if (result.error) throw result.error;
+    assert.equal(result.signal, null);
+    const output = stripVTControlCharacters(result.stdout + result.stderr);
+    if (entries.some(([id]) => id === null)) assert.match(output, /string literal as the first argument/);
+    else if (!entries.length) assert.match(output, /No persisted documents were found/);
+    else assert.match(output, /Persisted manifest was generated successfully/);
+    const contents = fs.readFileSync(manifest, "utf8");
+    return [name, { code: result.status, unchanged: contents === previous, manifest: JSON.parse(contents) as unknown }];
+  }));
+}
+
+function measure(task: string, scratch: string, input: SchemaInput, entry: string) {
+  const env = cliEnvironment(scratch);
   return Object.fromEntries(input.cases.map(({ name, args, github = false }) => {
     const project = path.join(task, name);
+    assert.equal(path.dirname(project), task);
     fs.mkdirSync(project);
     for (const [file, text] of Object.entries({
       "configured.graphql": input.configured,
@@ -87,9 +143,11 @@ function measure(task: string, scratch: string, input: SchemaInput, entry: strin
   }));
 }
 
-const [directory, option, ...extra] = process.argv.slice(2);
+const [directory, ...flags] = process.argv.slice(2);
+const persisted = flags[0] === "--persisted";
+const [option, ...extra] = persisted ? flags.slice(1) : flags;
 assert.ok(directory && !extra.length && (option === undefined || option === "--print"),
-  "Usage: node scripts/replay_upstream_schema_cli.cjs <archive-directory> [--print]");
+  "Usage: node scripts/replay_upstream_schema_cli.cjs <archive-directory> [--persisted] [--print]");
 const archives = fs.realpathSync(path.resolve(directory));
 assert.ok(archives.startsWith(repository + path.sep), "Store the reference archives inside the repository");
 const parent = path.join(repository, ".tmp");
@@ -108,12 +166,14 @@ try {
   const observation = {
     sourceCommit: "cfe64f433bd29ff6f79e462596389b81c6e01aec",
     packages: pins.map(([name, version, , sha256]) => ({ name, version, sha256 })),
-    cases: measure(task, scratch, readJson(path.join(fixture, "input.json")) as SchemaInput, path.resolve(binaryPackage, entry)),
+    cases: persisted
+      ? measurePersisted(task, scratch, readJson(path.join(fixture, "persisted.json")) as PersistedInput, path.resolve(binaryPackage, entry))
+      : measure(task, scratch, readJson(path.join(fixture, "input.json")) as SchemaInput, path.resolve(binaryPackage, entry)),
   };
   if (option === "--print") process.stdout.write(JSON.stringify(observation, null, 2) + "\n");
   else {
-    assert.deepEqual(observation, readJson(path.join(fixture, "reference.json")));
-    process.stdout.write("Verified the pinned upstream schema CLI observations.\n");
+    assert.deepEqual(observation, readJson(path.join(fixture, persisted ? "persisted-reference.json" : "reference.json")));
+    process.stdout.write(`Verified the pinned upstream ${persisted ? "persisted" : "schema"} CLI observations.\n`);
   }
 } finally {
   assert.equal(fs.realpathSync(task), task);
