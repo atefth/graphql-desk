@@ -9,7 +9,7 @@ import os
 import re
 import sys
 import traceback
-from collections.abc import Iterator, MutableMapping, MutableSequence
+from collections.abc import Callable, Iterator, MutableMapping, MutableSequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import BinaryIO, cast
@@ -1874,6 +1874,83 @@ def _wire_module_identity(value: object) -> tuple[str, str, str, int]:
     )
 
 
+class _ReplyBuffer:
+    """Compress complete pages as they arrive, but publish only a complete reply."""
+
+    def __init__(self, *, paged: bool = False) -> None:
+        self.pending = bytearray()
+        self.pages: list[bytes] = []
+        self.paged = paged
+
+    def add(self, data: bytes) -> None:
+        size = REPLY_PAGE_BYTES
+        if (
+            len(self.pages) * size + len(self.pending) + len(data)
+            >= size * MAX_REPLY_PAGES
+        ):
+            raise ValueError("Oversized worker reply")
+        self.pending.extend(data)
+        # Reserve one byte for the final newline.
+        if len(self.pending) >= MAX_LINE_BYTES:
+            self.paged = True
+        while self.paged and len(self.pending) >= size:
+            self._compress(size)
+
+    def _compress(self, size: int) -> None:
+        page = gzip.compress(memoryview(self.pending)[:size], compresslevel=1, mtime=0)
+        self.pages.append(page)
+        del self.pending[:size]
+
+    def finish(self, tag: str) -> tuple[bytes, ...]:
+        self.pending.append(10)
+        if not self.paged:
+            return (bytes(self.pending),)
+        self._compress(len(self.pending))
+        frames: list[bytes] = []
+        for index, page in enumerate(self.pages):
+            prefix = f'["{tag}",{index},{len(self.pages)},"'.encode("ascii")
+            frame = prefix + base64.b64encode(page) + b'"]\n'
+            if len(frame) > MAX_LINE_BYTES:
+                return ()
+            frames.append(frame)
+        return tuple(frames)
+
+
+def _analysis_parts(
+    fields: dict[str, object],
+    encoder: json.JSONEncoder,
+    index_call: Callable[[object], dict[str, object]] | None = None,
+    *,
+    parent: str = "",
+) -> Iterator[bytes]:
+    """Bound the first, unindexed attempt as well as the paged retry."""
+    comma = encoder.item_separator.encode("ascii")
+    colon = encoder.key_separator.encode("ascii")
+    yield b"{"
+    for index, (key, value) in enumerate(fields.items()):
+        if index:
+            yield comma
+        yield encoder.encode(key).encode("ascii") + colon
+        if not parent and key in {"request", "response"} and isinstance(value, dict):
+            yield from _analysis_parts(
+                cast(dict[str, object], value), encoder, index_call, parent=key
+            )
+        elif isinstance(value, list):
+            yield b"["
+            records = cast(list[object], value)
+            for start in range(0, len(records), 8):
+                if start:
+                    yield comma
+                window = records[start : start + 8]
+                if parent == "response" and key == "calls" and index_call is not None:
+                    window = [index_call(call) for call in window]
+                yield encoder.encode(window)[1:-1].encode("ascii")
+            yield b"]"
+        else:
+            yield encoder.encode(value).encode("ascii")
+    yield b"}"
+
+
 def _encode_analysis_pages(result: dict[str, object]) -> tuple[bytes, ...]:
     response = result.get("response")
     if not isinstance(response, dict):
@@ -1881,7 +1958,7 @@ def _encode_analysis_pages(result: dict[str, object]) -> tuple[bytes, ...]:
     response = cast(dict[str, object], response)
     try:
         modules = _array(response.get("modules"))
-        calls = _array(response.get("calls"))
+        _array(response.get("calls"))
         indexes = {
             _wire_module_identity(module): index for index, module in enumerate(modules)
         }
@@ -1907,40 +1984,14 @@ def _encode_analysis_pages(result: dict[str, object]) -> tuple[bytes, ...]:
                     )
             return {**call, "map": indexed}
 
-        compact = bytearray()
-        limit = REPLY_PAGE_BYTES * MAX_REPLY_PAGES
+        compact = _ReplyBuffer(paged=True)
         encoder = json.JSONEncoder(ensure_ascii=True, separators=(",", ":"))
-
-        def add(data: bytes) -> None:
-            if len(compact) + len(data) >= limit:
-                raise ValueError("Oversized analysis reply")
-            compact.extend(data)
-
-        def encode_fields(fields: dict[str, object], *, nested: bool = False) -> None:
-            add(b"{")
-            for index, (key, value) in enumerate(fields.items()):
-                if index:
-                    add(b",")
-                add(encoder.encode(key).encode("ascii") + b":")
-                if not nested and key == "response":
-                    encode_fields(response, nested=True)
-                elif nested and key == "calls":
-                    add(b"[")
-                    for call_index, call in enumerate(calls):
-                        if call_index:
-                            add(b",")
-                        add(encoder.encode(index_call(call)).encode("ascii"))
-                    add(b"]")
-                else:
-                    add(encoder.encode(value).encode("ascii"))
-            add(b"}")
-
-        encode_fields(result)
+        for part in _analysis_parts(result, encoder, index_call):
+            compact.add(part)
     except (ValueError, RecursionError):
         return ()
 
-    compact.append(10)
-    return _reply_pages(compact, "gzip-analysis-page")
+    return compact.finish("gzip-analysis-page")
 
 
 def _compact_artifact_provenance(provenance: object) -> dict[str, object]:
@@ -2058,24 +2109,21 @@ def _artifact_frames(result: dict[str, object]) -> tuple[bytes, ...]:
         else:
             yield encoder.encode(value)
 
-    limit = REPLY_PAGE_BYTES * MAX_REPLY_PAGES
-
-    def encode(value: dict[str, object]) -> bytearray:
+    def encode(value: dict[str, object]) -> _ReplyBuffer | None:
         nonlocal provenance_bytes
         provenance_bytes = 0
-        content = bytearray()
+        content = _ReplyBuffer()
         for token in parts(value):
-            if (
-                len(content) + len(token) >= limit
-                or provenance_bytes > MAX_LEGACY_ARTIFACT_PROVENANCE_BYTES
-            ):
-                return bytearray()
-            content.extend(token.encode("ascii"))
-        content.append(10)
+            if provenance_bytes > MAX_LEGACY_ARTIFACT_PROVENANCE_BYTES:
+                return None
+            try:
+                content.add(token.encode("ascii"))
+            except ValueError:
+                return None
         return content
 
     content = encode(result)
-    if not content:
+    if content is None:
         if provenance_bytes == 0:
             return ()
         # New envelopes are needed only where legacy artifact admission would fail.
@@ -2103,40 +2151,26 @@ def _artifact_frames(result: dict[str, object]) -> tuple[bytes, ...]:
             content = encode({**result, "projects": projects})
         except (ValueError, RecursionError):
             return ()
-        if not content:
+        if content is None:
             return ()
-    if len(content) <= MAX_LINE_BYTES:
-        return (bytes(content),)
-    return _reply_pages(content, "gzip-artifacts-page")
-
-
-def _reply_pages(content_bytes: bytearray, tag: str) -> tuple[bytes, ...]:
-    size = REPLY_PAGE_BYTES
-    count = (len(content_bytes) + size - 1) // size
-    content = memoryview(content_bytes)
-    frames: list[bytes] = []
-    for index in range(count):
-        payload = base64.b64encode(
-            gzip.compress(
-                content[index * size : (index + 1) * size], compresslevel=1, mtime=0
-            )
-        )
-        frame = f'["{tag}",{index},{count},"'.encode("ascii") + payload + b'"]\n'
-        if len(frame) > MAX_LINE_BYTES:
-            return ()
-        frames.append(frame)
-    return tuple(frames)
+    return content.finish("gzip-artifacts-page")
 
 
 def _worker_frames(op: object, result: dict[str, object]) -> tuple[bytes, ...]:
     if op == "artifacts" and result.get("ok") is True and "projects" in result:
         return _artifact_frames(result)
+    if op == "analyze" and result.get("ok") is True:
+        line = bytearray()
+        for part in _analysis_parts(result, json.JSONEncoder()):
+            if len(line) + len(part) >= MAX_LINE_BYTES:
+                del line, part
+                return _encode_analysis_pages(result)
+            line.extend(part)
+        line.append(10)
+        return (bytes(line),)
     encoded = (json.dumps(result, ensure_ascii=True) + "\n").encode("utf-8")
     if len(encoded) <= MAX_LINE_BYTES:
         return (encoded,)
-    del encoded
-    if op == "analyze" and result.get("ok") is True:
-        return _encode_analysis_pages(result)
     return ()
 
 
