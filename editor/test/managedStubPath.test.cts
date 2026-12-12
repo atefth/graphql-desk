@@ -2,7 +2,7 @@ import test = require("node:test");
 import assert = require("node:assert/strict");
 import fsSync = require("node:fs");
 import fs = require("node:fs/promises");
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import os = require("node:os");
 import path = require("node:path");
 import stubPath = require("../src/managedStubPath");
@@ -565,6 +565,87 @@ test("waits for generation rotation before recording staging ownership", async t
   releaseSettingsWrite();
   assert.equal(await selection, true);
   assert.equal(await staging, true);
+});
+
+async function selectedGeneration(t: test.TestContext) {
+  const f = await fixture(t, undefined);
+  const managed = await createManagedStubPath(f.vscode, f.folder, f.workspaceState);
+  const id = `g-1-${randomUUID()}`;
+  const directory = path.join(managed.root, "generations", id);
+  await fs.mkdir(directory, { recursive: true });
+  const previous = "a".repeat(64), next = "b".repeat(64);
+  const verified: FixtureVerification = {
+    directory, manifestFingerprint: previous,
+    manifest: { owner: "graphql-desk-analysis-generation", format: 2, id, artifactFingerprint: "a" },
+    verify() { return this; },
+  };
+  await ownGeneration(managed, verified);
+  assert.equal(await selectGeneration(managed, directory, () => true, verified), true);
+  const receipt = `.graphql-desk-${randomUUID()}-receipt-${randomUUID()}.tmp`;
+  return { f, managed, directory, id, previous, next, receipt, marker: receipt.replace("-receipt-", "-marker-") };
+}
+
+test("a receipt reserves only the next manifest and never grants marker ownership", async t => {
+  const { f, managed, directory, id, previous, next, receipt, marker } = await selectedGeneration(t);
+  const second = await createManagedStubPath(f.vscode, f.folder, f.workspaceState);
+  const update = f.workspaceState.update;
+  f.workspaceState.update = async (key, value) => {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    return update(key, value);
+  };
+  assert.deepEqual(await Promise.all([
+    managed.recordStaging(directory, next, receipt, previous),
+    second.recordStaging(directory, "c".repeat(64), receipt, previous),
+  ]), [true, false]);
+  assert.equal(managed.ownsGeneration(directory, previous), true);
+  assert.equal(managed.ownsGeneration(directory, next), false);
+  assert.equal(managed.ownsStaging(directory, next), false);
+  assert.equal(await second.recordStaging(directory, next, marker), false);
+  assert.deepEqual(second.stagingEntries(), { [id]: { fingerprint: next, markerTemporary: receipt, refreshOf: previous } });
+  assert.equal(await managed.forgetStaging(directory, next), true);
+  assert.equal(await managed.recordStaging(directory, next, marker), true);
+  assert.equal(await second.recordStaging(directory, next, receipt, previous), false);
+  assert.equal(managed.ownsStaging(directory, next), true);
+  assert.deepEqual(second.stagingEntries(), { [id]: { fingerprint: next, markerTemporary: marker } });
+});
+
+for (const removed of ["generation", "receipt", "neither"]) {
+  test(`queued receipt registration rechecks both proofs when removing ${removed}`, async t => {
+    const { managed, directory, next, previous, receipt } = await selectedGeneration(t);
+    assert.ok(await managed.recordStaging(directory, next, receipt, previous));
+    const forget = removed === "generation" ? managed.forgetGeneration(directory, previous)
+      : removed === "receipt" ? managed.forgetStaging(directory, next) : true;
+    const registered = managed.recordGeneration(directory, next, { refreshOf: previous, markerTemporary: receipt });
+    assert.ok(await forget);
+    assert.equal(await registered, removed === "neither");
+    assert.equal(managed.ownsGeneration(directory, next), removed === "neither");
+    assert.equal(managed.ownsGeneration(directory, previous), removed === "receipt");
+  });
+}
+
+test("a receipt requires the exact selected generation, valid digests and a trusted clean setting", async t => {
+  const { f, managed, directory, previous, next, receipt, marker } = await selectedGeneration(t);
+  const other = path.join(managed.root, "generations", `g-2-${randomUUID()}`);
+  assert.equal(await managed.recordGeneration(other, previous), true);
+  assert.equal(await managed.recordStaging(other, next, receipt, previous), false);
+  assert.equal(await managed.recordStaging(directory, next, receipt), false);
+  for (const invalid of [marker, "../" + receipt, receipt + ".tmp", ".graphql-desk-x-receipt-y.tmp"]) {
+    assert.equal(await managed.recordStaging(directory, next, invalid, previous), false);
+  }
+  assert.equal(await managed.recordStaging(directory, next, receipt, "a"), false);
+  assert.equal(await managed.recordStaging(directory, "x".repeat(64), receipt, previous), false);
+  assert.equal(await managed.recordStaging(directory, next, receipt, "c".repeat(64)), false);
+  f.vscode.workspace.isTrusted = false;
+  assert.equal(await managed.recordStaging(directory, next, receipt, previous), false);
+  f.vscode.workspace.isTrusted = true;
+  f.vscode.workspace.textDocuments.push({ uri: { scheme: "file", fsPath: f.settingsPath }, isDirty: true });
+  assert.equal(await managed.recordStaging(directory, next, receipt, previous), false);
+  f.vscode.workspace.textDocuments.length = 0;
+  const queued = managed.recordStaging(directory, next, receipt, previous);
+  f.values["analysis.stubPath"] = "user-stubs";
+  await assert.rejects(queued, /ownership changed/);
+  assert.deepEqual(managed.stagingEntries(), {});
+  assert.equal(managed.ownsGeneration(directory, previous), true);
 });
 
 test("refuses staging when Pyright ownership changed and preserves the user setting", async t => {

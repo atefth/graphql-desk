@@ -27,20 +27,20 @@ type ReadGeneration = { directory: string; manifest: GenerationManifest; manifes
   operationFingerprint: string;
   files: Map<string, ReadArtifact>; directories: Map<string, fs.Stats>; manifestBytes: Buffer;
   manifestIdentity: fs.Stats; identity: fs.Stats; verify(): ReadGeneration };
-type StagingRecord = { fingerprint?: string; markerTemporary?: string };
+type StagingRecord = { fingerprint?: string; markerTemporary?: string; refreshOf?: string };
 type ManagedRoot = { readonly ownsSetting: boolean; readonly selectedSetting: string;
   ownsGeneration(directory: string, fingerprint: string): boolean;
-  recordGeneration(directory: string, fingerprint: string): boolean | PromiseLike<boolean>;
+  recordGeneration(directory: string, fingerprint: string, receipt?: { refreshOf: string; markerTemporary: string }): boolean | PromiseLike<boolean>;
   forgetGeneration(directory: string, fingerprint: string): boolean | PromiseLike<boolean>;
   ownsStaging(directory: string, fingerprint: string): boolean;
-  recordStaging(directory: string, fingerprint: string, temporary: string): boolean | PromiseLike<boolean>;
+  recordStaging(directory: string, fingerprint: string, temporary: string, refreshOf?: string): boolean | PromiseLike<boolean>;
   forgetStaging(directory: string, fingerprint: string): boolean | PromiseLike<boolean>;
   stagingEntries?(): Record<string, StagingRecord>;
   stillOwnsSetting?(): boolean;
   selectGeneration(directory: string, isCurrent: () => boolean, verification: ReadGeneration): boolean | PromiseLike<boolean> };
 type ArtifactFile = { relative_path: string; text: string };
 type Packages = Iterable<[string, readonly ArtifactFile[]]>;
-type SnapshotKey = { inputFingerprint: string; savedSourceFingerprint: string; artifactFingerprint: string; operationFingerprint: string };
+type SnapshotKey = { selected?: string; inputFingerprint: string; savedSourceFingerprint: string; artifactFingerprint: string; operationFingerprint: string };
 type SelectionProof = Pick<ReadGeneration, "directory" | "manifestFingerprint" | "identity" | "manifestIdentity"> & { analysisId: unknown };
 
 // The existing safe-integer guards also narrow untrusted JSON numbers.
@@ -249,12 +249,13 @@ function generationFiles(vscode: GenerationHost, workspace: string, directory: s
       !Array.isArray(raw.operationManifest)) throw new Error("Invalid generation manifest");
   // A mismatch can rule out reuse before walking thousands of files. A match
   // still needs the complete on-disk verification below.
-  if (expectedKey && (raw.inputFingerprint !== expectedKey.inputFingerprint ||
-      raw.savedSourceFingerprint !== expectedKey.savedSourceFingerprint ||
-      raw.artifactFingerprint !== expectedKey.artifactFingerprint)) return null;
+  const selected = expectedKey?.selected === normalized(directory);
+  if (expectedKey && (raw.artifactFingerprint !== expectedKey.artifactFingerprint ||
+      !selected && (raw.inputFingerprint !== expectedKey.inputFingerprint ||
+        raw.savedSourceFingerprint !== expectedKey.savedSourceFingerprint))) return null;
   const storedOperations = operationsBytes(raw.operationManifest);
   const operationFingerprint = digest(storedOperations);
-  if (expectedKey && operationFingerprint !== expectedKey.operationFingerprint) return null;
+  if (expectedKey && !selected && operationFingerprint !== expectedKey.operationFingerprint) return null;
   const operationManifest = readOperations(raw.format, raw.operationManifest, storedOperations);
   if (!operationManifest) throw new Error("Invalid generation manifest");
   const manifest: GenerationManifest = { ...raw, operationManifest };
@@ -551,6 +552,110 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     return true;
   }
 
+  function openFile(file: string) {
+    return vscode.workspace.textDocuments.some(document => !document.isClosed &&
+      ["file", "untitled"].includes(document.uri.scheme) && document.uri.fsPath && normalized(document.uri.fsPath) === normalized(file));
+  }
+
+  function receiptPending(managed: ManagedRoot, id: string, entry: StagingRecord) {
+    const saved = managed.stagingEntries?.()[id];
+    return saved && saved.fingerprint === entry.fingerprint && saved.refreshOf === entry.refreshOf &&
+      saved.markerTemporary === entry.markerTemporary;
+  }
+
+  function selectedAndOwned(managed: ManagedRoot, directory: string, fingerprint: string) {
+    return managed.ownsSetting && managed.stillOwnsSetting?.() !== false &&
+      normalized(path.resolve(workspace, managed.selectedSetting)) === normalized(directory) &&
+      managed.ownsGeneration(directory, fingerprint);
+  }
+
+  function checkTemporary(file: string, fingerprint: string, created?: fs.Stats) {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) return false;
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_GENERATION_MANIFEST_BYTES ||
+        created && !same(created, stat) || openFile(file) || hasDirtyDocument(file) ||
+        digest(fs.readFileSync(file)) !== fingerprint || !same(stat, fs.lstatSync(file))) {
+      throw new Error("Receipt temporary changed; preserved");
+    }
+    return true;
+  }
+
+  // The pending digest pair survives a restart on either side of the atomic rename.
+  async function settleReceipt(managed: ManagedRoot, id: string, entry: StagingRecord) {
+    const { refreshOf, fingerprint, markerTemporary } = entry;
+    if (!/^g-[0-9]+-[0-9a-f-]{36}$/.test(id) || typeof refreshOf !== "string" || !/^[a-f0-9]{64}$/.test(refreshOf) ||
+        typeof fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(fingerprint) || typeof markerTemporary !== "string" ||
+        !/^\.graphql-desk-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}-receipt-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.tmp$/.test(markerTemporary)) {
+      throw new Error("Invalid receipt record");
+    }
+    verifyRoot();
+    const directory = path.join(generationsRoot, id);
+    const temporary = path.join(generationsRoot, markerTemporary);
+    const generation = generationFiles(vscode, workspace, directory);
+    const actual = generation.manifestFingerprint;
+    if (!receiptPending(managed, id, entry) || generation.manifestIdentity.nlink !== 1 ||
+        actual !== refreshOf && actual !== fingerprint) throw new Error("Receipt changed; preserved");
+    // A previous attempt can still have an open temporary when selection moves on.
+    // Reconcile only the recorded hashes, without selecting the old generation.
+    if (managed.stillOwnsSetting?.() === false) throw new Error("Receipt ownership changed");
+    if (!managed.ownsGeneration(directory, actual)) {
+      if (actual !== fingerprint || !managed.ownsGeneration(directory, refreshOf) ||
+          !await managed.recordGeneration(directory, fingerprint, { refreshOf, markerTemporary })) throw new Error("Could not register refreshed receipt");
+      verifyRoot();
+      if (!sameInventory(generation, generation.verify())) throw new Error("Refreshed generation changed; preserved");
+    }
+    if (!receiptPending(managed, id, entry) || managed.stillOwnsSetting?.() === false ||
+        !managed.ownsGeneration(directory, actual)) throw new Error("Receipt ownership changed");
+    if (checkTemporary(temporary, fingerprint)) fs.unlinkSync(temporary);
+    if (!await managed.forgetStaging(directory, fingerprint)) throw new Error("Could not clear refreshed receipt");
+    return generation;
+  }
+
+  // Keep the entire package tree in place when only source provenance changed.
+  async function refreshReceipt(managed: ManagedRoot, selected: ReadGeneration, bytes: Buffer, isCurrent: () => boolean) {
+    const { directory, manifest: { id }, manifestFingerprint: refreshOf } = selected;
+    const manifest = path.join(directory, MANIFEST);
+    const markerTemporary = `.graphql-desk-${randomUUID()}-receipt-${randomUUID()}.tmp`;
+    const temporary = path.join(generationsRoot, markerTemporary);
+    const fingerprint = digest(bytes);
+    const entry = { fingerprint, markerTemporary, refreshOf };
+    if (!isCurrent()) return null;
+    if (!await managed.recordStaging(directory, fingerprint, markerTemporary, refreshOf)) throw new Error("Could not stage receipt");
+    let committed = false;
+    let created: fs.Stats | undefined;
+    try {
+      if (!isCurrent()) return null;
+      verifyRoot();
+      if (!receiptPending(managed, id, entry) || !selectedAndOwned(managed, directory, refreshOf) ||
+          openFile(manifest) || openFile(temporary)) throw new Error("Receipt no longer writable");
+      const fd = fs.openSync(temporary, "wx");
+      try {
+        created = fs.fstatSync(fd);
+        fs.writeFileSync(fd, bytes);
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+      if (!isCurrent()) return null;
+      verifyRoot();
+      const before = selected.verify();
+      if (!sameInventory(selected, before) || before.manifestIdentity.nlink !== 1 || openFile(manifest) ||
+          !receiptPending(managed, id, entry) || !selectedAndOwned(managed, directory, refreshOf) ||
+          !checkTemporary(temporary, fingerprint, created)) throw new Error("Receipt changed during staging; preserved");
+      fs.renameSync(temporary, manifest);
+      committed = true;
+    } finally {
+      if (!committed && receiptPending(managed, id, entry)) {
+        verifyRoot();
+        if (created && checkTemporary(temporary, fingerprint, created)) fs.unlinkSync(temporary);
+        await managed.forgetStaging(directory, fingerprint);
+      }
+    }
+    const result = await settleReceipt(managed, id, entry);
+    verifyRoot();
+    if (result.manifestFingerprint !== fingerprint || !selectedAndOwned(managed, directory, fingerprint) ||
+        !sameInventory(result, result.verify())) throw new Error("Receipt changed after registration; preserved");
+    return result;
+  }
+
   async function cleanupStagedGenerations(managed: ManagedRoot) {
     if (!managed?.ownsSetting) return;
     verifyRoot();
@@ -559,6 +664,10 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       if (name.endsWith(STAGING_SUFFIX)) await cleanupStagedGeneration(managed, name);
     }
     for (const [id, entry] of Object.entries(managed.stagingEntries?.() ?? {})) {
+      if (entry?.refreshOf !== undefined) {
+        try { await settleReceipt(managed, id, entry); } catch { /* Preserve unverified receipts and foreign bytes. */ }
+        continue;
+      }
       const fingerprint = entry?.fingerprint;
       if (!/^g-[0-9]+-[0-9a-f-]{36}$/i.test(id) || !/^[a-f0-9]{64}$/.test(fingerprint ?? "")) continue;
       if (!cleanupStagingTemporary(managed, id, fingerprint!)) continue;
@@ -585,13 +694,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     }
   }
 
-  function removeGeneration(generation: ReadGeneration) {
-    verifyRoot();
-    const generationRoot = normalized(generation.directory);
-    // An open document can still resolve imports from anywhere in its generation.
-    if (vscode.workspace.textDocuments.some(document => !document.isClosed && document.uri.scheme === "file" &&
-        inside(generationRoot, normalized(document.uri.fsPath)))) return false;
-    const preflight = generationFiles(vscode, workspace, generation.directory);
+  function sameInventory(generation: ReadGeneration, preflight: ReadGeneration) {
     if (!same(preflight.manifestIdentity, generation.manifestIdentity) || !preflight.manifestBytes.equals(generation.manifestBytes) ||
         !same(preflight.identity, generation.identity) || preflight.files.size !== generation.files.size || preflight.directories.size !== generation.directories.size) return false;
     for (const [relative, record] of generation.files) {
@@ -602,6 +705,16 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       const current = preflight.directories.get(relative);
       if (!current || !same(current, identity)) return false;
     }
+    return true;
+  }
+
+  function removeGeneration(generation: ReadGeneration) {
+    verifyRoot();
+    const generationRoot = normalized(generation.directory);
+    // An open document can still resolve imports from anywhere in its generation.
+    if (vscode.workspace.textDocuments.some(document => !document.isClosed && document.uri.scheme === "file" &&
+        inside(generationRoot, normalized(document.uri.fsPath)))) return false;
+    if (!sameInventory(generation, generation.verify())) return false;
     const generationNow = fs.lstatSync(generation.directory);
     if (generationNow.isSymbolicLink() || !same(generation.identity, generationNow)) throw new Error("Generation directory changed; preserved");
     for (const [relative, record] of generation.files) {
@@ -673,9 +786,34 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     const outputFingerprint = digest(Buffer.from(JSON.stringify(outputFiles)));
     const previous = normalized(path.resolve(workspace, managed.selectedSetting));
     verifyRoot();
-    const matches = currentGenerations(managed, { key: { inputFingerprint, savedSourceFingerprint,
-      artifactFingerprint: outputFingerprint, operationFingerprint: stored.fingerprint } });
-    const reusable = matches.find(item => normalized(item.directory) === previous) ?? matches[0];
+    const encodeManifest = (id: string, sequence: number) => {
+      const manifest = { owner: "graphql-desk-analysis-generation", format: stored.format, id, sequence,
+        analysisId: typeof analysisId === "string" && analysisId.length <= 256 ? analysisId : null, operationManifest: stored.value,
+        inputFingerprint, savedSourceFingerprint, artifactFingerprint: outputFingerprint, files: outputFiles };
+      const manifestBytes = Buffer.from(`${JSON.stringify(manifest)}\n`, "utf8");
+      if (manifestBytes.length > MAX_GENERATION_MANIFEST_BYTES) throw new Error("Oversized generation manifest");
+      return manifestBytes;
+    };
+    const candidates = currentGenerations(managed, { key: { inputFingerprint, savedSourceFingerprint,
+      artifactFingerprint: outputFingerprint, operationFingerprint: stored.fingerprint,
+      selected: !recoverOnly && managed.stagingEntries ? previous : undefined } });
+    const selected = candidates.find(item => normalized(item.directory) === previous);
+    const exact = (item: ReadGeneration) => item.manifest.inputFingerprint === inputFingerprint &&
+      item.manifest.savedSourceFingerprint === savedSourceFingerprint && item.operationFingerprint === stored.fingerprint;
+    if (selected && selected.manifest.format === stored.format && !exact(selected) && selected.manifestIdentity.nlink === 1 &&
+        !openFile(path.join(selected.directory, MANIFEST)) && !managed.stagingEntries?.()[selected.manifest.id]) {
+      const bytes = operationsBytes(stored.value);
+      const operations = readOperations(stored.format, stored.value, bytes);
+      if (!operations || digest(bytes) !== stored.fingerprint) throw new Error("Operation manifest changed before refresh");
+      for (const group of operations) for (const operation of group.operations) {
+        if (operation.declaration_path && !paths.has(operation.declaration_path)) throw new Error("Generation operation declaration is missing");
+      }
+      const updated = await refreshReceipt(managed, selected, encodeManifest(selected.manifest.id, selected.manifest.sequence), isCurrent);
+      if (!updated || !isCurrent()) return false;
+      rememberSelection(updated, analysisId);
+      return true;
+    }
+    const reusable = selected && exact(selected) ? selected : candidates.find(exact);
     if (reusable) {
       if (isCurrent() !== true) return false;
       const changed = normalized(reusable.directory) !== previous;
@@ -695,11 +833,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     const id = `g-${sequence}-${randomUUID()}`;
     const directory = path.join(generationsRoot, id);
     // The final reader must verify exactly the artifacts admitted before staging.
-    const manifest = { owner: "graphql-desk-analysis-generation", format: stored.format, id, sequence,
-      analysisId: typeof analysisId === "string" && analysisId.length <= 256 ? analysisId : null, operationManifest: stored.value,
-      inputFingerprint, savedSourceFingerprint, artifactFingerprint: outputFingerprint, files: outputFiles };
-    const manifestBytes = Buffer.from(`${JSON.stringify(manifest)}\n`, "utf8");
-    if (manifestBytes.length > MAX_GENERATION_MANIFEST_BYTES) throw new Error("Oversized generation manifest");
+    const manifestBytes = encodeManifest(id, sequence);
     const stagingToken = randomUUID();
     const markerPath = path.join(generationsRoot, `${id}${STAGING_SUFFIX}`);
     const markerTemporaryName = `.graphql-desk-${stagingToken}-marker-${randomUUID()}.tmp`;
@@ -782,7 +916,8 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
           if (isCurrent() !== true || !managed.ownsSetting || managed.stillOwnsSetting?.() === false ||
               path.resolve(workspace, managed.selectedSetting) !== directory ||
               !managed.ownsGeneration(directory, verified.manifestFingerprint)) break;
-          if (!managed.ownsGeneration(old.directory, old.manifestFingerprint)) continue;
+          if (!managed.ownsGeneration(old.directory, old.manifestFingerprint) ||
+              managed.stagingEntries?.()[old.manifest.id]?.refreshOf !== undefined) continue;
           if (removeGeneration(old)) await managed.forgetGeneration(old.directory, old.manifestFingerprint);
         } catch { /* Keep any generation whose ownership is no longer exact. */ }
       }

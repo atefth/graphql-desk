@@ -23,7 +23,7 @@ type OwnerRecord = {
   previousPresent?: boolean;
 };
 type GenerationRecords = Record<string, string>;
-type StagingRecords = Record<string, { fingerprint?: string; markerTemporary?: string }>;
+type StagingRecords = Record<string, { fingerprint?: string; markerTemporary?: string; refreshOf?: string }>;
 type GenerationVerification = {
   directory: string;
   manifest: { owner: string; format: number; id: string; artifactFingerprint: string };
@@ -42,6 +42,8 @@ type StubPathOptions = {
 
 const { createHash }: typeof import("node:crypto") = require("node:crypto");
 
+const markerName = /^\.graphql-desk-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}-marker-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.tmp$/i;
+const receiptName = /^\.graphql-desk-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}-receipt-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.tmp$/;
 const normalized = (value: string) => process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
 const inside = (root: string, value: string) => {
   const relative = path.relative(root, value);
@@ -211,7 +213,7 @@ async function createManagedStubPath(
         const records = workspaceState?.get?.<GenerationRecords>(generationStateKey);
         return records?.[path.basename(target)] === manifestFingerprint;
       },
-      recordGeneration(directory: string, manifestFingerprint: string) {
+      recordGeneration(directory: string, manifestFingerprint: string, receipt?: { refreshOf: string; markerTemporary: string }) {
         const target = path.resolve(directory);
         const generations = path.join(root, "generations");
         if (!ownsSetting || !ownsCurrentValue(setting) || !inside(generations, target) || target === generations ||
@@ -220,10 +222,18 @@ async function createManagedStubPath(
           if (!ownsSetting || !ownsCurrentValue(setting)) return false;
           const current = workspaceState?.get?.<GenerationRecords>(generationStateKey);
           const records = current && typeof current === "object" && !Array.isArray(current) ? current : {};
-          await workspaceState?.update?.(generationStateKey, { ...records, [path.basename(target)]: manifestFingerprint });
+          const id = path.basename(target);
+          const pending = workspaceState?.get?.<StagingRecords>(stagingStateKey)?.[id];
+          if (receipt && (!vscode.workspace.isTrusted || records[id] !== receipt.refreshOf ||
+              pending?.refreshOf !== receipt.refreshOf || pending.markerTemporary !== receipt.markerTemporary ||
+              pending.fingerprint !== manifestFingerprint || settingsSnapshot() !== expectedSettings ||
+              dirtySettings() || options.isDirty?.())) return false;
+          if (!receipt && pending?.refreshOf !== undefined) return false;
+          await workspaceState?.update?.(generationStateKey, { ...records, [id]: manifestFingerprint });
           return this.ownsGeneration(target, manifestFingerprint);
         };
-        return serializeStateUpdate(workspaceState, generationStateKey, record);
+        return serializeStateUpdate(workspaceState, generationStateKey, () => receipt
+          ? serializeStateUpdate(workspaceState, stagingStateKey, record) : record());
       },
       forgetGeneration(directory: string, manifestFingerprint: string) {
         const target = path.resolve(directory);
@@ -245,31 +255,43 @@ async function createManagedStubPath(
         const generations = path.join(root, "generations");
         if (!ownsSetting || !inside(generations, target) || target === generations || !/^[a-f0-9]{64}$/.test(markerFingerprint ?? "")) return false;
         const records = workspaceState?.get?.<StagingRecords>(stagingStateKey);
-        return records?.[path.basename(target)]?.fingerprint === markerFingerprint;
+        const entry = records?.[path.basename(target)];
+        return entry?.fingerprint === markerFingerprint && entry.refreshOf === undefined &&
+          (entry.markerTemporary === undefined || markerName.test(entry.markerTemporary));
       },
-      stagingEntries() {
+      stagingEntries(): StagingRecords {
         if (!ownsSetting) return {};
         const records = workspaceState?.get?.<StagingRecords>(stagingStateKey);
         return records && typeof records === "object" && !Array.isArray(records)
           ? Object.fromEntries(Object.entries(records).map(([id, entry]) => [id, entry && typeof entry === "object" ? { ...entry } : entry]))
           : {};
       },
-      recordStaging(directory: string, markerFingerprint: string, markerTemporary: string) {
+      recordStaging(directory: string, markerFingerprint: string, markerTemporary: string, refreshOf?: string) {
         const target = path.resolve(directory);
         const generations = path.join(root, "generations");
-        if (!inside(generations, target) || target === generations ||
-            !/^g-[0-9]+-[0-9a-f-]{36}$/i.test(path.basename(target)) || !/^[a-f0-9]{64}$/.test(markerFingerprint ?? "") ||
-            !/^\.graphql-desk-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}-marker-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.tmp$/i.test(markerTemporary ?? "")) return Promise.resolve(false);
+        const id = path.basename(target);
+        if (path.dirname(target) !== generations || !/^g-[0-9]+-[0-9a-f-]{36}$/i.test(id) ||
+            typeof markerFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(markerFingerprint) ||
+            refreshOf !== undefined && (typeof refreshOf !== "string" || !/^[a-f0-9]{64}$/.test(refreshOf)) ||
+            typeof markerTemporary !== "string" || !(refreshOf === undefined ? markerName : receiptName).test(markerTemporary)) return Promise.resolve(false);
+        const current = () => vscode.workspace.isTrusted && (refreshOf === undefined ||
+          path.resolve(workspace, setting) === target && this.ownsGeneration(target, refreshOf) &&
+          settingsSnapshot() === expectedSettings && !dirtySettings() && !options.isDirty?.());
         const record = async () => {
           if (!ownsSetting) throw new Error("Managed stubPath is not owned; preserved");
           if (!ownsCurrentValue(setting)) throw new Error(ownershipError());
-          const current = workspaceState?.get?.<StagingRecords>(stagingStateKey);
-          const records = current && typeof current === "object" && !Array.isArray(current) ? current : {};
-          await workspaceState?.update?.(stagingStateKey, { ...records, [path.basename(target)]: { fingerprint: markerFingerprint, markerTemporary } });
-          if (!this.ownsStaging(target, markerFingerprint)) throw new Error("Staging ownership record did not persist; preserved");
+          const records = workspaceState?.get?.<StagingRecords>(stagingStateKey) ?? {};
+          if (!current() || typeof records !== "object" || Array.isArray(records) || Object.hasOwn(records, id)) return false;
+          const entry = { fingerprint: markerFingerprint, markerTemporary };
+          await workspaceState?.update?.(stagingStateKey, { ...records, [id]: refreshOf === undefined ? entry : { ...entry, refreshOf } });
+          const saved = workspaceState?.get?.<StagingRecords>(stagingStateKey)?.[id];
+          if (!ownsSetting || !ownsCurrentValue(setting) || !current() || saved?.fingerprint !== markerFingerprint ||
+              saved.markerTemporary !== markerTemporary || saved.refreshOf !== refreshOf) throw new Error("Staging ownership record did not persist; preserved");
           return true;
         };
-        return serializeSelection(() => serializeStateUpdate(workspaceState, stagingStateKey, record));
+        const stage = () => serializeStateUpdate(workspaceState, stagingStateKey, record);
+        // A receipt depends on the selected generation's existing proof until its write settles.
+        return serializeSelection(() => refreshOf === undefined ? stage() : serializeStateUpdate(workspaceState, generationStateKey, stage));
       },
       forgetStaging(directory: string, markerFingerprint: string) {
         const target = path.resolve(directory);
