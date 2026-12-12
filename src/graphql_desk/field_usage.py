@@ -30,7 +30,7 @@ from graphql import (
 )
 
 from .fragments import FragmentIndex, IndexedDocument, SchemaContext
-from .source import Span
+from .source import Span, python_line_starts, python_span
 from .source_graph import (
     DocumentIdentity,
     GraphDiagnostic,
@@ -403,10 +403,12 @@ class _Module:
             snapshot.project, snapshot.module, snapshot.uri, snapshot.version
         )
         self.tree = tree
-        self.lines = re.split(r"(?<=\n)|(?<=\r)(?!\n)", snapshot.source)
-        self.starts = [0]
-        for line in self.lines:
-            self.starts.append(self.starts[-1] + len(line))
+        self.starts = python_line_starts(snapshot.source)
+
+    def bind(self) -> None:
+        # Keep field analysis's own future-annotations compiler context.
+        tree = self.tree
+        compile(tree, self.snapshot.uri, "exec")
         self.exports: dict[str, str | ast.AST] = {}
         writes = _Writes()
         writes.visit(tree)
@@ -457,7 +459,9 @@ class _Module:
                 if item.value is not None:
                     self.exports[item.target.id] = item.value
         self.ignored_lines: set[int] = set()
-        for token in tokenize.generate_tokens(io.StringIO(snapshot.source).readline):
+        for token in tokenize.generate_tokens(
+            io.StringIO(self.snapshot.source).readline
+        ):
             if token.type == tokenize.COMMENT and _IGNORE.fullmatch(token.string):
                 self.ignored_lines.add(token.start[0])
 
@@ -484,17 +488,7 @@ class _Module:
         }
 
     def span(self, node: ast.expr) -> Span:
-        def offset(line: int, column: int) -> int:
-            return self.starts[line - 1] + len(
-                self.lines[line - 1].encode("utf-8")[:column].decode("utf-8")
-            )
-
-        return Span(
-            offset(node.lineno, node.col_offset),
-            offset(
-                node.end_lineno or node.lineno, node.end_col_offset or node.col_offset
-            ),
-        )
+        return python_span(self.snapshot.source, self.starts, node)
 
 
 _Target: TypeAlias = str | tuple[_Module, ast.AST] | None
@@ -2347,15 +2341,42 @@ def field_usage_diagnostics(
     resolver: IncrementalResolver | None = None,
 ) -> tuple[GraphDiagnostic, ...]:
     """Report only proven same-file reads; unfamiliar Python remains silent."""
-    parsed: dict[tuple[str, str], _Module] = {}
+    documents = {
+        DocumentIdentity(item.call.module, item.call.range): item
+        for item in index.documents
+    }
+    syntax: dict[DocumentIdentity, tuple[ResolvedCall, DocumentNode]] = {}
+    local_documents: dict[ModuleDependency, list[IndexedDocument]] = {}
+    for document in documents.values():
+        local_documents.setdefault(document.call.module, []).append(document)
+    # Only an owner with a call besides its indexed constructors can read a
+    # result. If one exists, keep all modules for import and escape analysis.
+    candidates: list[_Module] = []
+    readers: set[_Module] = set()
     for snapshot in modules:
         try:
             tree = resolver.validated_tree(snapshot) if resolver is not None else None
             if tree is None:
                 tree = ast.parse(snapshot.source)
-            # Preserve field analysis's own future-annotations compiler context.
-            compile(tree, snapshot.uri, "exec")
-            parsed[(snapshot.project, snapshot.module)] = _Module(snapshot, tree)
+            owner = _Module(snapshot, tree)
+            candidates.append(owner)
+            if owner.identity not in local_documents:
+                continue
+            policy = (options or {}).get(snapshot.project, FieldUsageOptions())
+            if policy.enabled and any(
+                isinstance(node, ast.Call)
+                and DocumentIdentity(owner.identity, owner.span(node)) not in documents
+                for node in ast.walk(tree)
+            ):
+                readers.add(owner)
+        except (SyntaxError, ValueError, UnicodeError, RecursionError):
+            continue
+    if not readers:
+        return ()
+    parsed: dict[tuple[str, str], _Module] = {}
+    for owner in candidates:
+        try:
+            owner.bind()
         except (
             SyntaxError,
             ValueError,
@@ -2364,45 +2385,24 @@ def field_usage_diagnostics(
             tokenize.TokenError,
         ):
             continue
+        parsed[(owner.snapshot.project, owner.snapshot.module)] = owner
     symbols = _Symbols(parsed)
-    documents = {
-        DocumentIdentity(item.call.module, item.call.range): item
-        for item in index.documents
-    }
-    syntax: dict[DocumentIdentity, tuple[ResolvedCall, DocumentNode]] | None = None
-    local_documents: dict[ModuleDependency, list[IndexedDocument]] = {}
-    for document in documents.values():
-        local_documents.setdefault(document.call.module, []).append(document)
     diagnostics: list[GraphDiagnostic] = []
     for owner in parsed.values():
+        if owner not in readers or owner.star:
+            continue
         policy = (options or {}).get(owner.snapshot.project, FieldUsageOptions())
-        if not policy.enabled or owner.star:
-            continue
-        owned = local_documents.get(owner.identity)
-        if not owned:
-            continue
-        try:
-            # Indexed constructors produce documents; result reads need another call.
-            has_other_calls = any(
-                isinstance(node, ast.Call)
-                and DocumentIdentity(owner.identity, owner.span(node)) not in documents
-                for node in ast.walk(owner.tree)
-            )
-        except (RecursionError, ValueError):
-            continue
-        if not has_other_calls:
-            continue
-        if syntax is None:
-            syntax = {
-                identity: (document.call, parse(document.call.source))
-                for identity, document in documents.items()
-            }
+        owned = local_documents[owner.identity]
         states: dict[DocumentIdentity, _State] = {}
         try:
             for document in owned:
                 identity = DocumentIdentity(document.call.module, document.call.range)
                 context = schemas.get(document.schema_identity)
                 if context is not None:
+                    for fact in document.definitions:
+                        if fact.document not in syntax:
+                            call = documents[fact.document].call
+                            syntax[fact.document] = (call, parse(call.source))
                     candidate = _state(document, syntax, context, policy)
                     if candidate is not None:
                         states[identity] = candidate
