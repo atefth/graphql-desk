@@ -646,7 +646,7 @@ test("retention preserves a generation with an open clean document until a later
   assert.equal(fs.readFileSync(path.join(f.root, "user.txt"), "utf8"), "keep");
 });
 
-for (const change of ["reselected", "revoked", "superseded", "disowned"]) {
+for (const change of ["reselected", "revoked", "superseded", "disowned", "manifest replaced", "manifest dirty"]) {
   test(`retirement rechecks authority after an asynchronous removal: ${change}`, async t => {
     const f = fixture(t);
     await publish(f, files("str"), "first");
@@ -665,6 +665,14 @@ for (const change of ["reselected", "revoked", "superseded", "disowned"]) {
       if (change === "revoked") f.managed.stillOwnsSetting = () => false;
       if (change === "superseded") current = false;
       if (change === "disowned") await forget(first.directory, first.manifestFingerprint);
+      const manifest = path.join(first.directory, "complete.json");
+      if (change === "manifest replaced") {
+        fs.renameSync(manifest, path.join(f.workspace, "original.json"));
+        fs.writeFileSync(manifest, first.manifestBytes);
+      }
+      if (change === "manifest dirty") {
+        f.workspaceState.textDocuments.push({ uri: { ...f.vscode.Uri.file(manifest), scheme: "untitled" }, isDirty: true });
+      }
       return removed;
     };
     assert.equal(await publish(f, files("bytes"), "fourth", () => current), true);

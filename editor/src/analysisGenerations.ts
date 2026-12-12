@@ -287,6 +287,10 @@ function generationFiles(vscode: GenerationHost, workspace: string, directory: s
           visit(file, childRelative);
           continue;
         }
+        if (vscode.workspace.textDocuments.some(document => document.isDirty && ["file", "untitled"].includes(document.uri.scheme) &&
+            (document.uri.fsPath && normalized(document.uri.fsPath) === normalized(file) || document.uri.toString() === vscode.Uri.file(file).toString()))) {
+          throw new Error("Generation contains user edits; preserved");
+        }
         if (file === manifestPath) {
           if (!child.isFile() || !same(child, stat)) throw new Error("Invalid generation manifest");
           continue;
@@ -295,10 +299,6 @@ function generationFiles(vscode: GenerationHost, workspace: string, directory: s
         if (typeof sha256 !== "string") throw new Error("Generation contains foreign files; preserved");
         if (!child.isFile() || child.size > MAX_FILE_BYTES + 160 || totalBytes + child.size > MAX_TOTAL_BYTES) {
           throw new Error("Invalid generated file");
-        }
-        if (vscode.workspace.textDocuments.some(document => document.isDirty && ["file", "untitled"].includes(document.uri.scheme) &&
-            (document.uri.fsPath && normalized(document.uri.fsPath) === normalized(file) || document.uri.toString() === vscode.Uri.file(file).toString()))) {
-          throw new Error("Generation contains user edits; preserved");
         }
         const bytes = fs.readFileSync(file);
         totalBytes += bytes.length;
@@ -582,7 +582,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     if (vscode.workspace.textDocuments.some(document => !document.isClosed && document.uri.scheme === "file" &&
         inside(generationRoot, normalized(document.uri.fsPath)))) return false;
     const preflight = generationFiles(vscode, workspace, generation.directory);
-    if (preflight.manifest.id !== generation.manifest.id || !preflight.manifestBytes.equals(generation.manifestBytes) ||
+    if (!same(preflight.manifestIdentity, generation.manifestIdentity) || !preflight.manifestBytes.equals(generation.manifestBytes) ||
         !same(preflight.identity, generation.identity) || preflight.files.size !== generation.files.size || preflight.directories.size !== generation.directories.size) return false;
     for (const [relative, record] of generation.files) {
       const current = preflight.files.get(relative);
