@@ -54,6 +54,24 @@ _SOURCE = """
 
 
 class OperationTypesTests(unittest.TestCase):
+    def test_distinct_response_names_order_without_printing_subtrees(self) -> None:
+        schema = build_schema(_SCHEMA)
+        with patch("graphql_desk.operation_types.print_ast") as printer:
+            expected = render_operation_types(
+                schema, '{ a: user(id: "1") { id name } z: greeting }', name="Read"
+            )
+            reordered = render_operation_types(
+                schema, '{ z: greeting a: user(id: "1") { name id } }', name="Read"
+            )
+        printer.assert_not_called()
+        self.assertEqual(expected, reordered)
+        merged = render_operation_types(
+            schema,
+            '{ a: user(id: "1") { id } z: greeting a: user(id: "1") { name } }',
+            name="Read",
+        )
+        self.assertEqual(expected, merged)
+
     def test_leaf_replay_rolls_back_changed_sharing_decisions(self) -> None:
         def add(pool: EditorTypedDicts, key: str) -> str | None:
             return pool.share(

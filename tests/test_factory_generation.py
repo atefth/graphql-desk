@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
-from graphql import build_schema, extend_schema, parse
+from graphql import DocumentNode, build_schema, extend_schema, parse
 
 from graphql_desk.cli import OutputGenerationError, generate_output
 from graphql_desk.config import ProjectConfig, ScalarMapping, parse_project_config
@@ -23,8 +23,13 @@ from graphql_desk.factory_generation import (
     generate_project_factory_artifacts,
 )
 from graphql_desk.fragment_refs import fragment_identity_key
-from graphql_desk.fragments import FragmentIndex, SchemaContext, index_fragments
-from graphql_desk.operation_types import EditorTypedDicts
+from graphql_desk.fragments import (
+    DefinitionFact,
+    FragmentIndex,
+    SchemaContext,
+    index_fragments,
+)
+from graphql_desk.operation_types import EditorTypedDicts, FactoryDefinitions
 from graphql_desk.project import project_bindings
 from graphql_desk.quarantine import quarantine_generated_stubs
 from graphql_desk.source_graph import (
@@ -682,6 +687,52 @@ if TYPE_CHECKING:
             self.assertEqual(generate(saved, EditorSchemaCache()), initial)
         render.assert_not_called()
         parse_runtime.assert_not_called()
+
+    def test_reuses_operations_but_keeps_original_fragment_directives(self) -> None:
+        config, contexts, _, _ = self.multi_schema()
+        modules = (
+            ModuleSnapshot(
+                "p",
+                "main",
+                "file:///main.py",
+                1,
+                "from generated.alpha import graphql\n"
+                'card = graphql("fragment Card on Item @_unmask { value }")\n'
+                'one = graphql("{ item { ...Card } }", (card,))\n'
+                'two = graphql("query A { item { id } } query B { item { ...Card } }", '
+                '(card,), operation="B")\n',
+            ),
+        )
+        index = index_fragments(
+            resolve_project(
+                modules, bindings=(project_bindings(config, project_id="p"),)
+            ),
+            schemas={("p", item.schema_name): item for item in contexts},
+        )
+        self.assertEqual(index.diagnostics, ())
+        self.assertEqual(len(index.documents), 3)
+
+        def generate() -> FactoryArtifacts:
+            return generate_project_factory_artifacts(
+                config, contexts, index, modules=modules, project_id="p"
+            )
+
+        with patch("graphql_desk.operation_types.parse", wraps=parse) as parser:
+            actual = generate()
+        self.assertEqual(actual.diagnostics, ())
+        self.assertEqual(parser.call_count, 1)
+        self.assertIn("@_unmask", parser.call_args.args[0])
+        original = FactoryDefinitions.parse
+
+        def reparse(
+            definitions: FactoryDefinitions,
+            facts: tuple[DefinitionFact, ...],
+            runtime: object = None,
+        ) -> DocumentNode:
+            return original(definitions, facts)
+
+        with patch.object(FactoryDefinitions, "parse", reparse):
+            self.assertEqual(actual, generate())
 
     def test_schema_validation_runs_once_per_factory_document(self) -> None:
         config, contexts, modules, index = self.multi_schema()
