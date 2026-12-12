@@ -567,7 +567,9 @@ function createAnalysisWorker({ python, workspace, isTrusted, timeoutMs = 10000,
             project: project?.project, generated_package: project?.generated_package, operations: project?.provenance,
           })) : [];
           const validOwners = new Set(operations.flatMap(group => Array.isArray(group.operations) ? group.operations.map(item => JSON.stringify(item?.owner)) : []));
-          if (!keys(message, ["op", "id", "workspace", "projects", "invalidated_owners"]) || !string(message.id) ||
+          const fields = ["op", "id", "workspace", "projects", "invalidated_owners"];
+          if (message.retire_job === true) fields.push("retire_job");
+          if (!keys(message, fields) || !string(message.id) ||
               !Array.isArray(projects) || projects.length > 4096 || !validOperationManifest(operations) ||
               !Array.isArray(message.invalidated_owners) || message.invalidated_owners.length > 8192 ||
               !message.invalidated_owners.every(owner => object(owner) && validOwners.has(JSON.stringify(owner)))) throw failure();

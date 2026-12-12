@@ -582,7 +582,7 @@ test("source quarantine preserves an active owned config receipt and serializes 
       try {
         actions.push(request.op === "config_file" ? request.action : request.op);
         if (request.action === "stage") { started(); await held; }
-        assert.equal(invalidations, actions.length > 3 ? 1 : 0, "source changes must not revoke an owned config receipt");
+        assert.equal(invalidations, 0, "source changes must not revoke an owned config receipt");
         return { ok: true, token: "a".repeat(32) };
       } finally { busy = false; }
     },
@@ -604,7 +604,7 @@ test("source quarantine preserves an active owned config receipt and serializes 
   assert.deepEqual(actions, ["stage", "quarantine", "verify"]);
   controller.trackOwnedProjectConfigWrite(file, null, { phase: "cancel" });
   assert.equal((await controller.quarantine({ workspace: fixture.root, projects: [], invalidated_owners: [] }))?.ok, true);
-  assert.equal(invalidations, 1, "ordinary quarantine retains worker invalidation after the transaction");
+  assert.equal(invalidations, 0, "after the transaction the worker is idle");
 });
 
 test("acknowledging a config record disposes the real controller's occupied workspace worker", async t => {
@@ -2327,6 +2327,7 @@ test("explicit remote refresh survives typing without HTTP, but changed credenti
   assert.equal(statuses.at(-1), null);
   fixture.main.text += "# typing\n"; fixture.main.version += 1; fixture.main.isDirty = true;
   fixture.events.onDidChangeTextDocument.fire({ document: fixture.main });
+  assert.ok((await controller.quarantine({ workspace: fixture.root, projects: [], invalidated_owners: [] }))?.ok);
   snapshot = controller.snapshot(fixture.main);
   bundle = required(await controller.analyze(snapshot)); assert.equal(bundle.request.schemas.length, 1); assert.equal(requests, fetched);
   const refresh = required(messages.find(message => message.op === "refresh"));
@@ -2814,6 +2815,38 @@ test("an invalidated queued analysis is skipped before worker dispatch", async t
   assert.ok(current);
   assert.equal(current.request.modules[0].version, fixture.main.version);
   assert.equal(prepares, 2, "a fresh request still dispatches normally");
+});
+
+test("source quarantine retires an idle job without losing the worker", async t => {
+  const fixture = await setup(t);
+  let invalidations = 0;
+  const requests: string[] = [];
+  const controller = createAnalysisController(fixture.vscode, { workerFactory: options => {
+    const worker = createAnalysisWorker(options);
+    return { ...worker,
+      invalidate() { invalidations += 1; worker.invalidate(); },
+      request(message, settings) {
+        requests.push(message.op);
+        return worker.request(message, settings);
+      },
+    };
+  } });
+  t.after(() => controller.dispose());
+  const first = required(await controller.artifacts(controller.snapshot(fixture.main)));
+  assert.ok(first.isCurrent());
+  fixture.main.version += 1;
+  fixture.main.isDirty = true;
+  fixture.main.text += "# edited\n";
+  fixture.events.onDidChangeTextDocument.fire({ document: fixture.main });
+  assert.ok((await controller.quarantine({
+    workspace: fixture.root, projects: [], invalidated_owners: [],
+  }))?.ok);
+  assert.equal(invalidations, 0);
+  assert.equal(first.isCurrent(), false);
+  const next = required(await controller.artifacts(controller.snapshot(fixture.main)));
+  assert.ok(next.isCurrent());
+  assert.notEqual(next.id, first.id);
+  assert.deepEqual(requests.slice(-4), ["quarantine", "prepare", "analyze", "artifacts"]);
 });
 
 test("quarantine aborts active artifact work and sends the owned manifest to the matching worker", async t => {

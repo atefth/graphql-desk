@@ -43,7 +43,7 @@ from graphql.language.ast import (
 
 from . import TypedDocument
 from .config import ProjectConfig, ScalarMapping
-from .document_validation import registered_document_validator
+from .document_validation import EditorValidations, registered_document_validator
 from .fragment_helpers import render_fragment_helpers
 from .fragment_refs import fragment_identity_key
 from .fragments import DefinitionKind, FragmentIndex, IndexedDocument, SchemaContext
@@ -863,6 +863,7 @@ def _generate_factory_artifacts(
     editor_asts: EditorAstStubs | None = None,
     _share_editor_leaves: bool = True,
     _companion_sources: frozenset[str] = frozenset(),
+    _editor_validations: EditorValidations | None = None,
 ) -> _SchemaArtifacts:
     """Generate one schema's retained runtime/stub files without writing them.
 
@@ -993,6 +994,7 @@ def _generate_factory_artifacts(
             owners=owners,
             modules=source_maps,
             client_directives=client_directives,
+            _editor_validations=_editor_validations,
         )
         rejected: set[DocumentIdentity] = set()
         for document in documents:
@@ -1467,6 +1469,7 @@ def _generate_factory_artifacts(
                     editor_asts=EditorAstStubs(editor_asts.max_bytes),
                     _share_editor_leaves=False,
                     _companion_sources=_companion_sources,
+                    _editor_validations=_editor_validations,
                 )
             files[shared_path + ".py"] = files[shared_path + ".pyi"] = (
                 typed_dicts.initializer()
@@ -1714,6 +1717,7 @@ def _generate_factory_artifacts(
                     editor_stub_bytes=editor_stub_bytes,
                     editor_asts=EditorAstStubs(editor_asts.max_bytes),
                     _share_editor_leaves=_share_editor_leaves,
+                    _editor_validations=_editor_validations,
                 )
         named = _named_graphql_exports(context, documents, declarations, rejected)
         if named is not None:
@@ -2426,6 +2430,7 @@ def generate_project_factory_artifacts(
     editor_stub_bytes: int | None = None,
     editor_ast_module_bytes: int | None = None,
     _editor_companion_file_limit: int | None = None,
+    _editor_validations: EditorValidations | None = None,
 ) -> FactoryArtifacts:
     """Assemble all configured schemas atomically from trusted captured facts.
 
@@ -2529,6 +2534,7 @@ def generate_project_factory_artifacts(
             if editor_ast_module_bytes is not None
             else None,
             _companion_sources=companion_sources,
+            _editor_validations=_editor_validations,
         )
         for name in sorted(settings)
     )

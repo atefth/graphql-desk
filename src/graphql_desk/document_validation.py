@@ -28,6 +28,47 @@ _Executable = OperationDefinitionNode | FragmentDefinitionNode
 _OriginalOwner = tuple[dict[DefinitionFact, _Executable], Source, SourceMap]
 
 
+class EditorValidations:
+    """Successful executable checks for one worker's current fragment graph."""
+
+    def __init__(self) -> None:
+        self._passed: dict[
+            int, tuple[IndexedDocument, SchemaContext, tuple[str, ...]]
+        ] = {}
+
+    def retain(self, index: FragmentIndex) -> None:
+        # The incremental index preserves the definitions tuple only when the
+        # entire import closure survived. New parses get new tuples.
+        previous = self._passed
+        self._passed = {}
+        for document in index.documents:
+            entry = previous.get(id(document.definitions))
+            if entry is not None and entry[0] == document:
+                self.remember(document, entry[1], entry[2])
+
+    def covers(
+        self,
+        document: IndexedDocument,
+        context: SchemaContext,
+        directives: tuple[str, ...],
+    ) -> bool:
+        previous = self._passed.get(id(document.definitions))
+        return (
+            previous is not None
+            and previous[0] is document
+            and previous[1] is context
+            and previous[2] == directives
+        )
+
+    def remember(
+        self,
+        document: IndexedDocument,
+        context: SchemaContext,
+        directives: tuple[str, ...],
+    ) -> None:
+        self._passed[id(document.definitions)] = document, context, directives
+
+
 def validate_indexed_document(
     context: SchemaContext,
     document: IndexedDocument,
@@ -128,6 +169,7 @@ def registered_document_validator(
     modules: tuple[ModuleSnapshot, ...] | SourceMapBuilder,
     client_directives: tuple[str, ...],
     include_deprecations: bool = False,
+    _editor_validations: EditorValidations | None = None,
 ) -> RegisteredDocumentValidator:
     """Keep fragment originals for one build, using snapshots or their bound mapper."""
     source_map = (
@@ -152,7 +194,10 @@ def registered_document_validator(
         return original
 
     def validate(document: IndexedDocument) -> tuple[GraphDiagnostic, ...]:
-        return _validate_registered_document(
+        reuse = None if include_deprecations else _editor_validations
+        if reuse is not None and reuse.covers(document, context, client_directives):
+            return ()
+        diagnostics = _validate_registered_document(
             context,
             document,
             owners=owners,
@@ -160,6 +205,9 @@ def registered_document_validator(
             client_directives=client_directives,
             include_deprecations=include_deprecations,
         )
+        if not diagnostics and reuse is not None:
+            reuse.remember(document, context, client_directives)
+        return diagnostics
 
     return RegisteredDocumentValidator(context, client_directives, validate)
 

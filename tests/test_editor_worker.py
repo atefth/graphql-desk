@@ -23,11 +23,122 @@ from graphql_desk.config import SchemaOrigin
 from graphql_desk.editor_worker import MAX_LINE_BYTES, EditorWorker, serve
 from graphql_desk.schema_loading import load_from_sdl
 from graphql_desk.standalone import read_standalone_document
+from graphql_desk.validation import validate_document
 from tests import test_factory_generation as factory_tests
 from tests.test_schema_url import endpoint
 
 
 class EditorWorkerTests(unittest.TestCase):
+    def test_idle_quarantine_retires_authority_but_preserves_inputs(self) -> None:
+        capture = self.capture()
+        identity = self.prepare(capture)
+        self.assertTrue(self.analyze(capture, identity)["ok"])
+        message: dict[str, object] = {
+            "op": "quarantine",
+            "workspace": str(self.root),
+            "id": "quarantine-test",
+            "projects": [],
+            "invalidated_owners": [],
+        }
+        current: dict[str, object] = {
+            "op": "current",
+            **capture,
+            "id": identity,
+            "schema_buffers": [],
+        }
+        self.assertTrue(self.worker.handle(message)["ok"])
+        self.assertTrue(self.worker.handle(current)["current"])
+        self.assertTrue(self.worker.handle({**message, "retire_job": True})["ok"])
+        self.assertFalse(self.worker.handle(current)["ok"])
+
+    def test_artifacts_revalidate_only_changed_fragment_closures(self) -> None:
+        fragment = self.root / "fields.py"
+        sibling = self.root / "sibling.py"
+        header = "from graphql_desk_generated.default import graphql\n"
+        self.source.write_text(
+            header + 'from fields import f\nq=graphql("{ ...Fields }", (f,))\n',
+            encoding="utf8",
+        )
+        sibling.write_text(
+            header + 'other=graphql("{ copy: disk }")\n', encoding="utf8"
+        )
+        fragment.write_text(header + 'f=graphql("fragment Fields on Query { disk }")\n')
+        capture = self.capture()
+        capture["candidates"] = [str(path) for path in (self.source, fragment, sibling)]
+
+        def generate(expected: int) -> object:
+            identity = self.prepare(capture)
+            self.assertTrue(self.analyze(capture, identity)["ok"])
+            with patch(
+                "graphql_desk.document_validation.validate_document",
+                wraps=validate_document,
+            ) as validate:
+                result = self.worker.handle(
+                    {"op": "artifacts", **capture, "id": identity, "schema_buffers": []}
+                )
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(validate.call_count, expected)
+            return result["projects"]
+
+        cold = generate(3)
+        self.assertTrue(
+            self.worker.handle(
+                {
+                    "op": "quarantine",
+                    "workspace": str(self.root),
+                    "id": "source-edit",
+                    "projects": [],
+                    "invalidated_owners": [],
+                    "retire_job": True,
+                }
+            )["ok"]
+        )
+        self.assertEqual(generate(0), cold)
+        capture["documents"] = [self.document(fragment)]
+        for field in ("disk", "gone", "gone", "disk"):
+            # Reopened buffers can reuse the same version, range and file name.
+            capture["buffers"] = [
+                self.buffer(
+                    fragment,
+                    header + f'f=graphql("fragment Fields on Query {{ {field} }}")\n',
+                )
+            ]
+            warm = generate(2)
+            with patch.object(self, "worker", EditorWorker()):
+                self.assertEqual(warm, generate(3))
+        self.assertEqual(generate(0), warm)
+        self.worker.invalidate()
+        generate(3)
+
+    def test_artifact_validation_rechecks_directives_and_schema(self) -> None:
+        self.source.write_text(
+            "from graphql_desk_generated.default import graphql\n"
+            'q=graphql("{ disk @local }")\n',
+            encoding="utf8",
+        )
+        original = self.config.read_text(encoding="utf8")
+        capture = self.capture()
+
+        def unavailable() -> bool:
+            identity = self.prepare(capture)
+            self.assertTrue(self.analyze(capture, identity)["ok"])
+            result = self.worker.handle(
+                {"op": "artifacts", **capture, "id": identity, "schema_buffers": []}
+            )
+            self.assertTrue(result["ok"], result)
+            project = cast(list[dict[str, object]], result["projects"])[0]
+            return bool(project["diagnostics"])
+
+        local = original + 'client_directives=["local"]\n'
+        self.config.write_text(local, encoding="utf8")
+        self.assertFalse(unavailable())
+        self.config.write_text(original, encoding="utf8")
+        self.assertTrue(unavailable())
+        self.config.write_text(local, encoding="utf8")
+        self.assertFalse(unavailable())
+        self.schema.write_text("type Query { gone: String }", encoding="utf8")
+        self.assertTrue(unavailable())
+
     def test_fragment_reuse_does_not_authorize_old_jobs_and_clears_on_failure(
         self,
     ) -> None:

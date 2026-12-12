@@ -719,29 +719,31 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
         throw new Error(`Could not record staging ownership (stubPathOwned=${managed.stillOwnsSetting?.() === true}; markerRetained=${retained})`);
       }
       stagingRecorded = true;
+      if (isCurrent() !== true) return false;
+      verifyRoot();
       const markerDescriptor = fs.openSync(markerTemporary, "wx");
       try { fs.writeFileSync(markerDescriptor, markerBytes); fs.fsyncSync(markerDescriptor); }
       finally { fs.closeSync(markerDescriptor); }
       fs.linkSync(markerTemporary, markerPath);
       markerIdentity = fs.lstatSync(markerPath);
       fs.unlinkSync(markerTemporary);
-      if (isCurrent() !== true) throw new Error("Superseded analysis");
+      if (isCurrent() !== true) return false;
       verifyRoot();
       fs.mkdirSync(directory);
       const directoryIdentity = fs.lstatSync(directory);
       for (const [packageName, files] of groups) {
-        if (isCurrent() !== true) throw new Error("Superseded analysis");
+        if (isCurrent() !== true) return false;
         handles.push(createOwnedAnalysisArtifacts(vscode, workspace, directory, packageName, files, stagingToken,
           { generationByteLimit: MAX_TOTAL_BYTES }));
       }
-      if (isCurrent() !== true) throw new Error("Superseded analysis");
+      if (isCurrent() !== true) return false;
       verifyRoot();
       manifestTemporary = path.join(directory, `.graphql-desk-${stagingToken}-manifest-${randomUUID()}.tmp`);
       const descriptor = fs.openSync(manifestTemporary, "wx");
       temporaryIdentity = fs.fstatSync(descriptor);
       try { fs.writeFileSync(descriptor, manifestBytes); fs.fsyncSync(descriptor); }
       finally { fs.closeSync(descriptor); }
-      if (isCurrent() !== true) { fs.unlinkSync(manifestTemporary); throw new Error("Superseded analysis"); }
+      if (isCurrent() !== true) return false;
       fs.renameSync(manifestTemporary, path.join(directory, MANIFEST));
       const verified = generationFiles(vscode, workspace, directory);
       if (!verified.manifestBytes.equals(manifestBytes)) throw new Error("Generation manifest changed before registration");
@@ -776,7 +778,8 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
         } catch { /* Keep any generation whose ownership is no longer exact. */ }
       }
       return true;
-    } catch (error) {
+    } finally {
+      // Cancellation during staging needs the same ownership checks as a failed write.
       if (!completed) {
         if (manifestTemporary) try {
           const stat = fs.lstatSync(manifestTemporary);
@@ -810,7 +813,6 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
           }
         }
       }
-      throw error;
     }
   }
 

@@ -60,10 +60,17 @@ configuration discard it. Legacy preparation omits these fields and retention.
 Environment values and private configuration tokens never appear in replies.
 
 One worker owns one workspace and one active job. New preparation supersedes old
-IDs; failure clears preparation, snapshots and source caches. Process restart
-invalidates all IDs. Successful later jobs may reuse exact disk-source identities
-and one caller-serialized `IncrementalResolver`; schemas and fragment indexes are
-rebuilt. There is no persistent disk cache or performance acceptance claim.
+IDs. Failure clears preparation, snapshots and source caches. Process restart
+invalidates all IDs. The editor can send `retire_job: true` with a source
+quarantine to revoke the idle job while retaining inputs for the next capture.
+Selective quarantine after analysis omits this flag to keep its current job.
+
+The worker reuses unchanged schema contexts and resolved fragment closures.
+It retains successful executable checks only for the current graph, with the
+same schema context, client directives and complete imported definitions.
+An edit to a fragment invalidates its dependent operations. Diagnostics are
+recomputed on errors. Source maps, job freshness and publication checks still
+run. This in-memory reuse requires no persistent cache.
 
 The worker cannot prove that supplied document metadata is complete or current.
 The editor must recapture it, invalidate on new/closed/changed buffers, and check

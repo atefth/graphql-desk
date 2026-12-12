@@ -966,16 +966,18 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
     const root = canonical(workspace);
     const state = states.get(root);
     if (!state) return null;
+    const retireIdleJob = !preserve_current && !state.running;
     if (!preserve_current) {
       state.artifactsAbort?.abort();
-      clearCache(state, "pyright-config-update-failed");
+      clearCache(state, "source-quarantine");
       // Keep the native staging receipt alive until its owned transaction finishes.
-      if (![...pendingOwnedProjectConfigWrites.keys()].some(file => path.dirname(file) === root)) state.worker.invalidate();
+      if (state.running && ![...pendingOwnedProjectConfigWrites.keys()].some(file => path.dirname(file) === root)) state.worker.invalidate();
     }
     const ticket = epoch;
     try {
       const reply = await enqueue(state, () => state.worker.request({
         op: "quarantine", id: randomUUID(), workspace: state.root, projects, invalidated_owners,
+        ...(retireIdleJob ? { retire_job: true } : {}),
       }), "quarantine", ticket);
       return ticket === epoch && trusted() && states.get(root) === state ? reply : null;
     } catch { return null; }
