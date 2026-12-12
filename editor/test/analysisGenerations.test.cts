@@ -120,6 +120,55 @@ const markerBytes = (id: string, files: MarkerFile[], token: unknown = "11111111
 const markerPath = (root: string, id: string) => path.join(root, "generations", `${id}.staging.json`);
 const markerTemporaryName = ".graphql-desk-11111111-1111-4111-8111-111111111111-marker-22222222-2222-4222-8222-222222222222.tmp";
 
+test("generation verification detects manifest changes inside one millisecond", async t => {
+  const f = fixture(t);
+  assert.ok(await publish(f, files("str"), "first"));
+  const directory = path.resolve(f.workspace, f.managed.selectedSetting);
+  const manifest = path.join(directory, "complete.json");
+  const lstat = fs.lstatSync;
+  let revision = 0n;
+  t.mock.method(fs, "lstatSync", (target: string, options?: fs.StatOptions) => {
+    const stat = lstat(target, options);
+    if (target === manifest && stat && "mtimeNs" in stat) {
+      stat.mtimeNs = stat.mtimeMs * 1_000_000n + revision++;
+    }
+    return stat;
+  });
+  assert.throws(() => generationFiles(f.vscode, f.workspace, directory), /Generation manifest changed/);
+});
+
+test("receipt refresh rejects an adjacent 64-bit artifact ID with identical bytes", async t => {
+  const f = fixture(t);
+  const pkg = files("str");
+  assert.ok(await publish(f, pkg, "before"));
+  const directory = path.resolve(f.workspace, f.managed.selectedSetting);
+  const file = path.join(directory, "graphql_desk_generated", "default.pyi");
+  const manifest = path.join(directory, "complete.json");
+  const bytes = fs.readFileSync(file);
+  const receipt = fs.readFileSync(manifest);
+  const original = 2n ** 55n;
+  let id = original;
+  const lstat = fs.lstatSync;
+  t.mock.method(fs, "lstatSync", (target: string, options?: fs.StatOptions) => {
+    const stat = lstat(target, options);
+    if (target === file) stat!.ino = options?.bigint ? id : Number(id);
+    return stat;
+  });
+  const register = f.managed.recordStaging.bind(f.managed);
+  f.managed.recordStaging = (...args) => {
+    fs.renameSync(file, path.join(f.workspace, "before.pyi"));
+    fs.writeFileSync(file, bytes);
+    id += 1n;
+    return register(...args);
+  };
+  await assert.rejects(publish(f, pkg, "after", () => true, "b".repeat(64)), /Receipt changed during staging/);
+  assert.equal(id, original + 1n);
+  assert.equal(Number(original), Number(id));
+  assert.deepEqual(fs.readFileSync(manifest), receipt);
+  assert.deepEqual(fs.readFileSync(file), bytes);
+  assert.deepEqual(f.managed.stagingEntries(), {});
+});
+
 // Opt in from editor/ after building. This checks publication size, not latency.
 const profile = process.env.GRAPHQL_DESK_PUBLICATION_PROFILE;
 if (profile) test("publish the deterministic PERF-01 fixture through the real worker", async t => {
@@ -366,8 +415,8 @@ test("metadata updates keep the selected stubs and open readers stable until the
     assert.deepEqual(current.manifest.operationManifest, updated);
     assert.equal(current.manifest.analysisId, "version");
     for (const { file, identity } of first.files.values()) {
-      const now = fs.statSync(file);
-      assert.deepEqual([now.dev, now.ino, now.mtimeMs], [identity.dev, identity.ino, identity.mtimeMs]);
+      const now = fs.statSync(file, { bigint: true });
+      assert.deepEqual([now.dev, now.ino, now.mtimeNs], [identity.dev, identity.ino, identity.mtimeNs]);
     }
     assert.equal(await refresh("exact", updated), false);
     assert.equal(f.publisher.verification(f.managed)?.analysisId, "exact");
@@ -916,7 +965,7 @@ test("retention preserves a generation with an open clean document until a later
   assert.equal(fs.readFileSync(path.join(f.root, "user.txt"), "utf8"), "keep");
 });
 
-for (const change of ["reselected", "revoked", "superseded", "disowned", "manifest replaced", "manifest dirty"]) {
+for (const change of ["reselected", "revoked", "superseded", "disowned", "manifest replaced", "adjacent manifest ID", "manifest dirty"]) {
   test(`retirement rechecks authority after an asynchronous removal: ${change}`, async t => {
     const f = fixture(t);
     await publish(f, files("str"), "first");
@@ -927,6 +976,17 @@ for (const change of ["reselected", "revoked", "superseded", "disowned", "manife
     await publish(f, files("int"), "second");
     await publish(f, files("float"), "third");
     f.workspaceState.textDocuments.pop();
+    const manifest = path.join(first.directory, "complete.json");
+    // Make the Windows replacement race deterministic on every filesystem.
+    let manifestId = 2n ** 55n;
+    if (change === "adjacent manifest ID") {
+      const lstat = fs.lstatSync;
+      t.mock.method(fs, "lstatSync", (target: string, options?: fs.StatOptions) => {
+        const stat = lstat(target, options);
+        if (target === manifest) stat!.ino = options?.bigint ? manifestId : Number(manifestId);
+        return stat;
+      });
+    }
     const forget = f.managed.forgetGeneration.bind(f.managed);
     let current = true;
     f.managed.forgetGeneration = async (...args) => {
@@ -935,10 +995,10 @@ for (const change of ["reselected", "revoked", "superseded", "disowned", "manife
       if (change === "revoked") f.managed.stillOwnsSetting = () => false;
       if (change === "superseded") current = false;
       if (change === "disowned") await forget(first.directory, first.manifestFingerprint);
-      const manifest = path.join(first.directory, "complete.json");
-      if (change === "manifest replaced") {
+      if (change === "manifest replaced" || change === "adjacent manifest ID") {
         fs.renameSync(manifest, path.join(f.workspace, "original.json"));
         fs.writeFileSync(manifest, first.manifestBytes);
+        manifestId += 1n;
       }
       if (change === "manifest dirty") {
         f.workspaceState.textDocuments.push({ uri: { ...f.vscode.Uri.file(manifest), scheme: "untitled" }, isDirty: true });
@@ -946,6 +1006,7 @@ for (const change of ["reselected", "revoked", "superseded", "disowned", "manife
       return removed;
     };
     assert.equal(await publish(f, files("bytes"), "fourth", () => current), true);
+    if (change === "adjacent manifest ID") assert.equal(manifestId, (2n ** 55n) + 1n);
     assert.deepEqual(fs.readFileSync(path.join(first.directory, "complete.json")), first.manifestBytes);
     assert.match(fs.readFileSync(stub, "utf8"), /selected: str/);
     assert.equal(fs.readdirSync(path.dirname(first.directory)).length, 3);

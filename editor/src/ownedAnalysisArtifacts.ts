@@ -4,7 +4,7 @@ import type { TextDocument, Uri } from "vscode";
 
 type ArtifactHost = Pick<typeof import("vscode"), "Uri" | "workspace" | "WorkspaceEdit" | "Range" | "Position">;
 type ArtifactFile = { relative_path: string; text: string };
-type OwnedArtifact = { bytes: Buffer; identity: fs.Stats };
+type OwnedArtifact = { bytes: Buffer; identity: fs.BigIntStats };
 type StagedArtifact = OwnedArtifact & { temporary: string };
 
 const { createHash, randomUUID }: typeof import("node:crypto") = require("node:crypto");
@@ -23,7 +23,7 @@ async function replaceWithRetry(source: string, destination: string, validate: (
 }
 
 const normalized = (value: string) => process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
-const same = (left: fs.Stats | fs.BigIntStats, right: fs.Stats | fs.BigIntStats) => left.dev === right.dev && left.ino === right.ino;
+const same = (left: fs.BigIntStats, right: fs.BigIntStats) => left.dev === right.dev && left.ino === right.ino;
 function renderOwnedAnalysisArtifact(generatedPackage: string, relativePath: string, text: string) {
   if (generatedPackage === "graphql_desk-stubs" && relativePath === "py.typed") return Buffer.from("partial\n", "utf8");
   const fingerprint = createHash("sha256").update(JSON.stringify({
@@ -43,10 +43,8 @@ function isOwnedAnalysisArtifact(bytes: Buffer, generatedPackage: string, relati
   })).digest("hex");
   return match[1] === fingerprint;
 }
-function identity(file: string, options: { bigint: true }): fs.BigIntStats;
-function identity(file: string): fs.Stats;
-function identity(file: string, options?: { bigint: true }) {
-  const stat = fs.lstatSync(file, options)!;
+function identity(file: string) {
+  const stat = fs.lstatSync(file, { bigint: true });
   if (stat.isSymbolicLink()) throw new Error("Analysis path is a symbolic link");
   return stat;
 }
@@ -110,7 +108,7 @@ function createOwnedAnalysisArtifacts(
   const root = path.resolve(stubRoot);
   const relative = path.relative(workspace, root);
   if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error("Analysis root must be inside its workspace");
-  const ancestors: [string, fs.Stats][] = [];
+  const ancestors: [string, fs.BigIntStats][] = [];
   for (let current = root;; current = path.dirname(current)) {
     const stat = identity(current);
     if (!stat.isDirectory()) throw new Error("Analysis parent is not a directory");
@@ -118,7 +116,7 @@ function createOwnedAnalysisArtifacts(
     if (path.dirname(current) === current) break;
   }
   const packageRoot = path.join(root, ...packageNames);
-  const directoryStats = new Map<string, fs.Stats>();
+  const directoryStats = new Map<string, fs.BigIntStats>();
   const byteLimit = stagingToken === null ? CLASSIC_PACKAGE_BYTES : generationByteLimit;
   const artifacts = artifactEntries(files, generatedPackage, byteLimit);
   if (!artifacts.size) throw new Error("Invalid analysis artifact set");
@@ -129,7 +127,7 @@ function createOwnedAnalysisArtifacts(
     if (document.uri.toString() === vscode.Uri.file(target).toString()) return true;
     if (!document.uri.fsPath) return false;
     if (normalized(document.uri.fsPath) === normalized(target)) return true;
-    try { return same(fs.statSync(document.uri.fsPath), fs.statSync(target)); } catch { return false; }
+    try { return same(fs.statSync(document.uri.fsPath, { bigint: true }), fs.statSync(target, { bigint: true })); } catch { return false; }
   });
   function environment() {
     if (!vscode.workspace.isTrusted) throw new Error("Analysis workspace is not trusted");
@@ -199,22 +197,19 @@ function createOwnedAnalysisArtifacts(
     checkDirty(file);
     const stat = identity(file);
     if (!stat.isFile() || !same(record.identity, stat) ||
-        (partial ? stat.size > record.bytes.length : stat.size !== record.bytes.length)) {
+        (partial ? stat.size > record.bytes.length : stat.size !== BigInt(record.bytes.length))) {
       throw new Error("Analysis artifact changed externally; preserved");
     }
     let bytes;
     if (exactRead) {
-      const before = identity(file, { bigint: true });
-      const unchanged = (candidate: fs.BigIntStats) => candidate.isFile() && same(before, candidate) &&
-        candidate.size === before.size && candidate.mtimeNs === before.mtimeNs && candidate.ctimeNs === before.ctimeNs;
-      if (!before.isFile() || Number(before.dev) !== stat.dev || Number(before.ino) !== stat.ino ||
-          Number(before.size) !== stat.size) throw new Error("Analysis artifact changed externally; preserved");
+      const unchanged = (candidate: fs.BigIntStats) => candidate.isFile() && same(stat, candidate) &&
+        candidate.size === stat.size && candidate.mtimeNs === stat.mtimeNs && candidate.ctimeNs === stat.ctimeNs;
       const descriptor = fs.openSync(file, "r");
       try {
-        bytes = Buffer.allocUnsafe(stat.size);
+        bytes = Buffer.allocUnsafe(Number(stat.size));
         if (!unchanged(fs.fstatSync(descriptor, { bigint: true })) ||
             fs.readSync(descriptor, bytes, 0, bytes.length, 0) !== bytes.length ||
-            !unchanged(fs.fstatSync(descriptor, { bigint: true })) || !unchanged(identity(file, { bigint: true }))) {
+            !unchanged(fs.fstatSync(descriptor, { bigint: true })) || !unchanged(identity(file))) {
           throw new Error("Analysis artifact changed externally; preserved");
         }
       } finally { fs.closeSync(descriptor); }
@@ -260,7 +255,7 @@ function createOwnedAnalysisArtifacts(
     checkDirectories();
     checkDirty(file);
     const descriptor = fs.openSync(file, "wx");
-    const stat = fs.fstatSync(descriptor);
+    const stat = fs.fstatSync(descriptor, { bigint: true });
     let written = false;
     try { fs.writeFileSync(descriptor, bytes); written = true; fs.fsyncSync(descriptor); }
     catch (error) {

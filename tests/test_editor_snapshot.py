@@ -2,6 +2,7 @@
 
 import json
 import tempfile
+import threading
 import unittest
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import FrozenInstanceError, replace
@@ -839,6 +840,75 @@ class EditorSnapshotTests(unittest.TestCase):
             acquire_editor_snapshot(
                 workspace=self.root, candidates=(source,), generation=1
             )
+
+    def test_parallel_source_reads_preserve_order_and_both_buffer_views(self) -> None:
+        self.project()
+        paths = tuple(self.write(f"q{i:03}.py", f"# {i}\n{_QUERY}") for i in range(65))
+        overlay = OpenBuffer(paths[-1], 8, "# edited\n" + _QUERY, True)
+
+        def capture() -> EditorSnapshot:
+            return acquire_editor_snapshot(
+                workspace=self.root,
+                candidates=paths[::-1],
+                buffers=(overlay,),
+                generation=3,
+            )
+
+        with patch.object(editor_snapshot, "_SOURCE_READ_WORKERS", 1):
+            serial = capture()
+        original = Path.read_bytes
+        second = threading.Event()
+
+        def reordered(path: Path) -> bytes:
+            if path == paths[0]:
+                self.assertTrue(second.wait(5))
+            data = original(path)
+            if path == paths[1]:
+                second.set()
+            return data
+
+        with (
+            patch.object(editor_snapshot, "_SOURCE_READ_WORKERS", 2),
+            patch.object(Path, "read_bytes", reordered),
+        ):
+            self.assertEqual(serial, capture())
+            self.assertTrue(second.is_set())
+            paths[-1].write_text("changed on disk", encoding="utf-8")
+            self.assertFalse(
+                is_editor_snapshot_current(serial, candidates=paths, buffers=(overlay,))
+            )
+
+    def test_parallel_source_reads_reject_changes_and_stop_on_failure(self) -> None:
+        self.project()
+        paths = tuple(self.write(f"q{i:03}.py", _QUERY) for i in range(65))
+        original = Path.read_bytes
+        first = paths[0]
+
+        def changing(path: Path) -> bytes:
+            data = original(path)
+            if path == first:
+                path.write_bytes(b"changed")
+            return data
+
+        with patch.object(editor_snapshot, "_SOURCE_READ_WORKERS", 2):
+            with (
+                patch.object(Path, "read_bytes", changing),
+                self.assertRaisesRegex(ValueError, "changed during snapshot"),
+            ):
+                acquire_editor_snapshot(
+                    workspace=self.root, candidates=paths, generation=1
+                )
+            first.write_bytes(b"\xff")
+            with (
+                patch.object(
+                    Path, "read_bytes", autospec=True, side_effect=original
+                ) as reads,
+                self.assertRaisesRegex(ValueError, "UTF-8"),
+            ):
+                acquire_editor_snapshot(
+                    workspace=self.root, candidates=paths, generation=2
+                )
+            self.assertNotIn(call(paths[-1]), reads.call_args_list)
 
     def test_matching_disk_and_saved_views_share_one_capture_and_check(self) -> None:
         self.project()

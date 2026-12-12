@@ -66,6 +66,7 @@ declare const clearTimeout: (timer: NodeJS.Timeout | null) => void;
 type ControllerHost = Pick<typeof import("vscode"), "workspace" | "window" | "Uri" | "RelativePattern" | "ProgressLocation" | "extensions">;
 type ControllerOptions = { workerFactory?: (options: WorkerOptions) => Worker; environment?: () => NodeJS.ProcessEnv;
   changed?: (uri?: string | null, ranges?: Span[] | null) => void; report?: (message: string) => void;
+  showPending?: (visible: boolean) => void;
   status?: (message: string | null) => void; configurationDiagnostics?: (uri: string, diagnostics: unknown[]) => void; trace?: (message: string) => void };
 
 import path = require("node:path");
@@ -165,7 +166,7 @@ function artifactRootFor(filename: string, selectedStubRoot: string) {
 }
 
 /** Captures are finite capabilities; watchers only request earlier invalidation. */
-function createAnalysisController(vscode: ControllerHost, { workerFactory = createAnalysisWorker, environment = () => process.env, changed = () => {}, report = () => {}, status = () => {}, configurationDiagnostics = () => {}, trace = () => {} }: ControllerOptions = {}) {
+function createAnalysisController(vscode: ControllerHost, { workerFactory = createAnalysisWorker, environment = () => process.env, changed = () => {}, report = () => {}, status = () => {}, showPending, configurationDiagnostics = () => {}, trace = () => {} }: ControllerOptions = {}) {
   let disposed = false;
   let epoch = 0;
   const states = new Map<string, State>();
@@ -184,6 +185,35 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
   let pythonApiPromise: Promise<PythonAPI | typeof activationFailed> | null | undefined;
   let pythonEnvironments: PythonEnvironments | undefined;
   const configuredPython = (folder: WorkspaceFolder) => vscode.workspace.getConfiguration("graphqlDesk", folder.uri).get("pythonPath", "");
+  // The status bar is shared across workspaces. A fast reply must not hide another
+  // request's pending notice, and the notice must not change worker deadlines.
+  const notices = new Map<() => void, State>();
+  let slowRequests = 0;
+  function watchRequest(state: State, token?: CancellationToken, signal?: AbortSignal) {
+    if (!showPending) return () => {};
+    let visible = false;
+    let cancellation: Disposable | undefined;
+    const timer = setTimeout(() => {
+      if (!notices.has(finish) || token?.isCancellationRequested || signal?.aborted || !trusted()) return;
+      visible = true;
+      if (++slowRequests === 1) showPending(true);
+    }, 5000);
+    timer.unref?.();
+    function finish() {
+      if (!notices.delete(finish)) return;
+      clearTimeout(timer);
+      cancellation?.dispose();
+      signal?.removeEventListener("abort", finish);
+      if (visible && --slowRequests === 0) showPending?.(false);
+    }
+    notices.set(finish, state);
+    cancellation = token?.onCancellationRequested?.(finish);
+    signal?.addEventListener("abort", finish);
+    return finish;
+  }
+  function clearNotices(state?: State) {
+    for (const [finish, owner] of notices) if (!state || owner === state) finish();
+  }
   function stopPolling(state: State) {
     clearTimeout(state.pollTimer); state.pollTimer = null;
     state.pollPaused = true; state.pollAbort?.abort();
@@ -191,6 +221,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
   function dropState(root: string) {
     const state = states.get(root);
     if (state) {
+      clearNotices(state);
       stopPolling(state); state.polls.clear();
       state.artifactsAbort?.abort();
       clearCache(state, "drop-state"); state.worker.dispose();
@@ -278,7 +309,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
   }
   const trusted = () => {
     const allowed = !disposed && vscode.workspace.isTrusted === true;
-    if (!allowed) status(null);
+    if (!allowed) { if (!disposed) status(null); clearNotices(); }
     if (!allowed) for (const state of states.values()) { stopPolling(state); reconcileSourcePolls(state, new Set()); clearCache(state, "workspace-trust-revoked"); state.worker.invalidate(); }
     return allowed;
   };
@@ -402,6 +433,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
       if (rememberDiskFingerprint(filename, fingerprint)) return;
     }
     epoch += 1;
+    clearNotices();
     for (const state of states.values()) { stopPolling(state); state.artifactsAbort?.abort(); clearCache(state, "invalidate"); if (!trusted()) state.worker.invalidate(); }
     const uri = typeof source === "string" ? source : source?.toString?.();
     changed(typeof uri === "string" && uri ? uri : null, Array.isArray(ranges) ? ranges : null);
@@ -789,19 +821,25 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
     const standalone = isStandaloneGraphqlUri(uri);
     if (standalone && state.cached && !isDeclaredStandalone(uri) &&
         state.cached.request.documents.some(document => canonical(document.path) === canonical(uri.fsPath))) return null;
+    const ticket = epoch;
+    const finish = watchRequest(state, token);
     try {
       const result = await enqueue(state, () => build(state));
-      if (token?.isCancellationRequested || !trusted() || states.get(state.root) !== state) return null;
+      if (token?.isCancellationRequested || !trusted() || result?.ticket !== epoch || states.get(state.root) !== state) return null;
       if (standalone && !isDeclaredStandalone(uri)) return null;
-      if (result) status(result.bundle.unavailable_schemas.length ? "Schema unavailable" : null);
-      return result?.bundle ?? null;
-    }
-    catch { clearCache(state, "analysis-failed"); if (trusted()) status("Analysis unavailable"); return null; }
+      status(result.bundle.unavailable_schemas.length ? "Schema unavailable" : null);
+      return result.bundle;
+    } catch {
+      clearCache(state, "analysis-failed");
+      if (!token?.isCancellationRequested && trusted() && epoch === ticket && states.get(state.root) === state) status("Analysis unavailable");
+      return null;
+    } finally { finish(); }
   }
   async function isCurrent(bundle: unknown, value: Snapshot, token?: CancellationToken) {
     if (!trusted() || token?.isCancellationRequested) return false;
     const state = await stateFor(value);
     if (!state || token?.isCancellationRequested) return false;
+    const finish = watchRequest(state, token);
     try {
       const current = await enqueue(state, async () => {
         const cached = state.cached;
@@ -825,6 +863,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
       }, "current");
       return Boolean(current) && !token?.isCancellationRequested && trusted() && state.cached?.bundle === bundle;
     } catch { clearCache(state, "current-check-error"); return false; }
+    finally { finish(); }
   }
   async function capturedPayload(value: Snapshot, token: CancellationToken | undefined, onSkip: Skip, operation: "artifacts" | "doctor") {
     const skip = (reason: string) => { try { onSkip(reason); } catch { /* Diagnostics must not affect analysis. */ } };
@@ -837,6 +876,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
     const abort = new AbortController();
     if (operation === "artifacts") state.artifactsAbort = abort;
     const cancellation = token?.onCancellationRequested?.(() => abort.abort());
+    const finish = watchRequest(state, undefined, abort.signal);
     let failureReason = "analysis-artifacts-failed";
     try {
       return await enqueue(state, async () => {
@@ -872,6 +912,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
         return { ...reply, isCurrent: () => trusted() && !token?.isCancellationRequested &&
           epoch === cached.ticket && states.get(state.root) === state && state.cached === cached };
       }, operation).finally(() => {
+        finish();
         cancellation?.dispose();
         if (state.artifactsAbort === abort) state.artifactsAbort = null;
       });
@@ -952,6 +993,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
     const owners = (vscode.workspace.workspaceFolders ?? []).filter(item => item.uri.scheme === "file" && canonical(item.uri.fsPath) === root);
     if (owners.length !== 1) throw new Error("Pyright config workspace changed; preserved");
     epoch += 1;
+    clearNotices();
     dropState(root);
     interpreters.delete(root);
     for (const name of ["pyrightconfig.json", "pyproject.toml"]) {
@@ -990,12 +1032,15 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
     const ticket = epoch;
     stopPolling(state);
     try {
-      if (!await enqueue(state, () => build(state))) return;
+      const finish = watchRequest(state);
+      const result = await enqueue(state, () => build(state)).finally(finish);
+      if (!result || result.ticket !== ticket || ticket !== epoch || !trusted() || states.get(state.root) !== state) return;
       stopPolling(state);
       const choices = state.targets.map(target => ({ label: target.schema_name, description: target.project, target }));
       const choice = choices.length === 1 ? choices[0] : await vscode.window.showQuickPick(choices, { placeHolder: "Select a remote GraphQL schema to refresh" });
+      if (ticket !== epoch || !trusted() || states.get(state.root) !== state) return;
       if (!choice) { if (!choices.length) report("No remote schema is configured for this project."); return; }
-      const run = (token?: CancellationToken) => enqueue(state, () => build(state, token, choice.target), "refresh");
+      const run = (token?: CancellationToken) => enqueue(state, () => build(state, token, choice.target), "refresh", ticket);
       if (vscode.window.withProgress) await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification,
         title: "Refreshing GraphQL schema", cancellable: true }, (_progress, token) => run(token));
       else await run();
