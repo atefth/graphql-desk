@@ -339,6 +339,14 @@ class FactoryGenerationTests(unittest.TestCase):
             {item.declaration_path for item in artifacts.provenance},
             {"generated/sources/consumer.pyi"},
         )
+        for file in artifacts.files:
+            if file.relative_path in (
+                "generated/sources/consumer.py",
+                "generated/sources/consumer.pyi",
+            ):
+                for owner in ("D0", "D1"):
+                    self.assertIn(f"{owner}_V0F", file.text)
+                    self.assertNotIn(f"{owner}_Variant", file.text)
         check = """from typing import get_args, get_type_hints
 from generated.sources.consumer import DocFixtureInput, DocResult, FragmentResult
 

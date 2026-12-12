@@ -630,7 +630,7 @@ def _render_operation_types(
                 branch = class_name
                 if abstract or correlated:
                     branch = (
-                        f"{name}Variant{variant_index}"
+                        f"{name}V{variant_index}"
                         if _companion_headers is not None
                         else f"__graphql_desk_variant_{variant_index}"
                     )
@@ -832,7 +832,12 @@ def _render_operation_types(
                             )
                         )
                 if fixture_input:
-                    fixture_name = branch + "FixtureInput"
+                    # Only private packed variants get a short fixture suffix.
+                    fixture_name = branch + (
+                        "F"
+                        if _companion_headers is not None and branch != class_name
+                        else "FixtureInput"
+                    )
                     fixture_inputs.append(fixture_name)
                     if fixture_fields:
                         # Masked-owned values are intentionally unchecked; direct
