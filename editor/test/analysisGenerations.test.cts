@@ -1044,6 +1044,113 @@ test("retention never deletes a generation with dirty artifacts", async t => {
   assert.ok(fs.existsSync(path.join(first, "complete.json")));
 });
 
+for (const alias of ["junction", "hardlink"]) for (const isDirty of [false, true]) {
+  test(`an open ${isDirty ? "dirty" : "clean"} ${alias} pins the whole generation until close`, async t => {
+    const f = fixture(t);
+    await publish(f, files("str"), "first");
+    const first = f.publisher.current(f.managed)[0];
+    const stub = path.join(first.directory, "graphql_desk_generated", "default.pyi");
+    const bytes = fs.readFileSync(stub);
+    const link = path.join(f.workspace, "alias");
+    const open = alias === "junction" ? path.join(link, "default.pyi") : link;
+    if (alias === "junction") fs.symlinkSync(path.dirname(stub), link, process.platform === "win32" ? "junction" : "dir");
+    else fs.linkSync(stub, link);
+    const doc = { uri: f.vscode.Uri.file(open), isDirty, isClosed: false };
+    f.workspaceState.textDocuments.push(doc);
+    try {
+      if (isDirty) assert.throws(() => f.publisher.verification(f.managed), /user edits/);
+      await publish(f, files("int"), "second");
+      await publish(f, files("float"), "third");
+      assert.deepEqual(fs.readFileSync(open), bytes);
+      assert.deepEqual(fs.readFileSync(stub), bytes);
+      assert.deepEqual(fs.readFileSync(path.join(first.directory, "complete.json")), first.manifestBytes);
+      doc.isClosed = true;
+      doc.isDirty = false;
+      await publish(f, files("bytes"), "fourth");
+      assert.equal(fs.existsSync(first.directory), false);
+      if (alias === "hardlink") assert.deepEqual(fs.readFileSync(link), bytes);
+    } finally { fs.unlinkSync(link); }
+  });
+}
+
+test("an inaccessible document defers retirement without blocking fresh typing", async t => {
+  const f = fixture(t);
+  await publish(f, files("str"), "first");
+  const first = f.publisher.current(f.managed)[0];
+  const pending = path.join(f.workspace, "unreachable.py");
+  const untitled = { ...f.vscode.Uri.file(pending), fsPath: "Untitled-1", scheme: "untitled" };
+  f.workspaceState.textDocuments.push({ uri: untitled, isDirty: true }, { uri: f.vscode.Uri.file(pending), isDirty: true });
+  let relativeLookup = false;
+  t.mock.method(fs, "statSync", new Proxy(fs.statSync, {
+    apply(stat, receiver, args) {
+      if (args[0] === pending) throw Object.assign(new Error("disconnected"), { code: "EACCES" });
+      if (args[0] === untitled.fsPath) relativeLookup = true;
+      return Reflect.apply(stat, receiver, args);
+    },
+  }));
+  assert.ok(await publish(f, files("str"), "second", () => true, "3".repeat(64)));
+  assert.ok(await publish(f, files("int"), "third"));
+  assert.equal(f.publisher.verification(f.managed)?.analysisId, "third");
+  assert.deepEqual(fs.readFileSync(path.join(first.directory, "complete.json")), first.manifestBytes);
+  f.workspaceState.textDocuments.pop();
+  assert.ok(await publish(f, files("float"), "fourth"));
+  assert.equal(fs.existsSync(first.directory), false);
+  assert.equal(relativeLookup, false);
+});
+
+test("a receipt opened through a directory alias during staging prevents replacement", async t => {
+  const f = fixture(t);
+  await publish(f, files("str"), "first");
+  const first = f.publisher.current(f.managed)[0];
+  const alias = path.join(f.workspace, "alias");
+  fs.symlinkSync(first.directory, alias, process.platform === "win32" ? "junction" : "dir");
+  const stage = f.managed.recordStaging.bind(f.managed);
+  f.managed.recordStaging = async (...args) => {
+    const ok = await stage(...args);
+    f.workspaceState.textDocuments.push({ uri: f.vscode.Uri.file(path.join(alias, "complete.json")), isDirty: false });
+    return ok;
+  };
+  try {
+    await assert.rejects(publish(f, files("str"), "next", () => true, "3".repeat(64)), /Receipt/);
+    assert.deepEqual(fs.readFileSync(path.join(alias, "complete.json")), first.manifestBytes);
+    assert.deepEqual(f.managed.stagingEntries(), {});
+  } finally { fs.unlinkSync(alias); }
+});
+
+for (const contention of ["brief", "persistent", "superseded", "replaced"]) {
+  test(`receipt replacement revalidates after a ${contention} lock`, async t => {
+    const f = fixture(t);
+    await publish(f, files("str"), "first");
+    const first = f.publisher.current(f.managed)[0];
+    const manifest = path.join(first.directory, "complete.json");
+    let attempts = 0, current = true;
+    const rename = fs.renameSync;
+    t.mock.method(fs, "renameSync", (source: string, destination: string) => {
+      if (destination === manifest && (++attempts === 1 || contention === "persistent")) {
+        if (contention === "superseded") current = false;
+        if (contention === "replaced") {
+          rename(manifest, path.join(f.workspace, "old.json"));
+          fs.writeFileSync(manifest, first.manifestBytes);
+        }
+        throw Object.assign(new Error("reader busy"), { code: "EPERM" });
+      }
+      rename(source, destination);
+    });
+    const result = publish(f, files("str"), "next", () => current, "4".repeat(64));
+    if (contention === "brief") {
+      assert.ok(await result);
+      assert.equal(f.publisher.verification(f.managed)?.analysisId, "next");
+    } else {
+      if (contention === "superseded") assert.equal(await result, false);
+      else await assert.rejects(result, contention === "persistent" ? /reader busy/ : /changed/);
+      assert.deepEqual(fs.readFileSync(manifest), first.manifestBytes);
+    }
+    assert.equal(attempts, contention === "brief" ? 2 : contention === "persistent" ? 4 : 1);
+    assert.deepEqual(f.managed.stagingEntries(), {});
+    assert.deepEqual(fs.readdirSync(path.dirname(first.directory)), [first.manifest.id]);
+  });
+}
+
 test("retention preserves a generation with an open clean document until a later publication", async t => {
   const f = fixture(t);
   assert.equal(await publish(f, files("str"), "analysis-1"), true);

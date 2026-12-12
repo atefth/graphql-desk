@@ -50,7 +50,7 @@ import fs = require("node:fs");
 import path = require("node:path");
 import { MAX_OPERATION_ROWS, operationProvenanceBudget, packOperationRows, unpackOperationRows, type PackedOperationRows } from "./operationProvenance";
 const { createHash, randomUUID }: typeof import("node:crypto") = require("node:crypto");
-const { createOwnedAnalysisArtifacts, renderOwnedAnalysisArtifact }: typeof import("./ownedAnalysisArtifacts") = require("./ownedAnalysisArtifacts");
+const { createOwnedAnalysisArtifacts, renderOwnedAnalysisArtifact, replaceWithRetry }: typeof import("./ownedAnalysisArtifacts") = require("./ownedAnalysisArtifacts");
 
 const MANIFEST = "complete.json";
 const STAGING_SUFFIX = ".staging.json";
@@ -230,6 +230,28 @@ function readOperations(format: number, value: unknown, bytes: Buffer): Operatio
   return validOperationManifestShape(groups) ? groups : null;
 }
 
+// VS Code can open a stub through a parent junction or a hard link. Resolve
+// the open documents once per synchronous check, never once per generated file.
+const nativeKey = (stat: fs.BigIntStats) => `${stat.dev}:${stat.ino}`;
+function openIdentities(vscode: GenerationHost, dirtyOnly = false) {
+  const identities = new Set<string>();
+  let unresolved = false;
+  for (const document of vscode.workspace.textDocuments) {
+    if (document.isClosed || dirtyOnly && !document.isDirty || !document.uri.fsPath ||
+        !["file", "untitled"].includes(document.uri.scheme)) continue;
+    if (!path.isAbsolute(document.uri.fsPath)) continue;
+    try {
+      const stat = fs.statSync(document.uri.fsPath, { bigint: true, throwIfNoEntry: false });
+      if (stat?.isFile()) identities.add(nativeKey(stat));
+    } catch {
+      // A disconnected document must not prevent a new publication. Defer
+      // replacing receipts and removing old trees until aliases can be checked.
+      unresolved = true;
+    }
+  }
+  return { identities, unresolved };
+}
+
 function generationFiles(vscode: GenerationHost, workspace: string, directory: string, expectedKey: SnapshotKey | undefined): ReadGeneration | null;
 function generationFiles(vscode: GenerationHost, workspace: string, directory: string): ReadGeneration;
 function generationFiles(vscode: GenerationHost, workspace: string, directory: string, expectedKey?: SnapshotKey): ReadGeneration | null {
@@ -285,6 +307,7 @@ function generationFiles(vscode: GenerationHost, workspace: string, directory: s
   const directories = new Map<string, fs.BigIntStats>();
   let totalBytes = 0;
   let filesRead = 0;
+  const dirty = openIdentities(vscode, true).identities;
   function visit(folder: string, relative = "") {
     const entries = fs.opendirSync(folder);
     try {
@@ -299,7 +322,7 @@ function generationFiles(vscode: GenerationHost, workspace: string, directory: s
           visit(file, childRelative);
           continue;
         }
-        if (vscode.workspace.textDocuments.some(document => document.isDirty && ["file", "untitled"].includes(document.uri.scheme) &&
+        if (dirty.has(nativeKey(child)) || vscode.workspace.textDocuments.some(document => document.isDirty && ["file", "untitled"].includes(document.uri.scheme) &&
             (document.uri.fsPath && normalized(document.uri.fsPath) === normalized(file) || document.uri.toString() === vscode.Uri.file(file).toString()))) {
           throw new Error("Generation contains user edits; preserved");
         }
@@ -553,8 +576,12 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
   }
 
   function openFile(file: string) {
-    return vscode.workspace.textDocuments.some(document => !document.isClosed &&
-      ["file", "untitled"].includes(document.uri.scheme) && document.uri.fsPath && normalized(document.uri.fsPath) === normalized(file));
+    if (vscode.workspace.textDocuments.some(document => !document.isClosed &&
+        ["file", "untitled"].includes(document.uri.scheme) && document.uri.fsPath && normalized(document.uri.fsPath) === normalized(file))) return true;
+    const identity = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!identity) return false;
+    const open = openIdentities(vscode);
+    return open.unresolved || open.identities.has(nativeKey(identity));
   }
 
   function receiptPending(managed: ManagedRoot, id: string, entry: StagingRecord) {
@@ -638,14 +665,15 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
         fs.writeFileSync(fd, bytes);
         fs.fsyncSync(fd);
       } finally { fs.closeSync(fd); }
-      if (!isCurrent()) return null;
-      verifyRoot();
-      const before = target.verify();
-      if (!sameInventory(target, before) || before.manifestIdentity.nlink !== 1n || openFile(manifest) ||
-          !receiptPending(managed, id, entry) || !authorized(refreshOf) ||
-          !checkTemporary(temporary, fingerprint, created)) throw new Error("Receipt changed during staging; preserved");
-      fs.renameSync(temporary, manifest);
-      committed = true;
+      committed = await replaceWithRetry(temporary, manifest, () => {
+        if (!isCurrent()) return false;
+        verifyRoot();
+        const before = target.verify();
+        if (!sameInventory(target, before) || before.manifestIdentity.nlink !== 1n || openFile(manifest) ||
+            !receiptPending(managed, id, entry) || !authorized(refreshOf) ||
+            !checkTemporary(temporary, fingerprint, created)) throw new Error("Receipt changed during staging; preserved");
+      });
+      if (!committed) return null;
     } finally {
       if (!committed && receiptPending(managed, id, entry)) {
         verifyRoot();
@@ -715,8 +743,14 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
   function generationOpen(generation: ReadGeneration) {
     const generationRoot = normalized(generation.directory);
     // An open document can still resolve imports from anywhere in its generation.
-    return vscode.workspace.textDocuments.some(document => !document.isClosed && document.uri.scheme === "file" &&
-      inside(generationRoot, normalized(document.uri.fsPath)));
+    if (vscode.workspace.textDocuments.some(document => !document.isClosed && document.uri.scheme === "file" &&
+        inside(generationRoot, normalized(document.uri.fsPath)))) return true;
+    const { identities: open, unresolved } = openIdentities(vscode);
+    if (unresolved) return true;
+    if (!open.size) return false;
+    if (open.has(nativeKey(generation.manifestIdentity))) return true;
+    for (const record of generation.files.values()) if (open.has(nativeKey(record.identity))) return true;
+    return false;
   }
 
   function removeGeneration(generation: ReadGeneration) {
