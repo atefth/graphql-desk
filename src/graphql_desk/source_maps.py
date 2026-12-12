@@ -346,15 +346,25 @@ def build_source_maps(
 class SourceMapBuilder:
     """Share snapshot lookup and one token stream within a synchronous producer."""
 
-    def __init__(self, modules: tuple[ModuleSnapshot, ...]) -> None:
+    def __init__(
+        self, modules: tuple[ModuleSnapshot, ...], *, reuse_last: bool = False
+    ) -> None:
         self._modules = tuple(modules)
         self._snapshots: dict[tuple[str, str], ModuleSnapshot] | None = None
         self._tokenize = lru_cache(maxsize=1)(_tokens)
+        self._reuse_last = reuse_last
+        self._last: tuple[ResolvedCall | ResolvedParseCall, SourceMap] | None = None
 
     def build(self, call: ResolvedCall | ResolvedParseCall) -> SourceMap:
+        # Factory preflight and original-location validation use the same frozen call.
+        if self._last is not None and self._last[0] is call:
+            return self._last[1]
         if self._snapshots is None:
             self._snapshots = _snapshot_index(self._modules)
-        return _build_source_map(call, self._snapshots, self._tokenize)
+        mapping = _build_source_map(call, self._snapshots, self._tokenize)
+        if self._reuse_last:
+            self._last = call, mapping
+        return mapping
 
 
 def _snapshot_index(

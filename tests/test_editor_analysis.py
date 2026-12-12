@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
-from graphql import build_schema, introspection_from_schema
+from graphql import build_schema, introspection_from_schema, parse, print_ast
 
 from graphql_desk import source_graph
 from graphql_desk.editor_analysis import (
@@ -17,6 +17,7 @@ from graphql_desk.editor_analysis import (
     analyze_editor_snapshot_details,
 )
 from graphql_desk.field_usage import FieldUsageOptions, field_usage_diagnostics
+from graphql_desk.operation_types import FactoryDefinitions
 from graphql_desk.persisted import editor_sha256_id
 from graphql_desk.schema_loading import load_from_introspection, load_from_sdl
 from graphql_desk.source_graph import IncrementalResolver, ModuleSnapshot
@@ -75,6 +76,44 @@ def array(value: object) -> list[object]:
 
 
 class EditorAnalysisTests(unittest.TestCase):
+    def test_compact_operations_keep_local_fragments_and_public_text(self) -> None:
+        single = "# 🐍\r\nquery Q{user{id}}"
+        multiple = "query Both{user{...Card}} fragment Card on User{id}"
+        payload = request(
+            "from graphql_desk import gql\n"
+            f"one=gql({single!r})\ntwo=gql({multiple!r})\n"
+            "three=gql('{ user { id } }')\nfour=gql('query Broken {')"
+        )
+        public = analyze_editor_snapshot(payload)
+        expected = copy.deepcopy(public)
+        calls = [object_(call) for call in array(expected["calls"])]
+        for position in (0, 2):
+            entry = object_(calls[position]["index"])
+            operation = object_(entry["selected_operation"])
+            definition = object_(array(entry["definitions"])[0])
+            source = str(calls[position]["source"])
+            printed = print_ast(parse(source).definitions[0])
+            self.assertEqual(operation.pop("printed"), printed)
+            self.assertEqual(definition.pop("printed"), printed)
+        with patch("graphql_desk.fragments.print_ast", wraps=print_ast) as printer:
+            compact = analyze_editor_snapshot_details(payload, _compact_operations=True)
+        self.assertEqual(printer.call_count, 2)
+        self.assertEqual(compact.response, expected)
+        fallback = FactoryDefinitions().parse(compact.index.documents[0].definitions)
+        self.assertEqual(print_ast(fallback), print_ast(parse(single)))
+        restored = analyze_editor_snapshot_details(
+            payload, previous_fragments=compact.fragment_reuse
+        )
+        self.assertEqual(restored.response, public)
+        self.assertEqual(
+            analyze_editor_snapshot_details(
+                payload,
+                previous_fragments=restored.fragment_reuse,
+                _compact_operations=True,
+            ).response,
+            expected,
+        )
+
     def test_fragment_reuse_requires_exact_schema_text_even_with_same_token(
         self,
     ) -> None:

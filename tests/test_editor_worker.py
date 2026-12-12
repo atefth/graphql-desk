@@ -54,11 +54,12 @@ class EditorWorkerTests(unittest.TestCase):
         self.assertFalse(self.worker.handle(current)["ok"])
 
     def test_artifacts_revalidate_only_changed_fragment_closures(self) -> None:
+        self.worker = EditorWorker(compact_operations=True)
         fragment = self.root / "fields.py"
         sibling = self.root / "sibling.py"
         header = "from graphql_desk_generated.default import graphql\n"
         self.source.write_text(
-            header + 'from fields import f\nq=graphql("{ ...Fields }", (f,))\n',
+            header + 'from fields import f\nq=graphql("{...Fields}", (f,))\n',
             encoding="utf8",
         )
         sibling.write_text(
@@ -68,9 +69,18 @@ class EditorWorkerTests(unittest.TestCase):
         capture = self.capture()
         capture["candidates"] = [str(path) for path in (self.source, fragment, sibling)]
 
-        def generate(expected: int) -> object:
+        def generate(expected: int, *, compact: bool = True) -> object:
             identity = self.prepare(capture)
-            self.assertTrue(self.analyze(capture, identity)["ok"])
+            analyzed = self.analyze(capture, identity)
+            self.assertTrue(analyzed["ok"], analyzed)
+            response = cast(dict[str, object], analyzed["response"])
+            calls = cast(list[dict[str, object]], response["calls"])
+            query = next(c for c in calls if c["source"] == "{...Fields}")
+            entry = cast(dict[str, object], query["index"])
+            operation, imported = cast(list[dict[str, object]], entry["definitions"])
+            self.assertEqual(operation, entry["selected_operation"])
+            self.assertEqual("printed" in operation, not compact)
+            self.assertIn("printed", imported)
             with (
                 patch(
                     "graphql_desk.document_validation.validate_document",
@@ -87,6 +97,8 @@ class EditorWorkerTests(unittest.TestCase):
             return result["projects"]
 
         cold = generate(3)
+        with patch.object(self, "worker", EditorWorker()):
+            self.assertEqual(cold, generate(3, compact=False))
         self.assertTrue(
             self.worker.handle(
                 {
@@ -111,7 +123,7 @@ class EditorWorkerTests(unittest.TestCase):
             ]
             warm = generate(2)
             with patch.object(self, "worker", EditorWorker()):
-                self.assertEqual(warm, generate(3))
+                self.assertEqual(warm, generate(3, compact=False))
         self.assertEqual(generate(0), warm)
         self.worker.invalidate()
         generate(3)
@@ -3329,6 +3341,7 @@ if TYPE_CHECKING:
     def test_real_isolated_utf8_persistent_subprocess(self) -> None:
         process = subprocess.Popen(
             [sys.executable, "-I", "-X", "utf8", "-m", "graphql_desk.editor_worker"],
+            env={**os.environ, "GRAPHQL_DESK_COMPACT_OPERATIONS": "1"},
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -3361,6 +3374,12 @@ if TYPE_CHECKING:
         request = {**capture, "id": prepared["id"], "schema_buffers": buffers}
         analyzed = exchange({"op": "analyze", **request})
         self.assertTrue(analyzed["ok"], analyzed)
+        response = cast(dict[str, object], analyzed["response"])
+        (query,) = cast(list[dict[str, object]], response["calls"])
+        entry = cast(dict[str, object], query["index"])
+        self.assertNotIn(
+            "printed", cast(dict[str, object], entry["selected_operation"])
+        )
         schema = cast(
             list[dict[str, object]],
             cast(dict[str, object], analyzed["request"])["schemas"],

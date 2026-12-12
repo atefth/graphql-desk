@@ -531,6 +531,10 @@ test("real isolated persistent worker uses Unicode dirty external schema and rej
   const analyzed = await worker.request({ ...request, op: "analyze" as const }) as AnalysisReply;
   assert.equal(analyzed.request.schemas[0].text, schema.text);
   assert.equal(analyzed.request.schemas[0].version, 2);
+  const call = analyzed.response.calls[0] as { source: string; index: { selected_operation: object; definitions: object[] } };
+  assert.equal(call.source, "{ value }");
+  assert.equal(Object.hasOwn(call.index.selected_operation, "printed"), false);
+  assert.deepEqual(call.index.definitions, [call.index.selected_operation]);
   assert.equal(analyzed.response.calls.length, 1);
   assert.deepEqual(await worker.request({ ...request, op: "current" as const }), { ok: true, current: true });
   worker.invalidate();
@@ -550,6 +554,7 @@ test("exact launch flags, one active request and no queued concurrent work", asy
   assert.equal(fake.calls.length, 1);
   assert.equal(fake.calls[0][0], python);
   assert.deepEqual(fake.calls[0][1], ["-I", "-B", "-X", "utf8", "-m", "graphql_desk.editor_worker"]);
+  assert.equal(fake.calls[0][2].env?.GRAPHQL_DESK_COMPACT_OPERATIONS, "1");
   assert.equal(fake.calls[0][2].shell, false);
   assert.equal(fake.calls[0][2].windowsHide, true);
   assert.notEqual(fake.calls[0][2].cwd, workspace);

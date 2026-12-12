@@ -144,15 +144,26 @@ def _error(
     return _Invalid(GraphDiagnostic(call.module, code, message, range_ or call.range))
 
 
-def _parse(call: ResolvedCall, context: SchemaContext) -> _Parsed:
+def _parse(
+    call: ResolvedCall, context: SchemaContext, compact_operations: bool = False
+) -> _Parsed:
     identity = _identity(call)
     nodes: list[_Executable] = []
     facts: list[DefinitionFact] = []
     operations: list[DefinitionFact] = []
     names: set[tuple[str, str]] = set()
-    for node in parse(
+    definitions = parse(
         call.source, no_location=call.source_format == "python"
-    ).definitions:
+    ).definitions
+    # A sole local operation can be reparsed from the complete call on fallback.
+    # Fragment comparison and persisted IDs still require canonical printing.
+    use_source = (
+        compact_operations
+        and call.source_format == "python"
+        and len(definitions) == 1
+        and isinstance(definitions[0], OperationDefinitionNode)
+    )
+    for node in definitions:
         if not isinstance(node, (OperationDefinitionNode, FragmentDefinitionNode)):
             raise _error(
                 call,
@@ -179,7 +190,7 @@ def _parse(call: ResolvedCall, context: SchemaContext) -> _Parsed:
             node.type_condition.name.value
             if isinstance(node, FragmentDefinitionNode)
             else None,
-            print_ast(node),
+            call.source if use_source else print_ast(node),
         )
         nodes.append(node)
         facts.append(fact)
@@ -234,6 +245,7 @@ def index_fragments(
     schemas: Mapping[tuple[str, str | None], SchemaContext],
     previous_documents: tuple[IndexedDocument, ...] = (),
     unchanged_schemas: frozenset[tuple[str, str]] = frozenset(),
+    _compact_operations: bool = False,
 ) -> FragmentIndex:
     """Index one finite snapshot, preserving runtime composition order.
 
@@ -247,9 +259,11 @@ def index_fragments(
     scopes whose exact input bytes were verified unchanged by the caller.
     """
     try:
-        return _index_fragments(sources, schemas, previous_documents, unchanged_schemas)
+        return _index_fragments(
+            sources, schemas, previous_documents, unchanged_schemas, _compact_operations
+        )
     except _ReuseMismatch:
-        return _index_fragments(sources, schemas, (), frozenset())
+        return _index_fragments(sources, schemas, (), frozenset(), _compact_operations)
 
 
 def _reusable_documents(
@@ -301,6 +315,7 @@ def _index_fragments(
     schemas: Mapping[tuple[str, str | None], SchemaContext],
     previous_documents: tuple[IndexedDocument, ...],
     unchanged_schemas: frozenset[tuple[str, str]],
+    compact_operations: bool,
 ) -> FragmentIndex:
     calls: dict[DocumentIdentity, ResolvedCall] = {}
     failed: set[DocumentIdentity] = set()
@@ -340,7 +355,9 @@ def _index_fragments(
                 if fact.document not in materialized:
                     owner = calls[fact.document]
                     current = _parse(
-                        owner, schemas[(owner.module.project, owner.schema_name)]
+                        owner,
+                        schemas[(owner.module.project, owner.schema_name)],
+                        compact_operations,
                     )
                     materialized[fact.document] = dict(
                         zip(current.facts, current.nodes, strict=True)
@@ -395,7 +412,7 @@ def _index_fragments(
                             "Source snapshot versions conflict",
                         )
                     if identity not in parsed:
-                        parsed[identity] = _parse(call, context)
+                        parsed[identity] = _parse(call, context, compact_operations)
                     for reference in call.fragments:
                         if reference.target.module.project != call.module.project:
                             raise _Invalid(

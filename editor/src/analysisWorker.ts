@@ -471,6 +471,7 @@ function createAnalysisWorker({ python, workspace, isTrusted, timeoutMs = 10000,
     const args = ["-I", "-B", "-X", "utf8", "-m", "graphql_desk.editor_worker"];
     if (configFiles) args.push("--config-workspace", workspace);
     const process = spawn(python, args, {
+      env: { ...globalThis.process.env, GRAPHQL_DESK_COMPACT_OPERATIONS: "1" },
       cwd, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
     });
     child = process;

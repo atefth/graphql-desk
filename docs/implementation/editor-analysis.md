@@ -8,6 +8,8 @@ The response repeats `request_id` and source/schema identity facts, and returns 
 
 Successful fragment indexing adds a call's `index` with schema/token identity, selected operation, primary fragment, ordered definition facts and transitive dependencies. Definition facts keep their owning document identity and printed text. Printed text has no implied authored offsets: editor consumers must locate nodes in each original call source and use its map. A failed GraphQL parse or fragment check leaves `index` null while preserving resolved source and maps for online completion. Invalid or incomplete Python produces source diagnostics without precise resolved calls; lexical highlighting is a separate conservative fallback.
 
+The [editor worker's compact format](editor-worker.md) can omit the duplicate operation text for single-operation Python calls. The public snapshot and JSON APIs always return the full definition facts. Reuse across the two formats rebuilds the document index.
+
 Only a supplied binding's actual default schema installs the unbound schema context. Supplied SDL/introspection is validated in memory. Missing contexts remain explicit diagnostics; invalid schemas reject without echoing their contents in the exception. This boundary does not acquire current buffers or verify current disk/config/schema state. Its caller must compare every relevant version and schema token, and must not execute analysis in an untrusted workspace.
 
 An optional keyword-only `resolver=IncrementalResolver()` reuses source facts
