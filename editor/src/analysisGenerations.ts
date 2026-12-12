@@ -625,23 +625,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     return true;
   }
 
-  async function recoverNow(managed: ManagedRoot, isCurrent?: () => boolean, inputFingerprint?: string, savedSourceFingerprint?: string, operationManifest?: unknown) {
-    if (!managed.ownsSetting || typeof isCurrent !== "function" || isCurrent() !== true ||
-        typeof inputFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(inputFingerprint) ||
-        typeof savedSourceFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(savedSourceFingerprint)) return false;
-    const stored = storeOperations(operationManifest);
-    if (!stored) return false;
-    await cleanupStagedGenerations(managed);
-    verifyRoot();
-    const newest = currentGenerations(managed).find(item => item.manifest.inputFingerprint === inputFingerprint &&
-      item.manifest.savedSourceFingerprint === savedSourceFingerprint && item.operationFingerprint === stored.fingerprint);
-    if (!newest || path.resolve(managed.selectedSetting ? path.resolve(workspace, managed.selectedSetting) : "") === newest.directory) return false;
-    if (isCurrent() !== true) return false;
-    verifyRoot();
-    return managed.selectGeneration(newest.directory, isCurrent, newest);
-  }
-
-  async function publishNow(packages: Packages, analysisId: unknown, isCurrent: (() => boolean) | undefined, managed: ManagedRoot, inputFingerprint?: string, savedSourceFingerprint?: string, operationManifest?: unknown) {
+  async function publishNow(packages: Packages, analysisId: unknown, isCurrent: (() => boolean) | undefined, managed: ManagedRoot, inputFingerprint?: string, savedSourceFingerprint?: string, operationManifest?: unknown, recoverOnly = false) {
     if (!managed.ownsSetting || typeof isCurrent !== "function" || isCurrent() !== true ||
         typeof inputFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(inputFingerprint) ||
         typeof savedSourceFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(savedSourceFingerprint)) return false;
@@ -678,14 +662,19 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     }
     outputFiles.sort((a, b) => a.path.localeCompare(b.path));
     const outputFingerprint = digest(Buffer.from(JSON.stringify(outputFiles)));
-    if (existing[0]?.manifest.inputFingerprint === inputFingerprint &&
-        existing[0]?.manifest.savedSourceFingerprint === savedSourceFingerprint &&
-        existing[0]?.manifest.artifactFingerprint === outputFingerprint &&
-        existing[0]?.operationFingerprint === stored.fingerprint &&
-        path.resolve(workspace, managed.selectedSetting) === existing[0].directory) {
-      if (isCurrent() === true) rememberSelection(existing[0], analysisId);
-      return false;
+    const previous = normalized(path.resolve(workspace, managed.selectedSetting));
+    const matches = existing.filter(item => item.manifest.inputFingerprint === inputFingerprint &&
+      item.manifest.savedSourceFingerprint === savedSourceFingerprint &&
+      item.manifest.artifactFingerprint === outputFingerprint && item.operationFingerprint === stored.fingerprint);
+    const reusable = matches.find(item => normalized(item.directory) === previous) ?? matches[0];
+    if (reusable) {
+      if (isCurrent() !== true) return false;
+      const changed = normalized(reusable.directory) !== previous;
+      if (changed && !await managed.selectGeneration(reusable.directory, isCurrent, reusable)) return false;
+      if (!recoverOnly && isCurrent() === true) rememberSelection(reusable, analysisId);
+      return changed;
     }
+    if (recoverOnly) return false;
     // Leftover directories are never adopted, but their names still reserve their sequence.
     const diskSequences = fs.readdirSync(generationsRoot).map(name => {
       const match = /^g-(\d+)-[0-9a-f-]{36}$/.exec(name);
@@ -766,12 +755,20 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       fs.unlinkSync(markerPath);
       await managed.forgetStaging(directory, digest(markerBytes));
       if (isCurrent() !== true) return false;
+      const priorSelection = normalized(path.resolve(workspace, managed.selectedSetting));
       const selected = await managed.selectGeneration(directory, isCurrent, verified);
       if (!selected) return false;
       if (isCurrent() === true) rememberSelection(verified, analysisId);
-      const obsolete = currentGenerations(managed).slice(GENERATIONS_TO_KEEP);
-      for (const old of obsolete) {
+      // Undo can select an older generation. Keep the actual predecessor across this switch.
+      const predecessor = existing.find(item => normalized(item.directory) === priorSelection) ?? existing[0];
+      for (const old of existing) {
+        if (old === predecessor) continue;
         try {
+          // Persisting each removal yields to setting changes and newer analysis requests.
+          if (isCurrent() !== true || !managed.ownsSetting || managed.stillOwnsSetting?.() === false ||
+              path.resolve(workspace, managed.selectedSetting) !== directory ||
+              !managed.ownsGeneration(directory, verified.manifestFingerprint)) break;
+          if (!managed.ownsGeneration(old.directory, old.manifestFingerprint)) continue;
           if (removeGeneration(old)) await managed.forgetGeneration(old.directory, old.manifestFingerprint);
         } catch { /* Keep any generation whose ownership is no longer exact. */ }
       }
@@ -822,7 +819,8 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
 
   return {
     publish: (...args: Parameters<typeof publishNow>) => serialize(() => publishNow(...args)),
-    recover: (...args: Parameters<typeof recoverNow>) => serialize(() => recoverNow(...args)),
+    recover: (managed: ManagedRoot, packages: Packages, isCurrent?: () => boolean, input?: string, saved?: string, operations?: unknown) =>
+      serialize(() => publishNow(packages, null, isCurrent, managed, input, saved, operations, true)),
     current: (managed: ManagedRoot) => currentGenerations(managed),
     verification,
   };

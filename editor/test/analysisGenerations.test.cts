@@ -103,7 +103,7 @@ const operationManifest = (binding = "selected"): Manifest => [{ project: "p", g
 const publish = (f: Fixture, packages: PackageEntries, id: string, isCurrent = () => true, inputFingerprint = fingerprint(packages), manifest: Publication[6] = operationManifest()) =>
   f.publisher.publish(packages, id, isCurrent, f.managed, inputFingerprint, savedSourceFingerprint, manifest);
 const recover = (publisher: Publisher, managed: Manager, packages: PackageEntries, isCurrent = () => true, manifest: Manifest = operationManifest()) =>
-  publisher.recover(managed, isCurrent, fingerprint(packages), savedSourceFingerprint, manifest);
+  publisher.recover(managed, packages, isCurrent, fingerprint(packages), savedSourceFingerprint, manifest);
 const markerBytes = (id: string, files: MarkerFile[], token: unknown = "11111111-1111-4111-8111-111111111111") => Buffer.from(`${JSON.stringify({
   owner: "graphql-desk-analysis-staging", format: 1, id,
   sequence: Number(/^g-(\d+)-/.exec(id)?.[1]), token, files,
@@ -284,6 +284,48 @@ test("deduplicates only when both captured inputs and generated stubs match", as
   assert.ok(latest.manifest.savedSourceFingerprint);
   assert.match(latest.manifest.savedSourceFingerprint, /^[a-f0-9]{64}$/);
   assert.ok(latest.manifest.files.some(item => item.path === "graphql_desk_generated/_documents/default/d0.pyi"));
+});
+
+test("undo reuses the exact generation and keeps it readable across the next selection", async t => {
+  const f = fixture(t);
+  await publish(f, files("str"), "first");
+  const first = f.publisher.current(f.managed)[0];
+  await publish(f, files("int"), "second");
+  const second = f.managed.selectedSetting;
+  const select = t.mock.method(f.managed, "selectGeneration");
+  assert.equal(await publish(f, files("str"), "undo"), true);
+  assert.equal(select.mock.callCount(), 1);
+  assert.equal(f.publisher.verification(f.managed)?.directory, first.directory);
+  assert.equal(f.publisher.verification(f.managed)?.analysisId, "undo");
+  assert.equal(await publish(f, files("str"), "unchanged"), false);
+  assert.equal(select.mock.callCount(), 1);
+  assert.equal(f.publisher.verification(f.managed)?.analysisId, "unchanged");
+  assert.equal(await publish(f, files("float"), "third"), true);
+  assert.deepEqual(f.publisher.current(f.managed).map(item => item.manifest.sequence), [3, 1]);
+  assert.deepEqual(fs.readFileSync(path.join(first.directory, "complete.json")), first.manifestBytes);
+  assert.equal(fs.existsSync(path.resolve(f.workspace, second)), false);
+});
+
+test("recovery never selects older compiler output even transiently", async t => {
+  const f = fixture(t);
+  const input = fingerprint(files("str"));
+  await publish(f, files("str"), "old");
+  await publish(f, files("int"), "other");
+  const select = t.mock.method(f.managed, "selectGeneration");
+  assert.equal(await f.publisher.recover(f.managed, files("bytes"), () => true, input, savedSourceFingerprint, operationManifest()), false);
+  assert.equal(await publish(f, files("bytes"), "new", () => true, input), true);
+  assert.equal(select.mock.callCount(), 1);
+  assert.equal(select.mock.calls[0].arguments[0], f.publisher.current(f.managed)[0].directory);
+});
+
+test("rejected reuse preserves both generations and does not attest the rejected analysis", async t => {
+  const f = fixture(t);
+  await publish(f, files("str"), "first");
+  await publish(f, files("int"), "second");
+  f.managed.selectGeneration = async () => false;
+  assert.equal(await publish(f, files("str"), "rejected"), false);
+  assert.equal(f.publisher.verification(f.managed)?.analysisId, "second");
+  assert.deepEqual(f.publisher.current(f.managed).map(item => item.manifest.sequence), [2, 1]);
 });
 
 test("recovery does not select a complete generation from older captured inputs", async t => {
@@ -590,6 +632,34 @@ test("retention preserves a generation with an open clean document until a later
   assert.match(fs.readFileSync(path.join(fourth, stub), "utf8"), /selected: bytes/);
   assert.equal(fs.readFileSync(path.join(f.root, "user.txt"), "utf8"), "keep");
 });
+
+for (const change of ["reselected", "revoked", "superseded", "disowned"]) {
+  test(`retirement rechecks authority after an asynchronous removal: ${change}`, async t => {
+    const f = fixture(t);
+    await publish(f, files("str"), "first");
+    const first = f.publisher.current(f.managed)[0];
+    const original = f.managed.selectedSetting;
+    const stub = path.join(first.directory, "graphql_desk_generated", "default.pyi");
+    f.workspaceState.textDocuments.push({ uri: f.vscode.Uri.file(stub), isDirty: false });
+    await publish(f, files("int"), "second");
+    await publish(f, files("float"), "third");
+    f.workspaceState.textDocuments.pop();
+    const forget = f.managed.forgetGeneration.bind(f.managed);
+    let current = true;
+    f.managed.forgetGeneration = async (...args) => {
+      const removed = await forget(...args);
+      if (change === "reselected") f.managed.selectedSetting = original;
+      if (change === "revoked") f.managed.stillOwnsSetting = () => false;
+      if (change === "superseded") current = false;
+      if (change === "disowned") await forget(first.directory, first.manifestFingerprint);
+      return removed;
+    };
+    assert.equal(await publish(f, files("bytes"), "fourth", () => current), true);
+    assert.deepEqual(fs.readFileSync(path.join(first.directory, "complete.json")), first.manifestBytes);
+    assert.match(fs.readFileSync(stub, "utf8"), /selected: str/);
+    assert.equal(fs.readdirSync(path.dirname(first.directory)).length, 3);
+  });
+}
 
 test("retention preserves a generation containing an unlisted empty directory", async t => {
   const f = fixture(t);
@@ -938,7 +1008,7 @@ test("forged complete generations without an extension ownership record are neve
   fs.writeFileSync(path.join(directory, "complete.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 
   assert.equal(f.publisher.current(f.managed).length, 0);
-  assert.equal(await f.publisher.recover(f.managed), false);
+  assert.equal(await f.publisher.recover(f.managed, files("str")), false);
   assert.equal(f.managed.selectedSetting, ".graphql-desk/typings");
   assert.equal(await publish(f, files("str"), "analysis-1"), true);
   assert.equal(fs.readFileSync(artifact, "utf8"), bytes.toString("utf8"));
