@@ -236,14 +236,16 @@ def _render_operation_types(
             _companion_headers[text.lstrip("\n")] = None
 
     inputs, outputs, _ = mapped_type_declarations(schema, scalars, enums)
-    for type_name, type_ in sorted(schema.type_map.items()):
-        if (
-            isinstance(type_, GraphQLEnumType)
-            and type_name.startswith("__")
-            and type_name not in inputs
-        ):
+
+    def introspection_enum(type_name: str) -> None:
+        type_ = schema.get_type(type_name)
+        if isinstance(type_, GraphQLEnumType) and type_name not in inputs:
             values = ", ".join(repr(value) for value in sorted(type_.values))
             prelude(f"{type_name} = Literal[{values}]\n")
+
+    if _companion_headers is None:
+        for type_name in sorted(key for key in schema.type_map if key.startswith("__")):
+            introspection_enum(type_name)
     document = parse(source)
     if not disable_masking and fragment_keys is None:
         visit(document, _SupportedSyntax())
@@ -259,19 +261,15 @@ def _render_operation_types(
         if isinstance(definition, FragmentDefinitionNode)
     }
     identities: dict[str, str] = {}
+    used_identities: set[str] = set()
     if fragment_keys:
-        prelude(
-            "from graphql_desk.fragment_refs import "
-            "FragmentIdentity as __graphql_desk_FragmentIdentity\n"
-        )
-        for index, (fragment_name, key) in enumerate(sorted(fragment_keys.items())):
+        for index, fragment_name in enumerate(sorted(fragment_keys)):
             alias = (
                 f"__graphql_desk_{name}_fragment_identity_{index}"
                 if _companion_headers is not None
                 else f"__graphql_desk_fragment_identity_{index}"
             )
             identities[fragment_name] = alias
-            output += f"{alias} = __graphql_desk_FragmentIdentity[Literal[{key!r}]]\n"
     fragment_choices: dict[tuple[str, str, bool], list[list[_Field]]] = {}
     fragments_by_identity = {
         identity: fragments[fragment_name]
@@ -360,6 +358,8 @@ def _render_operation_types(
         key=lambda item: item.variable.name.value,
     ):
         leaf = _named_type(variable.type)
+        if _companion_headers is not None and leaf.startswith("__"):
+            introspection_enum(leaf)
         annotation = _output_type(variable.type, inputs.get(leaf, leaf))
         if variable.default_value is not None or not isinstance(
             variable.type, NonNullTypeNode
@@ -372,7 +372,6 @@ def _render_operation_types(
 
     variant_index = 0
     needs_never = False
-    needs_capabilities = False
     needs_reader_sequence = False
     needs_reader_readonly = False
     needs_fixture_mapping = False
@@ -575,7 +574,7 @@ def _render_operation_types(
         authored_nodes: list[tuple[GraphQLCompositeType, SelectionNode]] | None = None,
     ) -> None:
         nonlocal variant_index, needs_never, conditional_alternatives
-        nonlocal needs_capabilities, needs_reader_sequence, needs_reader_readonly
+        nonlocal needs_reader_sequence, needs_reader_readonly
         nonlocal needs_fixture_mapping
         abstract = any(not isinstance(parent, GraphQLObjectType) for parent in parents)
         candidates = set(possible(parents[0]))
@@ -655,7 +654,7 @@ def _render_operation_types(
                 required = bool(capabilities)
                 share_leaf = not capabilities
                 if capabilities:
-                    needs_capabilities = True
+                    used_identities.update(capabilities)
                     identity = " | ".join(sorted(capabilities))
                     fields.append(
                         (
@@ -761,6 +760,8 @@ def _render_operation_types(
                     elif isinstance(named, (GraphQLScalarType, GraphQLEnumType)):
                         if named.name.startswith("__"):
                             share_leaf = False
+                            if _companion_headers is not None:
+                                introspection_enum(named.name)
                         leaf = outputs.get(named.name, named.name)
                         input_leaf = leaf
                         fixture_leaf = (
@@ -951,6 +952,18 @@ def _render_operation_types(
                 [(parent, node) for node in definition.selection_set.selections],
                 f"{name}Fragment_{fragment_name}",
             )
+    # Packed companions need only the identities used in their own declarations.
+    if fragment_keys and (_companion_headers is None or used_identities):
+        prelude(
+            "from graphql_desk.fragment_refs import "
+            "FragmentIdentity as __graphql_desk_FragmentIdentity\n"
+        )
+        for fragment_name, alias in identities.items():
+            if _companion_headers is None or alias in used_identities:
+                key = fragment_keys[fragment_name]
+                output += (
+                    f"{alias} = __graphql_desk_FragmentIdentity[Literal[{key!r}]]\n"
+                )
     if reader_branches is not None or fixture_input:
         if needs_reader_sequence:
             prelude(
@@ -965,7 +978,7 @@ def _render_operation_types(
             )
     if needs_fixture_mapping:
         prelude("from collections.abc import Mapping as __graphql_desk_Mapping\n")
-    if needs_capabilities:
+    if used_identities:
         if _companion_headers is not None:
             prelude("from collections.abc import Callable as __graphql_desk_Callable\n")
             prelude(
