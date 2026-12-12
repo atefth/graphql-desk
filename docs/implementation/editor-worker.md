@@ -75,7 +75,11 @@ It retains successful executable checks only for the current graph, with the
 same schema context, client directives and complete imported definitions.
 An edit to a fragment invalidates its dependent operations. Diagnostics are
 recomputed on errors. Source maps, job freshness and publication checks still
-run. This in-memory reuse requires no persistent cache.
+run. For the exact document objects in its current index, the worker reuses
+the canonical definition text when reparsing original sources for locations.
+Imported definitions use their own source and index entry. Replaced owners
+and independent callers still print and compare their definitions. This
+in-memory reuse requires no persistent cache.
 
 For editor artifacts, the worker can reuse a schema's last successful render
 when the schema context, ordered indexed documents, type mappings and their

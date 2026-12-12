@@ -71,13 +71,17 @@ class EditorWorkerTests(unittest.TestCase):
         def generate(expected: int) -> object:
             identity = self.prepare(capture)
             self.assertTrue(self.analyze(capture, identity)["ok"])
-            with patch(
-                "graphql_desk.document_validation.validate_document",
-                wraps=validate_document,
-            ) as validate:
+            with (
+                patch(
+                    "graphql_desk.document_validation.validate_document",
+                    wraps=validate_document,
+                ) as validate,
+                patch("graphql_desk.document_validation.print_ast") as reprint,
+            ):
                 result = self.worker.handle(
                     {"op": "artifacts", **capture, "id": identity, "schema_buffers": []}
                 )
+            reprint.assert_not_called()
             self.assertTrue(result["ok"], result)
             self.assertEqual(validate.call_count, expected)
             return result["projects"]
