@@ -1276,21 +1276,14 @@ def _generate_factory_artifacts(
                 reserved_exports.update(exports_list)
                 put(shared_path + ".py", shared_text)
                 put(shared_path + ".pyi", shared_text)
-                if (
-                    _share_editor_leaves
-                    and editor_asts is not None
-                    and not any(
-                        name == "_gd_leaves" or re.fullmatch(r"Leaf[0-9]+", name)
-                        for name in exports_list
-                    )
-                ):
+                if _share_editor_leaves and editor_asts is not None:
                     limit = (
                         editor_asts.max_bytes
                         if editor_stub_bytes is None
                         else editor_stub_bytes
                     )
                     typed_dicts = EditorTypedDicts(
-                        context.schema_name, shared_text, limit
+                        context.schema_name, shared_text, limit, reserved_exports
                     )
         companion_sources = _companion_sources - {
             owner.module.module for owner in rejected

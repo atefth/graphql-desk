@@ -82,6 +82,15 @@ import closure and layout are unchanged. Shared result types must still select
 the same references. AST reuse checks earlier symbols and repacks modules
 under the current byte limits. A changed shared symbol can force more work.
 
+Shared leaf types use a private name derived from the schema initializer,
+the closed flag and the ordered field names and annotations. This keeps
+an earlier owner's reference from switching types when other queries
+reorder the shared declarations. A name already used by another shape or
+schema export in the same build leaves that declaration local. The 72-bit
+digest does not guarantee uniqueness across generations. Other positional
+imports can still change, and the worker cannot tell when Pylance has
+finished reading a previous generation.
+
 The worker retains up to 32 MiB of UTF-8 artifact text and up to 24 MiB for
 replaying individual documents (declarations, headers, shared leaf bodies,
 AST roots and projection bodies). These limits exclude metadata and working

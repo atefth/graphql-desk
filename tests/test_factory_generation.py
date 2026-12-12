@@ -916,6 +916,61 @@ print(json.dumps({
                 self.check(root, errors={"consumer.py": {6}})
         self.assertEqual(observed[0], observed[1])
 
+    def test_editor_leaf_reordering_preserves_existing_references(self) -> None:
+        config, _, _, _ = self.multi_schema()
+        config = replace(config, schemas=(replace(config.schemas[0], scalars=()),))
+        schema = build_schema("enum _l { A } type Query { a: Int! b: String! }")
+        context = SchemaContext("alpha", schema, "v1")
+
+        def generate(order: str, limit: int) -> dict[str, str]:
+            modules = tuple(
+                ModuleSnapshot(
+                    "p",
+                    f"m{i}",
+                    f"file:///m{i}.py",
+                    1,
+                    "from generated.alpha import graphql\n"
+                    f"q = graphql('query Q{i} {{ "
+                    + " ".join(f"field{n}:{field}" for n in range(8))
+                    + " }')\n",
+                )
+                for i, field in enumerate(order)
+            )
+            index = index_fragments(
+                resolve_project(
+                    modules, bindings=(project_bindings(config, project_id="p"),)
+                ),
+                schemas={("p", "alpha"): context},
+            )
+            result = generate_project_factory_artifacts(
+                config,
+                (context,),
+                index,
+                modules=modules,
+                project_id="p",
+                editor_stub_bytes=1024**2,
+                editor_ast_module_bytes=1024**2,
+                _editor_companion_file_limit=limit,
+            )
+            self.assertEqual(result.diagnostics, ())
+            return {item.relative_path: item.text for item in result.files}
+
+        for limit, path in (
+            (4096, "generated/_documents/alpha/d8.pyi"),
+            (1, "generated/sources/m8.pyi"),
+        ):
+            with self.subTest(path=path):
+                old = generate("aaaabbbba", limit)
+                new = generate("bbbbaaaaa", limit)
+                reference = re.search(r"Result\(__l\.(\w+)\)", old[path])
+                assert reference is not None
+                self.assertIn(reference[0], new[path])
+                shared = new["generated/_documents/alpha/__init__.pyi"]
+                self.assertRegex(
+                    shared,
+                    rf"\n{reference[1]} = TypedDict\([^\n]+\n\s*'field0':\s*'Int'",
+                )
+
     def test_editor_leaf_pool_preserves_resolved_runtime_types(self) -> None:
         config, contexts, _, _ = self.multi_schema()
         config = replace(config, schemas=(config.schemas[0],))
@@ -998,33 +1053,31 @@ print(json.dumps([facts(m) for m in (d0, d1, d2, d3, d4, d5)], sort_keys=True))
             owner = "generated/_documents/alpha/d2"
             if mode == "saved":
                 original = files[shared + ".py"]
-                self.assertNotIn("\nLeaf0 = TypedDict", original)
+                self.assertNotRegex(original, r"\nL\w+ = TypedDict")
             elif mode == "editor":
                 editor_paths = set(files)
                 assert original is not None
                 pooled = files[shared + ".py"]
                 self.assertTrue(pooled.startswith(original))
-                self.assertIn("\nLeaf0 = TypedDict", pooled)
+                self.assertRegex(pooled, r"\nL\w+ = TypedDict")
                 self.assertIn(
-                    "class GraphqlDeskResult_item(_gd_leaves.Leaf",
+                    "class GraphqlDeskResult_item(_l.L",
                     files[owner + ".pyi"],
                 )
-                self.assertIn(
-                    "class GraphqlDeskResult_item(_gd_leaves.Leaf", files[owner + ".py"]
-                )
+                self.assertIn("class GraphqlDeskResult_item(_l.L", files[owner + ".py"])
                 self.assertRegex(
                     files["generated/_documents/alpha/d3.pyi"],
-                    r"class \w+\(_gd_leaves\.Leaf\d+, closed=True\)",
+                    r"class \w+\(_l\.L\w+, closed=True\)",
                 )
             elif mode == "partial-initializer":
                 assert cap is not None
                 self.assertEqual(set(files), editor_paths)
                 self.assertLessEqual(len(files[shared + ".py"].encode()), cap)
-                self.assertIn("\nLeaf0 = TypedDict", files[shared + ".py"])
+                self.assertRegex(files[shared + ".py"], r"\nL\w+ = TypedDict")
             else:
                 self.assertEqual(set(files), editor_paths)
                 self.assertEqual(files[shared + ".py"], original)
-                self.assertNotIn("_gd_leaves", files[owner + ".py"])
+                self.assertNotIn(" as _l\n", files[owner + ".py"])
                 self.assertIn(
                     "GraphqlDeskResult_item = TypedDict", files[owner + ".py"]
                 )
@@ -1082,7 +1135,7 @@ print(json.dumps([facts(m) for m in (d0, d1, d2, d3, d4, d5)], sort_keys=True))
             )
         self.assertEqual(deltas, [True])
         self.assertEqual(result.diagnostics, ())
-        self.assertFalse(any("_gd_leaves" in item.text for item in result.files))
+        self.assertFalse(any(" as _l\n" in item.text for item in result.files))
         self.assertEqual(
             {item.relative_path: item.text for item in result.files}[shared + ".py"],
             original,
