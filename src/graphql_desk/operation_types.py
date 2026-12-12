@@ -4,10 +4,11 @@ import keyword
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, lru_cache, partial
 from typing import cast
 
 from graphql import (
+    DocumentNode,
     FieldNode,
     FragmentDefinitionNode,
     FragmentSpreadNode,
@@ -38,7 +39,7 @@ from graphql import (
 from .config import ScalarMapping
 from .document_validation import RegisteredDocumentValidator
 from .fragment_refs import fragment_identity_key
-from .fragments import FragmentIndex, IndexedDocument, SchemaContext
+from .fragments import DefinitionFact, FragmentIndex, IndexedDocument, SchemaContext
 from .schema_types import mapped_type_declarations, render_schema_types
 from .source_graph import DocumentIdentity
 from .validation import validate_document
@@ -191,7 +192,7 @@ def _named_type(type_: TypeNode) -> str:
 
 def _render_operation_types(
     schema: GraphQLSchema,
-    source: str,
+    source: str | DocumentNode,
     *,
     name: str,
     operation: str | None = None,
@@ -270,7 +271,7 @@ def _render_operation_types(
     if _companion_headers is None:
         for type_name in sorted(key for key in schema.type_map if key.startswith("__")):
             introspection_enum(type_name)
-    document = parse(source)
+    document = source if isinstance(source, DocumentNode) else parse(source)
     if not disable_masking and fragment_keys is None:
         visit(document, _SupportedSyntax())
     if not _validated:
@@ -1035,11 +1036,46 @@ def render_operation_types(
     )
 
 
+class FactoryDefinitions:
+    """Share canonical syntax and fragment identities within one schema build."""
+
+    def __init__(self) -> None:
+        self._keys: dict[DefinitionFact, tuple[IndexedDocument, str]] = {}
+        parse_fragment = lru_cache(maxsize=128)(partial(parse, no_location=True))
+
+        # Rendering follows dependency collection for the same document. Keep
+        # only that tree and a bounded set of nearby imported definitions.
+        @lru_cache(maxsize=1)
+        def parsed(facts: tuple[DefinitionFact, ...]) -> DocumentNode:
+            return DocumentNode(
+                definitions=tuple(
+                    node
+                    for fact in facts
+                    for node in (
+                        parse_fragment(fact.printed)
+                        if fact.kind == "fragment"
+                        else parse(fact.printed, no_location=True)
+                    ).definitions
+                )
+            )
+
+        self.parse = parsed
+
+    def fragment_key(self, owner: IndexedDocument, fact: DefinitionFact) -> str:
+        previous = self._keys.get(fact)
+        if previous is not None and previous[0] is owner:
+            return previous[1]
+        key = fragment_identity_key(owner, fact)
+        self._keys[fact] = owner, key
+        return key
+
+
 def _indexed_fragment_keys(
     context: SchemaContext,
     document: IndexedDocument,
     fragment_index: FragmentIndex | None,
     disable_masking: bool,
+    definitions: FactoryDefinitions | None = None,
 ) -> dict[str, str] | None:
     call = document.call
     if (
@@ -1063,7 +1099,11 @@ def _indexed_fragment_keys(
             ):
                 raise ValueError("Fragment owner schema identity or context differs")
             assert fact.name is not None
-            keys[fact.name] = fragment_identity_key(resolved_owner, fact)
+            keys[fact.name] = (
+                definitions.fragment_key(resolved_owner, fact)
+                if definitions is not None
+                else fragment_identity_key(resolved_owner, fact)
+            )
     return keys
 
 
@@ -1086,13 +1126,16 @@ def render_indexed_operation_types(
     _schema_module: str | None = None,
     unmasked_fragments: frozenset[str] = frozenset(),
     _validation: RegisteredDocumentValidator | None = None,
+    _definitions: FactoryDefinitions | None = None,
 ) -> str:
     """Render trusted index facts with their selected operation and context.
 
     The caller owns snapshot/config/schema freshness. This checks supplied
     identities only; it neither reparses authored source nor loads project code.
     """
-    keys = _indexed_fragment_keys(context, document, fragment_index, disable_masking)
+    keys = _indexed_fragment_keys(
+        context, document, fragment_index, disable_masking, _definitions
+    )
     definition_names = {
         fact.name for fact in document.definitions if fact.kind == "fragment"
     }
@@ -1110,7 +1153,9 @@ def render_indexed_operation_types(
         raise ValueError("Indexed document selected operation identity differs")
     return _render_operation_types(
         context.schema,
-        "\n\n".join(fact.printed for fact in document.definitions),
+        _definitions.parse(document.definitions)
+        if _definitions is not None
+        else "\n\n".join(fact.printed for fact in document.definitions),
         name=name,
         operation=selected.name,
         scalars=scalars,
@@ -1192,9 +1237,12 @@ def render_indexed_fragment_reader_types(
     _companion_ordinal: int | None = None,
     _schema_module: str | None = None,
     _validation: RegisteredDocumentValidator | None = None,
+    _definitions: FactoryDefinitions | None = None,
 ) -> FragmentReaderTypes:
     """Render mutable fragment results and readonly reader input projections."""
-    keys = _indexed_fragment_keys(context, document, fragment_index, disable_masking)
+    keys = _indexed_fragment_keys(
+        context, document, fragment_index, disable_masking, _definitions
+    )
     primary = document.primary_fragment
     if (
         primary is None
@@ -1210,7 +1258,9 @@ def render_indexed_fragment_reader_types(
     branches: list[FragmentReaderBranch] = []
     text = _render_operation_types(
         context.schema,
-        "\n\n".join(fact.printed for fact in document.definitions),
+        _definitions.parse(document.definitions)
+        if _definitions is not None
+        else "\n\n".join(fact.printed for fact in document.definitions),
         name=name,
         scalars=scalars,
         enums=enums,

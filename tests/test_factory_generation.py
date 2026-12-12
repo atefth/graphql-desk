@@ -21,6 +21,7 @@ from graphql_desk.factory_generation import (
     generate_factory_artifacts,
     generate_project_factory_artifacts,
 )
+from graphql_desk.fragment_refs import fragment_identity_key
 from graphql_desk.fragments import FragmentIndex, SchemaContext, index_fragments
 from graphql_desk.operation_types import EditorTypedDicts
 from graphql_desk.project import project_bindings
@@ -31,6 +32,7 @@ from graphql_desk.source_graph import (
     ModuleSnapshot,
     ProjectBindings,
     resolve_project,
+    resolve_type_symbols,
 )
 from graphql_desk.validation import validate_document
 
@@ -3289,7 +3291,12 @@ invalid_again=graphql('query Invalid {missing}')
                 is_package=True,
             ),
         )
-        result = self.generate(modules)
+        with patch(
+            "graphql_desk.operation_types.fragment_identity_key",
+            wraps=fragment_identity_key,
+        ) as key:
+            result = self.generate(modules)
+        self.assertEqual(key.call_count, 2, "one identity per fragment owner")
         self.assertEqual(result.diagnostics, ())
         records = {record.binding: record for record in result.provenance}
         query, outer, leaf = (records[name] for name in ("query", "outer", "leaf"))
@@ -3432,14 +3439,23 @@ search=graphql('query Search($filter:Filter!){search(filter:$filter)}')
             ),
         )
         index = index_fragments(resolved, schemas={("p", "main"): context})
-        result = generate_factory_artifacts(
-            context,
-            index,
-            modules=modules,
-            project_id="p",
-            generated_package="generated",
-            scalars=scalars,
-            enums=(("Color", "builtins.str"),),
+        with patch(
+            "graphql_desk.factory_generation.resolve_type_symbols",
+            wraps=resolve_type_symbols,
+        ) as resolve:
+            result = generate_factory_artifacts(
+                context,
+                index,
+                modules=modules,
+                project_id="p",
+                generated_package="generated",
+                scalars=scalars,
+                enums=(("Color", "builtins.str"),),
+            )
+        self.assertEqual(
+            sum("builtins.bytes" in call.args[0] for call in resolve.call_args_list),
+            1,
+            "resolve all mappings once for the schema",
         )
         self.assertEqual(result.diagnostics, ())
         records = {record.binding: record for record in result.provenance}

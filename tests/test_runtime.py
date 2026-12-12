@@ -2,6 +2,7 @@ import unittest
 from dataclasses import FrozenInstanceError
 from inspect import Parameter, isfunction, signature
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 from graphql import (
     FragmentDefinitionNode,
@@ -184,7 +185,9 @@ class RuntimeTests(unittest.TestCase):
         leaf = graphql("fragment Leaf on User { id }")
         left = graphql("fragment Left on User { ...Leaf name }", [leaf])
         right = graphql("fragment Right on User { ...Leaf age }", [leaf])
-        document = graphql("query Q { user { ...Left ...Right } }", [left, right])
+        with patch.object(runtime, "print_ast", wraps=print_ast) as printer:
+            document = graphql("query Q { user { ...Left ...Right } }", [left, right])
+        printer.assert_not_called()
         self.assertEqual(len(document.ast.definitions), 4)
         self.assertIs(document.ast.definitions[1], left.ast.definitions[0])
         self.assertIs(document.ast.definitions[2], leaf.ast.definitions[0])
@@ -224,6 +227,20 @@ class RuntimeTests(unittest.TestCase):
         ):
             with self.subTest(source=source), self.assertRaises(ValueError):
                 graphql(source)
+
+    def test_nested_spreads_checked_before_cycles_across_all_definitions(self) -> None:
+        supplied = TypedDocument[Any, Any](
+            core_parse("fragment Card on User { ... on User { friend { ...A } } }")
+        )
+        with self.assertRaisesRegex(ValueError, "^Unknown fragment spreads: A, Z$"):
+            graphql(
+                "query Read { user { ...Card } } query Other { user { ...Z } } "
+                "fragment Loop on User { ...Loop }",
+                [supplied],
+                operation="Read",
+            )
+        with self.assertRaisesRegex(ValueError, "Fragment cycle includes 'Loop'"):
+            graphql("fragment Loop on User { friend { ... on User { ...Loop } } }")
 
     def test_long_fragment_chain_and_cycle(self) -> None:
         chain = "query Read { ...F0 }\n" + "\n".join(
