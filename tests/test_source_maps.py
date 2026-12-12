@@ -191,6 +191,27 @@ class SourceMapTests(unittest.TestCase):
         large, _, _ = mapped(repr("a" * 10000))
         self.assertEqual(len(large.atoms), 1)
 
+    def test_long_runs_stop_at_raw_and_escaped_boundaries(self) -> None:
+        prefix = "🐍x" * 2048
+        body = prefix + "\\n\r\n\\u0041" + prefix
+        for flag, chunks in (
+            ("", (prefix, "\\n", "\r\n", "\\u0041", prefix)),
+            ("r", (prefix + "\\n", "\r\n", "\\u0041" + prefix)),
+        ):
+            with self.subTest(flag=flag):
+                mapping, _, module = mapped(flag + '"""' + body + '"""')
+                self.assertEqual(
+                    tuple(
+                        module.source[item.host.range.start : item.host.range.end]
+                        for item in mapping.atoms
+                    ),
+                    chunks,
+                )
+                self.assertEqual(
+                    [item.linear for item in mapping.atoms],
+                    [True, *([False] * (len(chunks) - 2)), True],
+                )
+
     def test_adjacent_tokens_and_comment_gaps(self) -> None:
         mapping, _, module = mapped('("ab" # gap\n "cd") + "ef"')
         self.assertEqual(mapping.text, "abcdef")
