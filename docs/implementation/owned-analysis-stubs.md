@@ -296,6 +296,15 @@ and verifies the entire generation before resolving an interrupted update.
 It preserves edited temporary files and falls back to normal selection when
 the manifest is open or its storage format changes.
 
+During live undo or redo, the publisher can also refresh the manifest of
+an inactive owned generation whose entire package matches the new output.
+The current selection must still be verified, and the inactive manifest must
+be closed, singly linked and free of pending writes. Any open file editor
+in that inactive tree preserves it unchanged. The publisher records
+and verifies the new source, saved-source and operation fingerprints before
+switching to that directory. Alternating between two such packages leaves
+both stub trees in place. Recovery still requires an exact match.
+
 With changed output the publisher can switch to an exact retained snapshot
 or create a new generation. Publishing a new
 generation preserves the previous selection, even when it has an older sequence

@@ -266,7 +266,8 @@ async function createManagedStubPath(
           ? Object.fromEntries(Object.entries(records).map(([id, entry]) => [id, entry && typeof entry === "object" ? { ...entry } : entry]))
           : {};
       },
-      recordStaging(directory: string, markerFingerprint: string, markerTemporary: string, refreshOf?: string) {
+      recordStaging(directory: string, markerFingerprint: string, markerTemporary: string, refreshOf?: string,
+        active?: Pick<GenerationVerification, "directory" | "manifestFingerprint">) {
         const target = path.resolve(directory);
         const generations = path.join(root, "generations");
         const id = path.basename(target);
@@ -275,7 +276,8 @@ async function createManagedStubPath(
             refreshOf !== undefined && (typeof refreshOf !== "string" || !/^[a-f0-9]{64}$/.test(refreshOf)) ||
             typeof markerTemporary !== "string" || !(refreshOf === undefined ? markerName : receiptName).test(markerTemporary)) return Promise.resolve(false);
         const current = () => vscode.workspace.isTrusted && (refreshOf === undefined ||
-          path.resolve(workspace, setting) === target && this.ownsGeneration(target, refreshOf) &&
+          path.resolve(workspace, setting) === (active?.directory ?? target) && this.ownsGeneration(target, refreshOf) &&
+          (!active || this.ownsGeneration(active.directory, active.manifestFingerprint)) &&
           settingsSnapshot() === expectedSettings && !dirtySettings() && !options.isDirty?.());
         const record = async () => {
           if (!ownsSetting) throw new Error("Managed stubPath is not owned; preserved");
@@ -290,7 +292,7 @@ async function createManagedStubPath(
           return true;
         };
         const stage = () => serializeStateUpdate(workspaceState, stagingStateKey, record);
-        // A receipt depends on the selected generation's existing proof until its write settles.
+        // Receipt staging depends on the target and current selection remaining owned.
         return serializeSelection(() => refreshOf === undefined ? stage() : serializeStateUpdate(workspaceState, generationStateKey, stage));
       },
       forgetStaging(directory: string, markerFingerprint: string) {
@@ -308,9 +310,10 @@ async function createManagedStubPath(
         };
         return serializeStateUpdate(workspaceState, stagingStateKey, forget);
       },
-      selectGeneration(generationRoot: string, isCurrent = () => true, verification?: GenerationVerification) {
+      selectGeneration(generationRoot: string, isCurrent = () => true, verification?: GenerationVerification, expectedSetting?: string) {
         const select = async () => {
           if (!ownsSetting || typeof isCurrent !== "function" || isCurrent() !== true) return false;
+          if (expectedSetting !== undefined && setting !== expectedSetting) return false;
           const target = path.resolve(generationRoot);
           const generations = path.join(root, "generations");
           if (!inside(generations, target) || target === generations) throw new Error("Invalid managed generation path");
