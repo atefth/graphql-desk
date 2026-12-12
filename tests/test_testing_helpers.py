@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from graphql import build_schema
 
@@ -20,12 +21,105 @@ from graphql_desk.source_graph import (
 )
 from graphql_desk.testing import read_result
 from graphql_desk.testing_helpers import (
+    TestingHelperArtifacts,
     render_testing_helper_artifacts,
     resolve_testing_helper_calls,
 )
 
 
 class TestingHelperCallTests(unittest.TestCase):
+    def test_module_identity_tracks_bindings_and_ordered_registries(self) -> None:
+        context = SchemaContext(
+            "main", build_schema("type Query { a: Int! b: String! }"), "v1"
+        )
+        config = parse_project_config(
+            '[tool.graphql-desk]\ngenerated_package="generated"\n'
+            '[[tool.graphql-desk.schemas]]\nname="main"\n'
+            'schema="schema.graphql"\nschema_output="generated/main.pyi"\n',
+            config_path=Path.cwd() / "pyproject.toml",
+        )
+        assert config is not None
+        header = (
+            "from graphql_desk import graphql, mask_fragments\n"
+            "from graphql_desk.testing import read_result\n"
+        )
+        a = 'aa = graphql("query AA {a}")\n'
+        b = 'bb = graphql("query BB {b}")\n'
+        f = 'ff = graphql("fragment FF on Query {a}")\n'
+        g = 'gg = graphql("fragment GG on Query {b}")\n'
+        read = "read_result(aa, {}, ())\nread_result(bb, {}, ())\n"
+        mask_f = "mask_fragments((ff,), {})\n"
+        mask_g = "mask_fragments((gg,), {})\n"
+
+        def render(source: str) -> TestingHelperArtifacts:
+            modules = (
+                ModuleSnapshot("p", "main", "file:///main.py", 1, header + source),
+            )
+            index = index_fragments(
+                resolve_project(modules), schemas={("p", None): context}
+            )
+            self.assertEqual(index.diagnostics, ())
+            generated = generate_project_factory_artifacts(
+                config, (context,), index, modules=modules, project_id="p"
+            )
+            self.assertEqual(generated.diagnostics, ())
+            return render_testing_helper_artifacts(
+                config,
+                ((config.schemas[0], context),),
+                index,
+                modules,
+                generated.provenance,
+            )
+
+        # Swapping equal-width declarations preserves the old spans, but each
+        # helper module must still contain the original binding's result type.
+        original = render(a + b + read)
+        self.assertEqual(len(original.files), 2)
+        self.assertEqual(render(b + a + read).files, original.files)
+        self.assertEqual(render("\n" + a + b + read + read), original)
+        changed = render(a.replace("{a}", "{b}") + b + read)
+        self.assertEqual(dict(changed.files).keys(), dict(original.files).keys())
+        self.assertNotEqual(changed.files, original.files)
+        self.assertNotEqual(
+            dict(render(a.replace("AA", "CC") + b + read).files).keys(),
+            dict(original.files).keys(),
+        )
+
+        masks = render(f + g + mask_f + mask_g)
+        self.assertEqual(len(masks.files), 2)
+        self.assertEqual(render(f + g + mask_g + mask_f).files, masks.files)
+        self.assertEqual(render("\n" + f + g + mask_f + mask_g), masks)
+        self.assertEqual(
+            render(f + g + mask_f).files[0][0], render(g + f + mask_f).files[0][0]
+        )
+        tuples = render(
+            f + g + "mask_fragments((ff, gg), {})\nmask_fragments((gg, ff), {})\n"
+        )
+        self.assertEqual(len(tuples.files), 2)
+
+        duplicate = ModuleSnapshot(
+            "p",
+            "main",
+            "file:///main.py",
+            1,
+            header + a + a + "read_result(aa, {}, ())",
+        )
+        index = index_fragments(
+            resolve_project((duplicate,)), schemas={("p", None): context}
+        )
+        ambiguous = resolve_testing_helper_calls((duplicate,), index)
+        self.assertEqual(ambiguous.calls, ())
+        self.assertEqual(
+            [d.code for d in ambiguous.diagnostics], ["testing-document-not-static"]
+        )
+        with (
+            patch(
+                "graphql_desk.testing_helpers.registry_key", return_value="collision"
+            ),
+            self.assertRaisesRegex(ValueError, "registry keys collide"),
+        ):
+            render(a + b + read)
+
     def test_diagnostic_spans_use_cached_line_offsets_and_unicode_columns(self) -> None:
         source = (
             "# 😀 makes the first source line non-ASCII\n"

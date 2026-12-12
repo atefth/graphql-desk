@@ -46,7 +46,14 @@ stored artifact bytes including ownership headers. The manifest has a separate
 budget. The test uses a mock settings owner and a ten-minute worker timeout.
 It does not measure live Pylance behavior or enforce the latency budgets.
 
-Original-AST GraphQL validation runs before rendering. A semantically invalid
+Original-AST GraphQL validation runs before rendering. Dependency collection
+and type rendering reuse the runtime operation nodes when the original owner,
+kind and name match. Fragments use their indexed definitions because runtime
+composition can remove `@_unmask`. A single selection alternative with unique
+response names needs only those names for ordering. Repeated names and
+multiple alternatives still compare the full field keys.
+
+A semantically invalid
 indexed document and its fragment dependents receive nominal, abstract
 `Unavailable` views instead of trusted result/variable types. Existing companion
 Result/Variables/FragmentRef aliases remain importable as that error view, alongside

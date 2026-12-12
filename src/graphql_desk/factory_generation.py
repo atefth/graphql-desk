@@ -1440,7 +1440,10 @@ def _generate_factory_artifacts(
                     dependencies[identity] = _operation_dependencies(
                         context,
                         document,
-                        parsed=definitions.parse(document.definitions),
+                        parsed=definitions.parse(
+                            document.definitions,
+                            (identity, runtime.ast) if runtime is not None else None,
+                        ),
                         mapping_sources=mapping_sources,
                         scalars=scalars,
                         enums=enums,

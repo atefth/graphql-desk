@@ -8,6 +8,7 @@ from functools import cache, lru_cache, partial
 from typing import cast
 
 from graphql import (
+    DefinitionNode,
     DocumentNode,
     FieldNode,
     FragmentDefinitionNode,
@@ -474,6 +475,16 @@ def _render_operation_types(
     field_type_nodes = cache(parse_type)
 
     def bounded(alternatives: Iterable[list[_Field]]) -> list[list[_Field]]:
+        # Response name is the first sort key. With one alternative and no
+        # repeated names, neither deduplication nor ordering needs subtree text.
+        if isinstance(alternatives, list) and len(alternatives) == 1:
+            fields = alternatives[0]
+            by_name = {
+                (node.alias or node.name).value: (scope, node, forced)
+                for scope, node, forced in fields
+            }
+            if len(by_name) == len(fields):
+                return [[by_name[key] for key in sorted(by_name)]]
         unique: dict[tuple[tuple[str, ...], ...], list[_Field]] = {}
         for fields in alternatives:
             indexed: dict[tuple[str, ...], _Field] = {}
@@ -574,6 +585,10 @@ def _render_operation_types(
                     and (_directives(node) | _directives(definition)) & _CONDITIONAL
                 ):
                     additions = bounded([[], *additions])
+            if len(alternatives) == len(additions) == 1:
+                if additions[0]:
+                    alternatives = bounded([[*alternatives[0], *additions[0]]])
+                continue
             alternatives = bounded(
                 [*previous, *addition]
                 for previous in alternatives
@@ -674,10 +689,15 @@ def _render_operation_types(
         correlated = False
         count = 0
         for concrete in sorted(candidates, key=lambda item: item.name):
-            alternatives = bounded(
-                expanded
-                for fields in collect(concrete, nodes)
-                for expanded in expand_repeated(fields)
+            collected = collect(concrete, nodes)
+            alternatives = (
+                expand_repeated(collected[0])
+                if len(collected) == 1
+                else bounded(
+                    expanded
+                    for fields in collected
+                    for expanded in expand_repeated(fields)
+                )
             )
             choices.append((concrete, alternatives))
             count += len(alternatives)
@@ -1094,25 +1114,46 @@ class FactoryDefinitions:
 
     def __init__(self) -> None:
         self._keys: dict[DefinitionFact, tuple[IndexedDocument, str]] = {}
-        parse_fragment = lru_cache(maxsize=128)(partial(parse, no_location=True))
+        self._fragment = lru_cache(maxsize=128)(partial(parse, no_location=True))
+        self._current: tuple[tuple[DefinitionFact, ...], DocumentNode] | None = None
 
-        # Rendering follows dependency collection for the same document. Keep
-        # only that tree and a bounded set of nearby imported definitions.
-        @lru_cache(maxsize=1)
-        def parsed(facts: tuple[DefinitionFact, ...]) -> DocumentNode:
-            return DocumentNode(
-                definitions=tuple(
-                    node
-                    for fact in facts
-                    for node in (
-                        parse_fragment(fact.printed)
-                        if fact.kind == "fragment"
-                        else parse(fact.printed, no_location=True)
-                    ).definitions
+    def parse(
+        self,
+        facts: tuple[DefinitionFact, ...],
+        runtime: tuple[DocumentIdentity, DocumentNode] | None = None,
+    ) -> DocumentNode:
+        if self._current is not None and self._current[0] is facts:
+            return self._current[1]
+        # The factory already validated the indexed originals. Runtime composition
+        # preserves operations, but can remove @_unmask from fragment definitions.
+        operations = (
+            {
+                (
+                    runtime[0],
+                    node.operation.value,
+                    node.name.value if node.name else None,
+                ): node
+                for node in runtime[1].definitions
+                if isinstance(node, OperationDefinitionNode)
+            }
+            if runtime is not None
+            else {}
+        )
+        nodes: list[DefinitionNode] = []
+        for fact in facts:
+            operation = operations.get((fact.document, fact.kind, fact.name))
+            if operation is not None:
+                nodes.append(operation)
+            else:
+                parsed = (
+                    self._fragment(fact.printed)
+                    if fact.kind == "fragment"
+                    else parse(fact.printed, no_location=True)
                 )
-            )
-
-        self.parse = parsed
+                nodes.extend(parsed.definitions)
+        document = DocumentNode(definitions=tuple(nodes))
+        self._current = facts, document
+        return document
 
     def fragment_key(self, owner: IndexedDocument, fact: DefinitionFact) -> str:
         previous = self._keys.get(fact)

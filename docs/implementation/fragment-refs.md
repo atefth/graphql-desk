@@ -105,6 +105,14 @@ and omitted fragments retain opaque markers, including nested references. The
 renderer accepts only names present in the indexed document closure. Per-callsite
 output avoids generating every possible registry subset.
 
+Private helper modules follow the bound document and the ordered registry
+through whitespace changes and declaration moves. Their keys include the
+project, schema, module, binding, definition kind and selected name. Changing
+fields under the same binding refreshes the contents at that path. The mask
+module exports fixed names even when the SDK reorders its local aliases.
+Imported document declarations can still move between generations. Helper
+identity alone cannot establish that a previous generation is safe to remove.
+
 Mutable lists remain accepted by the runtime identity helpers, but their static
 registry members are not recoverable. A list or dynamic registry therefore gets
 an actionable diagnostic and the conservative `object` fallback. `mask_fragments`

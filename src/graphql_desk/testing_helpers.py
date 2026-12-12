@@ -745,27 +745,24 @@ def resolve_testing_helper_calls(
 
 
 def registry_key(call: TestingHelperCall) -> str:
-    """Stable key for an observed document and exact static registry tuple."""
-    values: list[object] = [call.helper]
-    if call.document is not None:
-        values.append(
-            (
-                call.document.call.module.project,
-                call.document.call.module.module,
-                call.document.call.range.start,
-                call.document.call.range.end,
-            )
+    """Keep helper paths with their bindings when declarations move."""
+
+    def owner(document: IndexedDocument) -> tuple[object, ...]:
+        definition = document.selected_operation or document.primary_fragment
+        if definition is None or document.call.binding is None:
+            raise ValueError("Testing helpers require bound documents")
+        return (
+            document.schema_identity,
+            document.call.module.module,
+            document.call.binding,
+            definition.kind,
+            definition.name,
         )
-    values.append(
-        [
-            (
-                item.call.module.project,
-                item.call.module.module,
-                item.call.range.start,
-                item.call.range.end,
-            )
-            for item in call.fragments
-        ]
+
+    values = (
+        call.helper,
+        owner(call.document) if call.document else None,
+        tuple(map(owner, call.fragments)),
     )
     payload = json.dumps(values, ensure_ascii=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
@@ -791,7 +788,7 @@ def render_testing_helper_artifacts(
     mask_imports: list[str] = []
     mask_overloads: list[str] = []
     diagnostics = list(facts.diagnostics)
-    seen: set[str] = set()
+    seen: dict[str, TestingHelperCall] = {}
 
     def project_tag(call: TestingHelperCall) -> str:
         return hashlib.sha256(call.module.project.encode("utf-8")).hexdigest()[:8]
@@ -823,9 +820,15 @@ def render_testing_helper_artifacts(
 
     for call in facts.calls:
         key = registry_key(call)
-        if key in seen:
+        previous = seen.setdefault(key, call)
+        if previous is not call:
+            if (
+                previous.helper != call.helper
+                or previous.document is not call.document
+                or previous.fragments != call.fragments
+            ):
+                raise ValueError("Testing helper registry keys collide")
             continue
-        seen.add(key)
         if call.helper == "read_result":
             assert call.document is not None
             selected = call.document.selected_operation
@@ -941,8 +944,8 @@ def render_testing_helper_artifacts(
             type_module = type_path.removesuffix(".pyi").replace("/", ".")
             prefix = project_tag(call)
             number = len(mask_overloads)
-            input_alias = f"_GraphqlDeskMaskInput_{prefix}_{number}"
-            ref_alias = f"_GraphqlDeskMaskRef_{prefix}_{number}"
+            input_alias = "_GraphqlDeskMaskInput"
+            ref_alias = "_GraphqlDeskMaskRef"
             type_imports = (
                 "from typing_extensions import TypedDict as _GraphqlDeskTypedDict\n"
                 "from graphql_desk.fragment_refs import FragmentRef as "
