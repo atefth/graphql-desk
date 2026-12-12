@@ -32,6 +32,7 @@ class EditorValidations:
     """Successful executable checks for one worker's current fragment graph."""
 
     def __init__(self) -> None:
+        self._indexed: dict[int, IndexedDocument] = {}
         self._passed: dict[
             int, tuple[IndexedDocument, SchemaContext, tuple[str, ...]]
         ] = {}
@@ -39,12 +40,16 @@ class EditorValidations:
     def retain(self, index: FragmentIndex) -> None:
         # The incremental index preserves the definitions tuple only when the
         # entire import closure survived. New parses get new tuples.
+        self._indexed = {id(doc): doc for doc in index.documents}
         previous = self._passed
         self._passed = {}
         for document in index.documents:
             entry = previous.get(id(document.definitions))
             if entry is not None and entry[0] == document:
                 self.remember(document, entry[1], entry[2])
+
+    def indexed(self, document: IndexedDocument) -> bool:
+        return self._indexed.get(id(document)) is document
 
     def covers(
         self,
@@ -188,7 +193,13 @@ def registered_document_validator(
         previous = retained.get(identity)
         if previous is not None and previous[0] is owner:
             return previous[1]
-        original = _parse_original_owner(identity, owner, source_map=source_map)
+        original = _parse_original_owner(
+            identity,
+            owner,
+            source_map=source_map,
+            indexed=_editor_validations is not None
+            and _editor_validations.indexed(owner),
+        )
         if identity in referenced:
             retained[identity] = owner, original
         return original
@@ -217,12 +228,20 @@ def _parse_original_owner(
     owner: IndexedDocument,
     *,
     source_map: Callable[[ResolvedCall], SourceMap],
+    indexed: bool = False,
 ) -> _OriginalOwner:
     mapping = source_map(owner.call)
     source = Source(owner.call.source, name=owner.call.module.uri)
     originals = parse(source)
     local: dict[DefinitionFact, _Executable] = {}
-    for node in originals.definitions:
+    # The worker just printed these exact immutable owners while indexing.
+    # Parse again for locations, but reuse only the owner's local text in order.
+    facts = (
+        tuple(f for f in owner.definitions if f.document == identity) if indexed else ()
+    )
+    if indexed and len(facts) != len(originals.definitions):
+        raise ValueError("Indexed definition count differs from original source")
+    for position, node in enumerate(originals.definitions):
         if not isinstance(node, (OperationDefinitionNode, FragmentDefinitionNode)):
             raise ValueError("Indexed source contains a non-executable definition")
         original = DefinitionFact(
@@ -234,8 +253,10 @@ def _parse_original_owner(
             node.type_condition.name.value
             if isinstance(node, FragmentDefinitionNode)
             else None,
-            print_ast(node),
+            facts[position].printed if indexed else print_ast(node),
         )
+        if indexed and original != facts[position]:
+            raise ValueError("Indexed definition order differs from original source")
         if original in local:
             raise ValueError("Duplicate original definition")
         local[original] = node

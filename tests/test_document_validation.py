@@ -4,9 +4,10 @@ import unittest
 from dataclasses import replace
 from unittest.mock import patch
 
-from graphql import build_schema, parse
+from graphql import build_schema, parse, print_ast
 
 from graphql_desk.document_validation import (
+    EditorValidations,
     registered_document_validator,
     validate_indexed_document,
     validate_registered_document,
@@ -129,6 +130,50 @@ class DocumentValidationTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "Decoded text does not match"):
             validate(self.document)
+
+    def test_worker_prints_only_owners_outside_the_current_index(self) -> None:
+        owners = {
+            DocumentIdentity(item.call.module, item.call.range): item
+            for item in self.index.documents
+        }
+        expected = validate_indexed_document(
+            self.context, self.document, fragment_index=self.index, modules=self.modules
+        )
+        reuse = EditorValidations()
+        reuse.retain(self.index)
+        validate = registered_document_validator(
+            self.context,
+            owners=owners,
+            modules=self.modules,
+            client_directives=(),
+            _editor_validations=reuse,
+        )
+        (ref,) = self.document.call.fragments
+        original = owners[ref.target]
+        with patch(
+            "graphql_desk.document_validation.print_ast", wraps=print_ast
+        ) as reprint:
+            self.assertEqual(validate(self.document), expected)
+            reprint.assert_not_called()
+            owners[ref.target] = replace(original)
+            self.assertEqual(validate(self.document), expected)
+            reprint.assert_called_once()
+            reuse.retain(FragmentIndex((), ()))
+            owners[ref.target] = original
+            reprint.reset_mock()
+            self.assertEqual(validate(self.document), expected)
+            self.assertEqual(reprint.call_count, 2)
+
+        altered = replace(self.document.definitions[0], printed="query Q { forged }")
+        forged = replace(
+            self.document,
+            selected_operation=altered,
+            definitions=(altered, *self.document.definitions[1:]),
+        )
+        reuse.retain(self.index)
+        owners[altered.document] = forged
+        with self.assertRaisesRegex(ValueError, "differs from original source"):
+            validate(forged)
 
     def test_producer_map_builder_preserves_imported_diagnostic_origins(self) -> None:
         owners = {
