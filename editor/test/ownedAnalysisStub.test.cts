@@ -83,10 +83,40 @@ test("dirty buffers and foreign disk mutations survive publication and cleanup",
     if (mutation === "inode") { fs.renameSync(file, `${file}.previous`); fs.writeFileSync(file, fs.readFileSync(`${file}.previous`)); }
     if (mutation === "extra") fs.writeFileSync(path.join(path.dirname(file), "user.txt"), "foreign");
     const before = fs.readFileSync(file);
-    if (mutation !== "extra") await assert.rejects(handle.publish("new", () => true), /preserved/);
-    await assert.rejects(handle.cleanup(), /preserved/);
+    if (mutation !== "extra") await assert.rejects(handle.publish("new", () => true), /preserved/, mutation);
+    await assert.rejects(handle.cleanup(), /preserved/, mutation);
     assert.deepEqual(fs.readFileSync(file), before);
   }
+});
+
+test("a same-byte replacement with an adjacent 64-bit file ID survives both publish and cleanup", async t => {
+  const f = fixture(t);
+  const target = path.join(f.root, "generated", "__init__.pyi");
+  const original = 2n ** 55n;
+  const fstat = fs.fstatSync, lstat = fs.lstatSync;
+  let replaced = false;
+  t.mock.method(fs, "fstatSync", (fd: number, options?: fs.StatOptions) => {
+    const stat = fstat(fd, options);
+    if (!replaced) stat!.ino = options?.bigint ? original : Number(original);
+    return stat;
+  });
+  t.mock.method(fs, "lstatSync", (file: string, options?: fs.StatOptions) => {
+    const stat = lstat(file, options);
+    if (file === target) {
+      const id = replaced ? original + 1n : original;
+      stat!.ino = options?.bigint ? id : Number(id);
+    }
+    return stat;
+  });
+  const handle = f.create();
+  const bytes = fs.readFileSync(target);
+  fs.renameSync(target, path.join(f.root, "previous.pyi"));
+  fs.writeFileSync(target, bytes);
+  replaced = true;
+  assert.equal(Number(original), Number(original + 1n));
+  await assert.rejects(handle.publish("new", () => true), /changed externally/);
+  await assert.rejects(handle.cleanup(), /changed externally/);
+  assert.deepEqual(fs.readFileSync(target), bytes);
 });
 
 test("symlink or replaced parents and artifact links are refused without touching their targets", async t => {
