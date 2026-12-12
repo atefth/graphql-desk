@@ -23,6 +23,7 @@ from .config_files import (
     capture_config_directories,
 )
 from .doctor import collect_snapshot_health
+from .document_validation import EditorValidations
 from .editor_analysis import (
     EditorAnalysis,
     FragmentReuse,
@@ -1022,6 +1023,7 @@ class EditorWorker:
         self._analysis: EditorAnalysis | None = None
         self._previous: EditorSnapshot | None = None
         self._previous_fragments: FragmentReuse | None = None
+        self._validations = EditorValidations()
         self._schema_buffers: tuple[OpenBuffer, ...] = ()
         self._resolver = IncrementalResolver()
         self._remote: dict[tuple[str, str], RemoteSchemaSnapshot] = {}
@@ -1036,15 +1038,20 @@ class EditorWorker:
             self._workspace = _canonical(config_workspace)
         self._config_stage: ConfigFileStage | None = None
 
-    def _clear_job(self) -> None:
+    def _retire_job(self) -> None:
+        """Revoke the job ID without discarding the previous capture's inputs."""
         self._identity = None
         self._capture = None
         self._preparation = None
         self._snapshot = None
         self._analysis = None
+        self._schema_buffers = ()
+
+    def _clear_job(self) -> None:
+        self._retire_job()
         self._previous = None
         self._previous_fragments = None
-        self._schema_buffers = ()
+        self._validations = EditorValidations()
         self._resolver.clear()
 
     def invalidate(self) -> None:
@@ -1148,6 +1155,9 @@ class EditorWorker:
         if operation == "config_file":
             return self._config_file(raw)
         if operation == "quarantine":
+            if raw.get("retire_job") is True:
+                self._retire_job()
+                raw = {key: value for key, value in raw.items() if key != "retire_job"}
             return _quarantine_request(raw)
         if operation == "pyright_config":
             return _pyright_config_request(raw)
@@ -1187,10 +1197,7 @@ class EditorWorker:
             raise ValueError("Worker workspace changed")
         self._workspace = workspace
         if operation == "prepare":
-            self._identity = None
-            self._snapshot = None
-            self._analysis = None
-            self._schema_buffers = ()
+            self._retire_job()
             revisions = self._revisions(item)
             preparation = prepare_editor_snapshot(
                 workspace=capture.workspace,
@@ -1458,6 +1465,7 @@ class EditorWorker:
                         editor_stub_bytes=MAX_EDITOR_STUB_BYTES,
                         editor_ast_module_bytes=MAX_EDITOR_STUB_BYTES,
                         _editor_companion_file_limit=MAX_GENERATION_FILES,
+                        _editor_validations=self._validations,
                     )
                 )
                 generated_files = {
@@ -1695,6 +1703,7 @@ class EditorWorker:
         self._analysis = analysis
         self._snapshot = self._previous = snapshot
         self._previous_fragments = analysis.fragment_reuse
+        self._validations.retain(analysis.index)
         self._schema_buffers = schema_buffers
         modules = cast(list[dict[str, object]], request["modules"])
         for document in snapshot.standalone_documents:
@@ -1784,6 +1793,7 @@ class EditorWorker:
         self._snapshot = None
         self._previous = None
         self._previous_fragments = None
+        self._validations = EditorValidations()
         self._resolver.clear()
         self._generation += 1
         try:
