@@ -987,6 +987,9 @@ function activate(context: ExtensionContext) {
       }
     }, 100);
   };
+  const pendingAnalysis = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 0);
+  pendingAnalysis.name = "GraphQL Desk analysis";
+  pendingAnalysis.text = "$(sync~spin) GraphQL Desk: Analysis pending";
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 0);
   status.name = "GraphQL Desk";
   status.command = "graphqlDesk.refreshSchema";
@@ -997,6 +1000,11 @@ function activate(context: ExtensionContext) {
     },
     trace: message => output.appendLine(`GraphQL Desk trace: ${message}`),
     configurationDiagnostics: updateConfigDiagnostics as (workspace: string, items: unknown[]) => void,
+    showPending: visible => {
+      if (disposing || disposed) return;
+      if (visible) pendingAnalysis.show();
+      else pendingAnalysis.hide();
+    },
     status: message => {
       if (message) { status.text = `GraphQL Desk: ${message}`; status.show(); }
       else status.hide();
@@ -1099,7 +1107,7 @@ function activate(context: ExtensionContext) {
     if (disposed) return Promise.resolve();
     disposing = true;
     disposePromise = (async () => {
-      clearTimeout(timer); pylanceRestarts.cancel(); command.dispose(); doctor.dispose(); recoverConfig.dispose(); extractFragment.dispose(); status.dispose(); visible.dispose(); foldersChanged.dispose(); configChanged.dispose();
+      clearTimeout(timer); pylanceRestarts.cancel(); command.dispose(); doctor.dispose(); recoverConfig.dispose(); extractFragment.dispose(); pendingAnalysis.dispose(); status.dispose(); visible.dispose(); foldersChanged.dispose(); configChanged.dispose();
       await renameStarted;
       await renameClient.stop();
       await drainPublications(publications, () => {

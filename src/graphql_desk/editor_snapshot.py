@@ -6,6 +6,7 @@ import os
 import re
 import sys
 from collections.abc import Iterable, Mapping, MutableMapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import astuple, dataclass, field, replace
 from pathlib import Path
 from typing import cast
@@ -33,6 +34,10 @@ from .standalone import (
     StandaloneDocumentTooLarge,
     read_standalone_document,
 )
+
+# Overlap first-open latency on Windows without queuing a whole workspace.
+_SOURCE_READ_WORKERS: int = 6 if sys.platform == "win32" else 1
+_SOURCE_READ_BATCH = 64
 
 
 @dataclass(frozen=True)
@@ -867,20 +872,33 @@ def acquire_editor_snapshot(
     external_mapping_modules: list[ModuleSnapshot] = []
     standalone_documents: list[StandaloneCapture] = []
 
-    def contents(path: Path) -> tuple[str, int]:
+    def contents(path: Path) -> tuple[str, int, _Observation]:
         key = _identity(path)
         # Callers pass selected, resolved paths. A new target was never selected.
         if key != Path(os.path.normcase(str(path))):
             raise ValueError("Inputs changed during snapshot acquisition")
         buffer = open_files.get(key)
         if buffer is not None:
-            observations[(path, "text")] = _Observation(
+            observation = _Observation(
                 path, key, "buffer", buffer.version, _text_digest(buffer.text)
             )
-            return buffer.text, buffer.version
+            return buffer.text, buffer.version, observation
         text, digest = _read(path)
-        observations[(path, "text")] = _Observation(path, key, "disk", None, digest)
-        return text, generation
+        observation = _Observation(path, key, "disk", None, digest)
+        return text, generation, observation
+
+    def read_sources(
+        selected: tuple[SourceFile, ...],
+    ) -> Iterable[tuple[str, int, _Observation]]:
+        workers = _SOURCE_READ_WORKERS
+        if workers == 1 or len(selected) < _SOURCE_READ_BATCH:
+            return (contents(source.path) for source in selected)
+        rows: list[tuple[str, int, _Observation]] = []
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for start in range(0, len(selected), _SOURCE_READ_BATCH):
+                batch = selected[start : start + _SOURCE_READ_BATCH]
+                rows.extend(pool.map(contents, (source.path for source in batch)))
+        return rows
 
     for config, selected_files in captured.projects:
         project_id = config.path.as_uri()
@@ -931,9 +949,10 @@ def acquire_editor_snapshot(
                 ],
             }
         )
-        for source in selected_files:
-            text, version = contents(source.path)
-            observation = observations[(source.path, "text")]
+        for source, (text, version, observation) in zip(
+            selected_files, read_sources(selected_files), strict=True
+        ):
+            observations[(source.path, "text")] = observation
             saved_key = (source.path, "saved-source")
             saved_path = observation.canonical
             if observation.origin == "buffer":
@@ -1048,7 +1067,7 @@ def acquire_editor_snapshot(
             suffix = schema_path.suffix.lower()
             if suffix not in {".graphql", ".gql", ".sdl", ".json"}:
                 raise ValueError("Unsupported local schema format")
-            text, version = contents(schema_path)
+            text, version, observations[(schema_path, "text")] = contents(schema_path)
             format_ = "introspection" if suffix == ".json" else "sdl"
             schema_uri = schema_path.as_uri()
             # Use local typing inputs only. Full configuration facts stay private.
