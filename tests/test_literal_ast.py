@@ -21,6 +21,7 @@ from graphql import (
 
 from graphql_desk import gql
 from graphql_desk.literal_ast import (
+    EditorAstRecord,
     EditorAstStubs,
     render_document_ast_types,
     render_literal_ast_types,
@@ -81,12 +82,15 @@ class LiteralAstTests(unittest.TestCase):
             stubs.add(1, located),
             stubs.add(2, parse("{ field }", no_location=True)),
         ]
-        self.assertEqual(refs, [(0, "D0"), (0, "D1"), (0, "D2")])
+        self.assertEqual([module for module, _ in refs], [0, 0, 0])
+        self.assertEqual(len(set(refs)), 3)
         text = stubs.finish()[0]
-        self.assertEqual(text.count("(_ast.DocumentNode):"), 3)
-        self.assertEqual(text.count("(_ast.FieldNode):"), 2)
-        self.assertIn("loc: _ast.Location", text)
-        self.assertIn("loc: None", text)
+        for _, name in refs:
+            self.assertIn(f"class {name}(A.DocumentNode):", text)
+        self.assertEqual(text.count("(A.DocumentNode):"), 3)
+        self.assertEqual(text.count("(A.FieldNode):"), 2)
+        self.assertIn("loc:A.Location", text)
+        self.assertIn("loc:None", text)
 
     def test_editor_ast_module_byte_boundary_and_rollover(self) -> None:
         docs = [
@@ -100,55 +104,142 @@ class LiteralAstTests(unittest.TestCase):
             return refs, stubs.finish()
 
         refs, complete = render(1024 * 1024)
-        self.assertEqual(refs, [(0, "D0"), (0, "D1"), (0, "D2")])
-        self.assertEqual(complete[0].count("(_ast.FieldNode):"), 1)
+        self.assertEqual([module for module, _ in refs], [0, 0, 0])
+        symbols = [symbol for _, symbol in refs]
+        self.assertEqual(complete[0].count("(A.FieldNode):"), 1)
         limit = len(complete[0].encode())
         self.assertEqual(render(limit), (refs, complete))
         refs, split = render(limit - 1)
-        self.assertEqual(refs, [(0, "D0"), (0, "D1"), (2, "D2")])
-        self.assertNotIn("class D2(", split[0])
-        self.assertIn("class D2(", split[2])
+        self.assertEqual(refs, list(zip((0, 0, 2), symbols, strict=True)))
+        self.assertNotIn(f"class {symbols[2]}(", split[0])
+        self.assertIn(f"class {symbols[2]}(", split[2])
         self.assertIn("from .d0_ast import ", split[2])
-        self.assertNotIn("(_ast.FieldNode):", split[2])
+        self.assertNotIn("(A.FieldNode):", split[2])
         self.assertTrue(all(len(text.encode()) < limit for text in split.values()))
         refs, singletons = render(1)
-        for number, doc in enumerate(docs):
-            self.assertEqual(refs[number], (number, "ExactDocument"))
-            self.assertEqual(
-                singletons[number], render_document_ast_types(doc, name="Exact")
-            )
+        for number, symbol in enumerate(symbols):
+            self.assertEqual(refs[number], (number, symbol))
+            self.assertIn(f"class {symbol}(A.DocumentNode):", singletons[number])
+            self.assertNotIn("from .d", singletons[number])
+            self.assertIn("café 😀", singletons[number])
 
-    def test_shared_fragment_suffix_keeps_numbering_and_imports(self) -> None:
+    def test_editor_imports_share_one_line_and_respect_the_exact_byte_limit(
+        self,
+    ) -> None:
+        def pack(limit: int) -> dict[int, str]:
+            stubs = EditorAstStubs(limit)
+            for number, query in enumerate(("{x y z a}", "{x y m}", "{y z n}")):
+                stubs.add(number, parse(query))
+            return stubs.finish()
+
+        modules = pack(2000)
+        self.assertEqual(list(modules), [0, 1])
+        imports = [
+            node
+            for node in ast.parse(modules[1]).body
+            if isinstance(node, ast.ImportFrom) and node.level == 1
+        ]
+        self.assertEqual(len(imports), 1)
+        self.assertEqual(imports[0].module, "d0_ast")
+        self.assertEqual(len({alias.name for alias in imports[0].names}), 3)
+        limit = len(modules[1].encode())
+        self.assertEqual(pack(limit), modules)
+        self.assertEqual(list(pack(limit - 1)), [0, 1, 2])
+
+    def test_shared_fragments_keep_symbols_and_imports_anywhere(self) -> None:
         shared = gql("fragment Shared on User { avatar { url } }")
         tail = gql("fragment Tail on User { id }")
         first = gql("fragment First on User { ...Shared ...Tail }", (shared, tail))
         second = gql("query Read { user { ...First } }", (first,))
-        # A known fragment before a new definition must still count toward
-        # that definition's private node numbers.
+        # A known fragment can also precede a new definition.
         new = gql("fragment New on User { name }")
         mixed = gql("{ user { ...Shared ...New ...Tail } }", (shared, new, tail))
-        limit = len(render_document_ast_types(first.ast, name="Exact").encode())
+        initial = EditorAstStubs(65536)
+        initial.add(0, first.ast)
+        limit = len(initial.finish()[0].encode())
         stubs = EditorAstStubs(limit)
-        self.assertEqual(stubs.add(0, first.ast), (0, "D0"))
+        self.assertEqual(stubs.add(0, first.ast)[0], 0)
         with patch("graphql_desk.literal_ast.fields", wraps=fields) as visited:
-            self.assertEqual(stubs.add(1, second.ast), (1, "D1"))
+            self.assertEqual(stubs.add(1, second.ast)[0], 1)
         self.assertFalse(
             any(
                 isinstance(c.args[0], FragmentDefinitionNode)
                 for c in visited.call_args_list
             )
         )
-        self.assertEqual(stubs.add(2, mixed.ast)[1], "D2")
+        self.assertTrue(stubs.add(2, mixed.ast)[1].startswith("D2_"))
         fresh = EditorAstStubs(limit)
         for number, document in enumerate((first, second, mixed)):
             fresh.add(number, parse(print_ast(document.ast)))
         self.assertEqual(stubs.finish(), fresh.finish())
 
+    def test_editor_symbols_never_rebind_to_other_projections_on_reorder(self) -> None:
+        def symbols(query: str, limit: int) -> tuple[str, dict[str, str]]:
+            stubs = EditorAstStubs(limit)
+            _, root = stubs.add(0, parse(query))
+            tree = ast.parse(stubs.finish()[0])
+            return root, {
+                node.name: ast.dump(node)
+                for node in tree.body
+                if isinstance(node, ast.ClassDef)
+            }
+
+        for limit in (1, 65536):
+            with self.subTest(limit=limit):
+                old, before = symbols("{ old common }", limit)
+                new, after = symbols("{ common now }", limit)
+                self.assertIn(old, before)
+                self.assertIn(new, after)
+                self.assertNotIn(old, after)
+                self.assertNotIn(new, before)
+                shared = before.keys() & after.keys()
+                self.assertTrue(shared)
+                for name in shared:
+                    self.assertEqual(before[name], after[name])
+                self.assertEqual(
+                    symbols("{old # comment\n common}", limit), (old, before)
+                )
+
+    def test_editor_projection_collisions_fail_closed(self) -> None:
+        stubs = EditorAstStubs(65536)
+        with patch("graphql_desk.literal_ast.symbol_key", return_value="collision"):
+            with self.assertRaisesRegex(ValueError, "symbol collision"):
+                stubs.add(0, parse("{ field }"))
+        self.assertEqual(stubs.finish(), {})
+
+    def test_ast_replay_can_move_a_shared_dependency_to_an_earlier_owner(self) -> None:
+        prior = EditorAstStubs(65536)
+        records: list[EditorAstRecord] = []
+        for i, query in enumerate(("{ old }", "{ shared }", "{ shared other }")):
+            prior.add(i, parse(query))
+            assert prior.last_record is not None
+            records.append(prior.last_record)
+        warm = EditorAstStubs(65536)
+        warm.reuse_from(records)
+        warm.add(0, parse("{ shared }"))
+        warm.add(1, parse("{ now }"))
+        self.assertIsNotNone(warm.replay(2, records[2]))
+        cold = EditorAstStubs(65536)
+        for i, query in enumerate(("{ shared }", "{ now }", "{ shared other }")):
+            cold.add(i, parse(query))
+        self.assertEqual(warm.finish(), cold.finish())
+
+    def test_previous_symbol_must_keep_its_exact_declaration(self) -> None:
+        prior = EditorAstStubs(65536)
+        prior.add(0, parse("{ old }"))
+        record = prior.last_record
+        assert record is not None
+        warm = EditorAstStubs(65536)
+        warm.reuse_from((replace(record, root="different"),))
+        with self.assertRaisesRegex(ValueError, "collision with prior generation"):
+            warm.add(0, parse("{ old }"))
+        self.assertEqual(warm.finish(), {})
+
     def test_ast_replay_checks_each_symbol_and_current_module_ownership(self) -> None:
         for before, after, consumer, reusable in (
             # Only the sibling changed. The field still has the same owner.
             ("{ old common }", "{ now common }", "{ common }", True),
-            # A matching parent symbol hides a different leaf literal.
+            # The former dependency is no longer available.
             ("{ old }", "{ now }", "{ old }", False),
             # A formerly local projection is now supplied by the earlier row.
             ("{ old }", "{ now }", "{ now }", False),
@@ -161,17 +252,18 @@ class LiteralAstTests(unittest.TestCase):
                 second = prior.last_record
                 assert first is not None and second is not None
                 changed = parse(after)
-                limit = len(render_document_ast_types(changed, name="Exact").encode())
+                initial = EditorAstStubs(65536)
+                initial.add(0, changed)
+                limit = len(initial.finish()[0].encode())
                 cold = EditorAstStubs(limit)
                 warm = EditorAstStubs(limit)
-                self.assertEqual(
-                    warm.add(0, changed, previous=first), cold.add(0, changed)
-                )
+                warm.reuse_from((first, second))
+                self.assertEqual(warm.add(0, changed), cold.add(0, changed))
                 hit = warm.replay(1, second)
                 self.assertEqual(hit is not None, reusable)
                 if hit is None:
                     self.assertIsNone(warm.last_record)
-                    hit = warm.add(1, parse(consumer), previous=second)
+                    hit = warm.add(1, parse(consumer))
                 self.assertEqual(hit, cold.add(1, parse(consumer)))
                 self.assertEqual(warm.finish(), cold.finish())
                 if reusable:
@@ -186,11 +278,10 @@ class LiteralAstTests(unittest.TestCase):
         self.assertIsNone(prior.replay(1, record))
         stubs = EditorAstStubs(1)
         self.assertIsNone(stubs.replay(0, record))
-        self.assertEqual(stubs.add(0, document, previous=record), (0, "ExactDocument"))
+        stubs.reuse_from((record,))
+        self.assertEqual(stubs.add(0, document), (0, record.symbol))
         self.assertIsNone(stubs.last_record)
-        self.assertEqual(
-            stubs.finish(), {0: render_document_ast_types(document, name="Exact")}
-        )
+        self.assertEqual(stubs.finish(), prior.finish())
 
     def test_identical_private_node_projections_share_declarations(self) -> None:
         document = parse("{ left { id name } right { id name } }")
@@ -211,13 +302,16 @@ class LiteralAstTests(unittest.TestCase):
         ).ast
         limit = len(render_document_ast_types(fragment.ast, name="Exact").encode())
         stubs = EditorAstStubs(limit)
-        self.assertEqual(stubs.add(0, shared), (0, "D0"))
-        self.assertEqual(stubs.add(1, oversized), (1, "ExactDocument"))
-        self.assertEqual(stubs.add(2, fragment.ast), (2, "D2"))
+        self.assertEqual(stubs.add(0, shared)[0], 0)
+        self.assertEqual(stubs.add(1, oversized)[0], 1)
+        self.assertIsNone(stubs.last_record)
+        self.assertEqual(stubs.add(2, fragment.ast)[0], 2)
         modules = stubs.finish()
-        self.assertEqual(modules[1], render_document_ast_types(oversized, name="Exact"))
+        independent = EditorAstStubs(limit)
+        independent.add(1, oversized)
+        self.assertEqual(modules[1], independent.finish()[1])
         self.assertNotIn("from .d1_ast", modules[2])
-        self.assertIn("_Literal['extra0']", modules[2])
+        self.assertIn("L['extra0']", modules[2])
 
     def test_shared_nodes_keep_distinct_const_and_ordinary_checker_bases(self) -> None:
         document = parse("query Q($v:[Int]=[1]) { field(arg:[1]) }")

@@ -40,6 +40,7 @@ from graphql.language.ast import (
 )
 
 from . import TypedDocument
+from ._editor_symbols import symbol_key
 from .config import ProjectConfig, ScalarMapping
 from .document_validation import EditorValidations, registered_document_validator
 from .fragment_helpers import render_fragment_helpers
@@ -286,6 +287,38 @@ def _identifier(value: str) -> bool:
 
 def _pascal(value: str) -> str:
     return "".join(part[:1].upper() + part[1:] for part in value.split("_") if part)
+
+
+def _editor_owner(
+    document: IndexedDocument,
+    owners: dict[DocumentIdentity, IndexedDocument],
+    occurrences: dict[str, int],
+) -> bytes:
+    call = document.call
+    definition = document.selected_operation or document.primary_fragment
+    assert definition is not None
+    key = json.dumps(
+        (
+            document.schema_identity,
+            call.source_format,
+            call.module.module,
+            call.binding,
+            definition.kind,
+            definition.name,
+            call.operation,
+        )
+    )
+    # Inline calls have no binding. Only indistinguishable calls need an ordinal.
+    if call.binding is None and call.source_format == "python":
+        registry = [
+            (ref.target.module.module, owners[ref.target].call.binding)
+            for ref in call.fragments
+        ]
+        key += json.dumps((call.source, registry))
+        ordinal = occurrences.get(key, 0)
+        occurrences[key] = ordinal + 1
+        key += str(ordinal)
+    return key.encode()
 
 
 def _precision_diagnostics(
@@ -1182,6 +1215,7 @@ def _generate_factory_artifacts(
             ):
                 previous_documents = cached[1].documents
                 previous_renders = cached[2].renders
+                editor_asts.reuse_from(row.ast for row in previous_renders)
 
         def finish(part: _SchemaArtifacts) -> _SchemaArtifacts:
             if (
@@ -1270,7 +1304,10 @@ def _generate_factory_artifacts(
             ) <= editor_stub_bytes < len(shared_text.encode())
             # Importing a child module replaces the same name on its parent package.
             if not introduces_oversize_stub and not any(
-                re.fullmatch(r"d[0-9]+(?:_ast)?", name) for name in exports_list
+                re.fullmatch(r"d[0-9]+(?:_ast)?", name)
+                or editor_asts is not None
+                and re.fullmatch(r"d_[0-9a-f]{18}", name)
+                for name in exports_list
             ):
                 shared_schema = True
                 reserved_exports.update(exports_list)
@@ -1302,11 +1339,13 @@ def _generate_factory_artifacts(
                 for number, document in enumerate(documents)
                 if f"D{number}" in reserved_prefixes
             }
+        editor_names: set[str] = set()
+        inline_occurrences: dict[str, int] = {}
         for number, document in enumerate(documents):
             call = document.call
             error_call = call
             identity = DocumentIdentity(call.module, call.range)
-            # Private type names and AST symbols are positional. The fragment
+            # Local type names and AST packing are positional. The fragment
             # index keeps a definitions tuple only for an intact import closure.
             old = previous_renders[number] if previous_renders else None
             reuse = (
@@ -1333,22 +1372,33 @@ def _generate_factory_artifacts(
                 ):
                     raise ValueError("Indexed selected operation identity differs")
                 if editor_asts is not None and identity not in rejected:
-                    ast_result = editor_asts.add(
-                        number, runtime.ast, previous=ast_record
-                    )
+                    ast_result = editor_asts.add(number, runtime.ast)
             label = _pascal(call.binding) if call.binding else f"Inline{number}"
             if not _identifier(label):
                 raise ValueError("Document binding has no safe generated alias")
-            path = f"{base}/_documents/{context.schema_name}/d{number}"
-            module = f"{generated_package}._documents.{context.schema_name}.d{number}"
-            name = "GraphqlDesk"
-            companion_block = None
-            companion_ordinal = None
-            if (
+            packed = (
                 shared_schema
                 and call.source_format == "python"
                 and call.module.module in companion_sources
-            ):
+            )
+            owner_name = f"d{number}"
+            if editor_asts is not None:
+                data = _editor_owner(document, owners, inline_occurrences)
+                # Windows module paths are case insensitive, Python symbols are not.
+                owner_name = (
+                    "D_" + symbol_key(data)
+                    if packed
+                    else "d_" + hashlib.sha256(data).hexdigest()[:18]
+                )
+                if owner_name in editor_names:
+                    raise ValueError("Editor document identities collide")
+                editor_names.add(owner_name)
+            path = f"{base}/_documents/{context.schema_name}/{owner_name}"
+            module = f"{schema_module}.{owner_name}"
+            name = "GraphqlDesk"
+            companion_block = None
+            companion_ordinal = None
+            if packed:
                 path = f"{base}/sources/{call.module.module.replace('.', '/')}"
                 module = path.replace("/", ".")
                 companion_block = companions.get(path)
@@ -1369,6 +1419,13 @@ def _generate_factory_artifacts(
             while any(name + suffix in context.schema.type_map for suffix in suffixes):
                 name += "Generated"
             primary = document.primary_fragment
+            prefix = owner_name if packed else name
+            while packed and any(
+                prefix + suffix in reserved_exports
+                for suffix in ("Document", "Result", "Identity", "SourceLiteral")
+            ):
+                prefix += "Generated"
+            symbol = prefix + "Document"
             if identity in rejected:
                 diagnostics.append(
                     GraphDiagnostic(
@@ -1413,6 +1470,7 @@ def _generate_factory_artifacts(
                             "    def schema_name(self) -> str | None: ...\n"
                         ),
                     )
+                symbol = name + "Unavailable"
             else:
                 headers: dict[str, None] | None = (
                     {} if companion_block is not None else None
@@ -1627,7 +1685,7 @@ def _generate_factory_artifacts(
                     + superclass_import
                     + (
                         f"from {ast_module} import {ast_name} as {ast_alias}\n"
-                        f"\nclass {name}Document({base_type}):\n"
+                        f"\nclass {symbol}({base_type}):\n"
                         f"    ast: {ast_alias}\n"
                         f"    operation_name: Literal[{operation_name!r}]\n"
                         f"    schema_name: Literal[{context.schema_name!r}]\n"
@@ -1639,6 +1697,12 @@ def _generate_factory_artifacts(
                         "    def _graphql_desk_reader(self) -> "
                         f"{helpers.reader_name}: ...\n"
                     )
+                    if packed:
+                        # The SDK mask registry imports these alongside the document.
+                        stub += (
+                            f"{prefix}Result={name}Result\n"
+                            f"{prefix}Identity={name}Identity\n"
+                        )
                 definition = primary or document.selected_operation
                 if (
                     call.source_format == "graphql"
@@ -1677,7 +1741,7 @@ def _generate_factory_artifacts(
                             "read_" + call.binding,
                         )
                     )
-            declarations[identity] = (module, name, label)
+            declarations[identity] = (module, name, symbol)
             if call.binding is not None:
                 names = public_names.setdefault(call.module.module, set())
                 if label in names:
@@ -1731,13 +1795,11 @@ def _generate_factory_artifacts(
             )
 
         def document_alias(identity: DocumentIdentity) -> str:
-            module, name, _ = declarations[identity]
-            symbol = name + ("Unavailable" if identity in rejected else "Document")
+            module, _, symbol = declarations[identity]
             key = (module, symbol)
             if key not in document_aliases:
-                document_aliases[key] = (
-                    f"__graphql_desk_Document{len(document_aliases)}"
-                )
+                prefix = "__D" if companions else "__graphql_desk_Document"
+                document_aliases[key] = f"{prefix}{len(document_aliases)}"
             return document_aliases[key]
 
         for document in documents:
@@ -1868,22 +1930,25 @@ def _generate_factory_artifacts(
             for identity, parameters in overload_parameters:
                 annotation = f"__graphql_desk_Literal[{owners[identity].call.source!r}]"
                 if owner_aliases is not None:
-                    module, name, _ = declarations[identity]
+                    module, _, declaration_symbol = declarations[identity]
                     owner_path = module.replace(".", "/") + ".pyi"
                     colocated = owner_path.removesuffix(".pyi") in companions
                     symbol = (
-                        name + "SourceLiteral"
+                        declaration_symbol.removesuffix("Document") + "SourceLiteral"
                         if colocated
                         else "GraphqlDeskSourceLiteral"
                     )
-                    while symbol in context.schema.type_map:
+                    while (
+                        symbol in context.schema.type_map or symbol in reserved_exports
+                    ):
                         symbol += "Generated"
                     line = f"{symbol} = {annotation}\n"
                     if colocated:
                         owner_aliases.setdefault(owner_path, []).append(line)
                     else:
                         owner_aliases[owner_path] = [line]
-                    annotation = f"__graphql_desk_Source{len(overloads)}"
+                    prefix = "__S" if companions else "__graphql_desk_Source"
+                    annotation = f"{prefix}{len(overloads)}"
                     imports.append(f"from {module} import {symbol} as {annotation}\n")
                 overloads.append(
                     "    @__graphql_desk_overload\n"
@@ -1963,7 +2028,7 @@ def _generate_factory_artifacts(
         identity = DocumentIdentity(document.call.module, document.call.range)
         definition = document.selected_operation or document.primary_fragment
         assert definition is not None
-        module, name, _ = declarations[identity]
+        module, _, symbol = declarations[identity]
         schema_dependencies, config_dependencies, mapping_dependencies = (
             dependencies[identity]
             if identity not in rejected
@@ -1984,8 +2049,7 @@ def _generate_factory_artifacts(
                 binding=document.call.binding,
                 status="unavailable" if identity in rejected else "precise",
                 declaration_path=module.replace(".", "/") + ".pyi",
-                declaration_symbol=name
-                + ("Unavailable" if identity in rejected else "Document"),
+                declaration_symbol=symbol,
                 source_exports=(),
                 dependencies=tuple(
                     sorted(

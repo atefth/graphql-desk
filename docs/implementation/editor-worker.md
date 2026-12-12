@@ -86,9 +86,23 @@ Shared leaf types use a private name derived from the schema initializer,
 the closed flag and the ordered field names and annotations. This keeps
 an earlier owner's reference from switching types when other queries
 reorder the shared declarations. A name already used by another shape or
-schema export in the same build leaves that declaration local. The 72-bit
-digest does not guarantee uniqueness across generations. Other positional
-imports can still change, and the worker cannot tell when Pylance has
+schema export in the same build leaves that declaration local.
+
+Editor imports follow the schema, source module, binding and selected
+definition. Reordering two assignments keeps each import tied to its own
+document. Inline calls also use the source, fragment registry and occurrence
+among otherwise identical calls. Each packed document has its own import
+name in the shared source module. Saved generation keeps its existing names.
+
+Private editor AST names include a digest of the exact annotation and its
+child names. This applies to packed and oversized documents. Moving a node
+to another module can break an old import, but reusing its position no
+longer gives that import a different literal type. The editor groups imports
+by module and counts the encoded bytes before placing a declaration.
+
+The worker rejects document or AST name collisions in a build. The 72-bit
+digests do not guarantee uniqueness across generations. These checks do
+not make a multi-file update atomic or tell the worker when Pylance has
 finished reading a previous generation.
 
 The worker retains up to 32 MiB of UTF-8 artifact text and up to 24 MiB for

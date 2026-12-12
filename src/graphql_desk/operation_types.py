@@ -1,6 +1,5 @@
 """Render the supported operation subset as static dictionary declarations."""
 
-import base64
 import hashlib
 import json
 import keyword
@@ -40,6 +39,7 @@ from graphql import (
     visit,
 )
 
+from ._editor_symbols import symbol_key
 from .config import ScalarMapping
 from .document_validation import RegisteredDocumentValidator
 from .fragment_refs import fragment_identity_key
@@ -129,9 +129,7 @@ class EditorTypedDicts:
     def _leaf_name(self, shape: _TypedDictShape) -> str:
         # An older owner must not resolve its leaf to a different shape after an edit.
         data = json.dumps(shape, separators=(",", ":")).encode()
-        digest = hashlib.sha256(self._schema_digest + data).digest()[:9]
-        token = base64.urlsafe_b64encode(digest).decode("ascii")
-        return "L" + token.replace("_", "_0").replace("-", "_1")
+        return "L" + symbol_key(self._schema_digest + data)
 
     def _share(
         self,
