@@ -21,6 +21,7 @@ from graphql_desk.fragment_refs import (
 )
 from graphql_desk.fragments import IndexedDocument, SchemaContext, index_fragments
 from graphql_desk.literal_ast import render_literal_ast_types
+from graphql_desk.operation_types import FactoryDefinitions
 from graphql_desk.source_graph import ModuleSnapshot, resolve_project
 
 _T = TypeVar("_T")
@@ -194,6 +195,14 @@ class FragmentRefTests(unittest.TestCase):
         self.assertEqual(before.call, after.call)
         self.assertEqual(before.dependencies, after.dependencies)
         self.assertEqual(before.primary_fragment, after.primary_fragment)
+        definitions = FactoryDefinitions()
+        original = definitions.parse(before.definitions)
+        self.assertIs(original, definitions.parse(before.definitions))
+        self.assertNotEqual(original, definitions.parse(after.definitions))
+        self.assertNotEqual(
+            definitions.fragment_key(before, before.primary_fragment),
+            definitions.fragment_key(after, after.primary_fragment),
+        )
         self.assertNotEqual(
             fragment_identity_key(before, before.primary_fragment),
             fragment_identity_key(after, after.primary_fragment),

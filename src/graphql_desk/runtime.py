@@ -10,14 +10,13 @@ from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar, cast
 
 from graphql import (
     DocumentNode,
+    FieldNode,
     FragmentDefinitionNode,
     FragmentSpreadNode,
-    Node,
+    InlineFragmentNode,
     OperationDefinitionNode,
-    Visitor,
     parse,
     print_ast,
-    visit,
 )
 
 if TYPE_CHECKING:
@@ -80,19 +79,19 @@ def _attach_methods(function: _DocumentConstructor) -> _RootGraphQL:
     return cast(_RootGraphQL, function)
 
 
-class _Spreads(Visitor):
-    def __init__(self) -> None:
-        super().__init__()
-        self.names: set[str] = set()
-
-    def enter_fragment_spread(self, node: FragmentSpreadNode, *_args: object) -> None:
-        self.names.add(node.name.value)
-
-
-def _spreads(node: Node) -> set[str]:
-    visitor = _Spreads()
-    visit(node, visitor)
-    return visitor.names
+def _spreads(node: OperationDefinitionNode | FragmentDefinitionNode) -> set[str]:
+    names: set[str] = set()
+    pending = [node.selection_set]
+    while pending:
+        for selection in pending.pop().selections:
+            if isinstance(selection, FragmentSpreadNode):
+                names.add(selection.name.value)
+            elif (
+                isinstance(selection, (FieldNode, InlineFragmentNode))
+                and selection.selection_set
+            ):
+                pending.append(selection.selection_set)
+    return names
 
 
 def _construct(
@@ -146,6 +145,8 @@ def _construct(
                 )
             name = definition.name.value
             previous = by_name.get(name)
+            if previous is definition:
+                continue
             if previous is not None:
                 if print_ast(previous) != print_ast(definition):
                     raise ValueError(f"Conflicting fragment definitions: {name!r}")
@@ -153,13 +154,19 @@ def _construct(
                 by_name[name] = definition
                 definitions.append(definition)
     ast = DocumentNode(definitions=tuple(definitions), loc=parsed.loc)
-    unknown = _spreads(ast) - by_name.keys()
+    referenced: set[str] = set()
+    for item in operations:
+        referenced.update(_spreads(item))
+    dependencies: dict[str, list[str]] = {}
+    for name, fragment_node in by_name.items():
+        spreads = _spreads(fragment_node)
+        referenced.update(spreads)
+        dependencies[name] = sorted(spreads)
+    unknown = referenced - by_name.keys()
     if unknown:
         raise ValueError(f"Unknown fragment spreads: {', '.join(sorted(unknown))}")
     if by_name:
-        graph = TopologicalSorter(
-            {name: sorted(_spreads(fragment)) for name, fragment in by_name.items()}
-        )
+        graph = TopologicalSorter(dependencies)
         try:
             graph.prepare()
         except CycleError as exc:

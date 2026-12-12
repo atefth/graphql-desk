@@ -7,9 +7,7 @@ import keyword
 import re
 import symtable
 import unicodedata
-from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from functools import lru_cache, partial
 from typing import Any, Literal, cast
 
 import graphql.utilities as graphql_utilities
@@ -30,7 +28,6 @@ from graphql import (
     OperationDefinitionNode,
     Undefined,
     get_named_type,
-    parse,
     print_ast,
 )
 from graphql.language.ast import (
@@ -45,11 +42,16 @@ from . import TypedDocument
 from .config import ProjectConfig, ScalarMapping
 from .document_validation import EditorValidations, registered_document_validator
 from .fragment_helpers import render_fragment_helpers
-from .fragment_refs import fragment_identity_key
-from .fragments import DefinitionKind, FragmentIndex, IndexedDocument, SchemaContext
+from .fragments import (
+    DefinitionKind,
+    FragmentIndex,
+    IndexedDocument,
+    SchemaContext,
+)
 from .literal_ast import EditorAstStubs, render_document_ast_types
 from .operation_types import (
     EditorTypedDicts,
+    FactoryDefinitions,
     render_indexed_fragment_reader_types,
     render_indexed_operation_types,
 )
@@ -964,7 +966,7 @@ def _generate_factory_artifacts(
             )
             if item.status == "external" and item.target == item.symbol
         }
-        generation_dependencies: set[ModuleDependency] = set()
+        mapping_sources: dict[str, tuple[ModuleDependency, ...]] = {}
         schema_text = render_schema_types(context.schema, scalars=scalars, enums=enums)
         symbols = tuple(
             {
@@ -985,7 +987,7 @@ def _generate_factory_artifacts(
                         f"Configured mapping {resolution.symbol!r}: "
                         f"{resolution.message}"
                     )
-                generation_dependencies.update(resolution.dependencies)
+                mapping_sources[resolution.symbol] = resolution.dependencies
         if "graphql" in context.schema.type_map:
             raise ValueError("Schema aliases collide with generated factory exports")
         source_maps = SourceMapBuilder(modules)
@@ -1093,6 +1095,8 @@ def _generate_factory_artifacts(
                 rejected != previous_rejected
                 or representatives != previous_representatives
             )
+        definitions = FactoryDefinitions()
+        dependencies: dict[DocumentIdentity, _OperationDependencies] = {}
         shared_schema = False
         shared_path = f"{base}/_documents/{context.schema_name}/__init__"
         schema_module = f"{generated_package}._documents.{context.schema_name}"
@@ -1228,6 +1232,16 @@ def _generate_factory_artifacts(
                         ),
                     )
             else:
+                dependencies[identity] = _operation_dependencies(
+                    context,
+                    document,
+                    parsed=definitions.parse(document.definitions),
+                    mapping_sources=mapping_sources,
+                    scalars=scalars,
+                    enums=enums,
+                    client_directives=client_directives,
+                    disable_masking=disable_masking,
+                )
                 helpers = None
                 if primary is not None:
                     reader = render_indexed_fragment_reader_types(
@@ -1249,6 +1263,7 @@ def _generate_factory_artifacts(
                         else None,
                         _schema_module=schema_module,
                         _validation=validate_originals,
+                        _definitions=definitions,
                     )
                     helpers = render_fragment_helpers(
                         reader,
@@ -1311,6 +1326,7 @@ def _generate_factory_artifacts(
                         else None,
                         _schema_module=schema_module,
                         _validation=validate_originals,
+                        _definitions=definitions,
                     )
                 fixture_name = name + "ResultFixtureInput"
                 unsafe_helper = render_unsafe_result_helper(
@@ -1324,7 +1340,7 @@ def _generate_factory_artifacts(
                         "Schema aliases collide with fixture helper declarations"
                     )
                 if primary is not None:
-                    key = fragment_identity_key(document, primary)
+                    key = definitions.fragment_key(document, primary)
                     if companion_block is not None:
                         identity_type, ref_type = "__FI", "__Ref"
                         companion_block.headers[
@@ -1545,7 +1561,7 @@ def _generate_factory_artifacts(
                 assert owner.primary_fragment is not None
                 canonical = owners[representatives[reference.target]]
                 assert canonical.primary_fragment is not None
-                key = fragment_identity_key(canonical, canonical.primary_fragment)
+                key = definitions.fragment_key(canonical, canonical.primary_fragment)
                 reference_keys.append(key)
             selected = document.selected_operation
             operation_name = selected.name if selected is not None else None
@@ -1768,37 +1784,16 @@ def _generate_factory_artifacts(
             )
         raise ValueError("Cannot generate schema factory artifacts") from None
     provenance: list[OperationProvenance] = []
-    # Nearby operations share fragment definitions. Keep their provenance parse
-    # cache bounded to this schema build and omit unused source locations.
-    parse_fragment = lru_cache(maxsize=128)(partial(parse, no_location=True))
     for document in documents:
         identity = DocumentIdentity(document.call.module, document.call.range)
         definition = document.selected_operation or document.primary_fragment
         assert definition is not None
         module, name, _ = declarations[identity]
-        schema_dependencies: tuple[SchemaCoordinateDependency, ...] | Literal["unknown"]
-        config_dependencies: tuple[ConfigDependency, ...] | Literal["unknown"]
-        mapping_dependencies: tuple[ModuleDependency, ...] | Literal["unknown"]
-        if identity in rejected:
-            schema_dependencies, config_dependencies, mapping_dependencies = (
-                "unknown",
-                "unknown",
-                (),
-            )
-        else:
-            schema_dependencies, config_dependencies, mapping_dependencies = (
-                _operation_dependencies(
-                    context,
-                    document,
-                    modules=python_modules,
-                    project_id=project_id,
-                    scalars=scalars,
-                    enums=enums,
-                    client_directives=client_directives,
-                    disable_masking=disable_masking,
-                    parse_fragment=parse_fragment,
-                )
-            )
+        schema_dependencies, config_dependencies, mapping_dependencies = (
+            dependencies[identity]
+            if identity not in rejected
+            else ("unknown", "unknown", ())
+        )
         mapping_dependencies_known = mapping_dependencies != "unknown"
         mapping_source_dependencies = (
             () if mapping_dependencies == "unknown" else mapping_dependencies
@@ -1863,36 +1858,31 @@ def _definition_owners(
     return tuple(found)
 
 
+_OperationDependencies = tuple[
+    tuple[SchemaCoordinateDependency, ...] | Literal["unknown"],
+    tuple[ConfigDependency, ...] | Literal["unknown"],
+    tuple[ModuleDependency, ...] | Literal["unknown"],
+]
+
+
 def _operation_dependencies(
     context: SchemaContext,
     document: IndexedDocument,
     *,
-    modules: tuple[ModuleSnapshot, ...],
-    project_id: str,
+    parsed: DocumentNode,
+    mapping_sources: dict[str, tuple[ModuleDependency, ...]],
     scalars: tuple[ScalarMapping, ...],
     enums: tuple[tuple[str, str], ...],
     client_directives: tuple[str, ...],
     disable_masking: bool,
-    parse_fragment: Callable[[str], DocumentNode],
-) -> tuple[
-    tuple[SchemaCoordinateDependency, ...] | Literal["unknown"],
-    tuple[ConfigDependency, ...] | Literal["unknown"],
-    tuple[ModuleDependency, ...] | Literal["unknown"],
-]:
+) -> _OperationDependencies:
     """Describe schema/config inputs actually used by one valid operation.
 
     A partially understood GraphQL graph is deliberately unknown: callers must
     fail closed instead of treating an incomplete dependency set as complete.
     """
     try:
-        nodes = [
-            (
-                parse_fragment(fact.printed)
-                if fact.kind == "fragment"
-                else parse(fact.printed, no_location=True)
-            ).definitions[0]
-            for fact in document.definitions
-        ]
+        nodes = parsed.definitions
         fragments = {
             node.name.value: node
             for node in nodes
@@ -2196,13 +2186,8 @@ def _operation_dependencies(
             for (kind, name), value in sorted(config.items())
         )
         source_dependencies: set[ModuleDependency] = set()
-        if mapping_symbols:
-            for resolution in resolve_type_symbols(
-                tuple(sorted(mapping_symbols)), modules=modules, project_id=project_id
-            ):
-                if resolution.status not in {"resolved", "external"}:
-                    return "unknown", "unknown", "unknown"
-                source_dependencies.update(resolution.dependencies)
+        for symbol in mapping_symbols:
+            source_dependencies.update(mapping_sources[symbol])
         return (
             tuple(
                 SchemaCoordinateDependency(key, value)
