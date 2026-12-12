@@ -654,7 +654,7 @@ function activate(context: ExtensionContext) {
     if (publisher && managed.selectedSetting && (!previous || previous.managedRoot !== managed.root ||
         (!previousOverride && previous.selectedSetting !== managed.selectedSetting))) {
       const selectedDirectory = path.resolve(folderRoot, managed.selectedSetting);
-      const selected = publisher.current(managed).find(item => path.resolve(item.directory) === selectedDirectory);
+      const [selected] = publisher.current(managed, { directory: selectedDirectory });
       if (selected) {
         const packageCounts = new Map();
         for (const group of selected.manifest.operationManifest) {

@@ -355,6 +355,41 @@ test("reselecting an exact snapshot keeps it readable across the next selection"
   assert.equal(fs.existsSync(path.resolve(f.workspace, second)), false);
 });
 
+test("recovery skips unrelated payloads but verifies every matching snapshot", async t => {
+  const f = fixture(t);
+  const input = fingerprint(files("str"));
+  await publish(f, files("str"), "first");
+  const first = path.resolve(f.workspace, f.managed.selectedSetting);
+  await publish(f, files("int"), "second");
+  const second = path.resolve(f.workspace, f.managed.selectedSetting);
+  const reads: string[] = [];
+  t.mock.method(fs, "readFileSync", new Proxy(fs.readFileSync, {
+    apply(target, receiver, args: unknown[]) {
+      if (typeof args[0] === "string" && args[0].startsWith(f.root + path.sep)) reads.push(args[0]);
+      return Reflect.apply(target, receiver, args);
+    },
+  }));
+  const lookup = (source = input, saved = savedSourceFingerprint, manifest = operationManifest()) =>
+    f.publisher.recover(f.managed, files("str"), () => true, source, saved, manifest);
+  const changed = operationManifest();
+  changed[0].operations[0].owner.module.version++;
+  assert.equal(await lookup("0".repeat(64)), false);
+  assert.equal(await lookup(input, "0".repeat(64)), false);
+  assert.equal(await lookup(input, savedSourceFingerprint, changed), false);
+  assert.equal(await f.publisher.recover(f.managed, files("bytes"), () => true, input, savedSourceFingerprint, operationManifest()), false);
+  assert.ok(reads.length > 0 && reads.every(file => path.basename(file) === "complete.json"));
+  reads.length = 0;
+  assert.deepEqual(f.publisher.current(f.managed, { directory: second }).map(item => item.directory), [second]);
+  assert.ok(reads.every(file => file.startsWith(second + path.sep)));
+  reads.length = 0;
+  const artifact = path.join(first, "graphql_desk_generated", "default.pyi");
+  fs.writeFileSync(artifact, "changed by user");
+  assert.equal(await lookup(), false);
+  assert.ok(reads.includes(artifact));
+  assert.equal(path.resolve(f.workspace, f.managed.selectedSetting), second);
+  assert.equal(fs.readFileSync(artifact, "utf8"), "changed by user");
+});
+
 test("identical text with a newer document version cannot reuse old provenance", async t => {
   const f = fixture(t);
   await publish(f, files("str"), "first");
@@ -516,6 +551,8 @@ test("manifest tampering and legacy generations cannot be recovered", async t =>
   const selected = path.resolve(f.workspace, f.managed.selectedSetting);
   const complete = path.join(selected, "complete.json");
   const manifest = JSON.parse(fs.readFileSync(complete, "utf8"));
+  fs.writeFileSync(complete, JSON.stringify({ ...manifest, sequence: manifest.sequence + 1 }));
+  assert.throws(() => generationFiles(f.vscode, f.workspace, selected), /Invalid generation manifest/);
   manifest.operationManifest[0].operations[0].binding = "changed";
   fs.writeFileSync(complete, `${JSON.stringify(manifest, null, 2)}\n`);
   assert.equal(f.publisher.current(f.managed).length, 0);

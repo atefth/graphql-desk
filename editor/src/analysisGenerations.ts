@@ -40,6 +40,7 @@ type ManagedRoot = { readonly ownsSetting: boolean; readonly selectedSetting: st
   selectGeneration(directory: string, isCurrent: () => boolean, verification: ReadGeneration): boolean | PromiseLike<boolean> };
 type ArtifactFile = { relative_path: string; text: string };
 type Packages = Iterable<[string, readonly ArtifactFile[]]>;
+type SnapshotKey = { inputFingerprint: string; savedSourceFingerprint: string; artifactFingerprint: string; operationFingerprint: string };
 type SelectionProof = Pick<ReadGeneration, "directory" | "manifestFingerprint" | "identity" | "manifestIdentity"> & { analysisId: unknown };
 
 // The existing safe-integer guards also narrow untrusted JSON numbers.
@@ -228,7 +229,9 @@ function readOperations(format: number, value: unknown, bytes: Buffer): Operatio
   return validOperationManifestShape(groups) ? groups : null;
 }
 
-function generationFiles(vscode: GenerationHost, workspace: string, directory: string): ReadGeneration {
+function generationFiles(vscode: GenerationHost, workspace: string, directory: string, expectedKey: SnapshotKey | undefined): ReadGeneration | null;
+function generationFiles(vscode: GenerationHost, workspace: string, directory: string): ReadGeneration;
+function generationFiles(vscode: GenerationHost, workspace: string, directory: string, expectedKey?: SnapshotKey): ReadGeneration | null {
   const directoryIdentity = fs.lstatSync(directory);
   if (directoryIdentity.isSymbolicLink() || !directoryIdentity.isDirectory()) throw new Error("Invalid generation directory");
   const manifestPath = path.join(directory, MANIFEST);
@@ -238,12 +241,20 @@ function generationFiles(vscode: GenerationHost, workspace: string, directory: s
   const raw: (Omit<GenerationManifest, "operationManifest"> & { operationManifest: unknown }) | null = JSON.parse(manifestBytes.toString("utf8"));
   if (raw?.owner !== "graphql-desk-analysis-generation" || !isGenerationManifestFormat(raw.format) ||
       raw.id !== path.basename(directory) || !Number.isSafeInteger(raw.sequence) || raw.sequence < 1 ||
+      raw.sequence !== Number(/^g-(\d+)-/.exec(raw.id)?.[1]) ||
       !Array.isArray(raw.files) || raw.files.length > MAX_FILES ||
       typeof raw.inputFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(raw.inputFingerprint) ||
       (raw.savedSourceFingerprint !== undefined && (typeof raw.savedSourceFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(raw.savedSourceFingerprint))) ||
       typeof raw.artifactFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(raw.artifactFingerprint) ||
       !Array.isArray(raw.operationManifest)) throw new Error("Invalid generation manifest");
+  // A mismatch can rule out reuse before walking thousands of files. A match
+  // still needs the complete on-disk verification below.
+  if (expectedKey && (raw.inputFingerprint !== expectedKey.inputFingerprint ||
+      raw.savedSourceFingerprint !== expectedKey.savedSourceFingerprint ||
+      raw.artifactFingerprint !== expectedKey.artifactFingerprint)) return null;
   const storedOperations = operationsBytes(raw.operationManifest);
+  const operationFingerprint = digest(storedOperations);
+  if (expectedKey && operationFingerprint !== expectedKey.operationFingerprint) return null;
   const operationManifest = readOperations(raw.format, raw.operationManifest, storedOperations);
   if (!operationManifest) throw new Error("Invalid generation manifest");
   const manifest: GenerationManifest = { ...raw, operationManifest };
@@ -321,7 +332,7 @@ function generationFiles(vscode: GenerationHost, workspace: string, directory: s
     .sort((left, right) => left.path.localeCompare(right.path)))));
   if (fingerprint !== manifest.artifactFingerprint) throw new Error("Generation fingerprint mismatch");
   // Every expected file was visited once and replaced with its verified bytes and identity.
-  return { directory, manifest, manifestFingerprint: digest(manifestBytes), operationFingerprint: digest(storedOperations),
+  return { directory, manifest, manifestFingerprint: digest(manifestBytes), operationFingerprint,
     files: expected as Map<string, ReadArtifact>, directories, manifestBytes, manifestIdentity: stat, identity: directoryIdentity,
     verify: () => generationFiles(vscode, workspace, directory) };
 }
@@ -351,15 +362,14 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
   if (parentIdentity.isSymbolicLink() || !parentIdentity.isDirectory()) throw new Error("Analysis generations directory is not safe");
   rootAncestors.push([generationsRoot, parentIdentity]);
 
-  function currentGenerations(managed: ManagedRoot) {
+  function currentGenerations(managed: ManagedRoot, filter?: { directory?: string; key?: SnapshotKey }) {
     return fs.readdirSync(generationsRoot).flatMap(name => {
       if (!/^g-[0-9]+-[0-9a-f-]{36}$/.test(name)) return [];
       const directory = path.join(generationsRoot, name);
+      if (filter?.directory !== undefined && directory !== filter.directory) return [];
       try {
-        const stat = fs.lstatSync(directory);
-        if (stat.isSymbolicLink() || !stat.isDirectory()) return [];
-        const generation = generationFiles(vscode, workspace, directory);
-        return managed?.ownsGeneration(directory, generation.manifestFingerprint) ? [generation] : [];
+        const generation = generationFiles(vscode, workspace, directory, filter?.key);
+        return generation && managed?.ownsGeneration(directory, generation.manifestFingerprint) ? [generation] : [];
       } catch { return []; }
     }).sort((left, right) => right.manifest.sequence - left.manifest.sequence);
   }
@@ -633,7 +643,6 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     if (!stored) return false;
     await cleanupStagedGenerations(managed);
     verifyRoot();
-    const existing = currentGenerations(managed);
     const groups = [...packages].filter(([, files]) => files.length).sort(([a], [b]) => a.localeCompare(b));
     if (groups.reduce((count, [, files]) => count + files.length, 0) > MAX_FILES) throw new Error("Too many generation artifacts");
     let totalStoredBytes = 0;
@@ -663,9 +672,9 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     outputFiles.sort((a, b) => a.path.localeCompare(b.path));
     const outputFingerprint = digest(Buffer.from(JSON.stringify(outputFiles)));
     const previous = normalized(path.resolve(workspace, managed.selectedSetting));
-    const matches = existing.filter(item => item.manifest.inputFingerprint === inputFingerprint &&
-      item.manifest.savedSourceFingerprint === savedSourceFingerprint &&
-      item.manifest.artifactFingerprint === outputFingerprint && item.operationFingerprint === stored.fingerprint);
+    verifyRoot();
+    const matches = currentGenerations(managed, { key: { inputFingerprint, savedSourceFingerprint,
+      artifactFingerprint: outputFingerprint, operationFingerprint: stored.fingerprint } });
     const reusable = matches.find(item => normalized(item.directory) === previous) ?? matches[0];
     if (reusable) {
       if (isCurrent() !== true) return false;
@@ -681,7 +690,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       const value = match ? Number(match[1]) : NaN;
       return Number.isSafeInteger(value) ? value : 0;
     });
-    const sequence = Math.max(0, ...existing.map(item => item.manifest.sequence), ...diskSequences) + 1;
+    const sequence = Math.max(0, ...diskSequences) + 1;
     if (!Number.isSafeInteger(sequence)) throw new Error("Analysis generation sequence is exhausted");
     const id = `g-${sequence}-${randomUUID()}`;
     const directory = path.join(generationsRoot, id);
@@ -826,7 +835,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     publish: (...args: Parameters<typeof publishNow>) => serialize(() => publishNow(...args)),
     recover: (managed: ManagedRoot, packages: Packages, isCurrent?: () => boolean, input?: string, saved?: string, operations?: unknown) =>
       serialize(() => publishNow(packages, null, isCurrent, managed, input, saved, operations, true)),
-    current: (managed: ManagedRoot) => currentGenerations(managed),
+    current: currentGenerations,
     verification,
   };
 }
