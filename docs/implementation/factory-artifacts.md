@@ -14,7 +14,7 @@ configured schema. Each schema retains its scalar/enum mappings and masking
 policy; client directives follow the shared project setting. No configuration or
 schema is reloaded.
 
-Private document modules are scoped as `<package>._documents.<schema>.dN` for both
+Saved artifacts use private modules under `<package>._documents.<schema>.dN` for both
 entry points. Multiple documents in one schema can share their input and enum
 declarations through that package's initializer. The generator keeps declarations
 local when a schema type could shadow a document module, when sharing would
@@ -25,6 +25,16 @@ retain their full package paths; conflicting normalized public aliases reject
 rather than silently choosing a schema. Configured output, context, source/index
 identity and package-parent failures reject atomically. Resolver/index/parser
 errors still return no files; semantic validation has the bounded recovery below.
+
+When the projected document and source files exceed the editor file budget,
+the editor can pack declarations into an existing source companion. Eligible
+Python modules have at most two bound documents from one schema, including at
+most one primary fragment. Packing uses short private imports and module-local
+names for nested types when those names cannot collide with schema or export
+names. Consumers should use the public binding aliases. Private type names
+can change between generations. If the combined declarations exceed the byte
+budget, the generator falls back to separate modules. Both the runtime and
+stub files count toward the publication limit.
 
 Original-AST GraphQL validation runs before rendering. A semantically invalid
 indexed document and its fragment dependents receive nominal, abstract

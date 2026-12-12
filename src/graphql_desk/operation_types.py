@@ -52,46 +52,52 @@ _TypedDictShape = tuple[bool, tuple[tuple[str, str], ...]]
 class EditorTypedDicts:
     """Share leaf layouts within the existing private schema module."""
 
-    _read_only = "from typing_extensions import ReadOnly as __graphql_desk_ReadOnly\n"
-
     def __init__(self, schema: str, initializer: str, max_bytes: int) -> None:
         self.module_import = f"from .. import {schema} as _gd_leaves\n"
         self.max_bytes = max_bytes
         self._seen: dict[_TypedDictShape, object] = {}
         self._shared: dict[_TypedDictShape, str] = {}
         self._parts = [initializer]
-        self._added_read_only = False
+        self._read_only_imports: set[str] = set()
         self._initial_bytes = self._bytes = len(initializer.encode())
         self._saved_bytes = 0
 
     def share(
-        self, shape: _TypedDictShape, owner: object, body: str, reference_budget: int
+        self,
+        shape: _TypedDictShape,
+        owner: object,
+        body: str,
+        reference_budget: int,
+        module_alias: str,
+        read_only: str,
     ) -> str | None:
         previous = self._shared.get(shape)
-        if previous is not None:
-            if len(previous) > reference_budget:
-                return None
-            self._saved_bytes += reference_budget - len(previous)
-            return previous
-        if self._seen.setdefault(shape, owner) is owner:
+        if previous is None and self._seen.setdefault(shape, owner) is owner:
             return None
-        name = f"Leaf{len(self._shared)}"
-        reference = f"_gd_leaves.{name}"
+        name = previous or f"Leaf{len(self._shared)}"
+        # A schema can serve packed and classic owners with different imports.
+        reference = f"{module_alias}.{name}"
         if len(reference) > reference_budget:
             return None
+        if previous is not None:
+            self._saved_bytes += reference_budget - len(reference)
+            return reference
         ending = ", closed=True" if shape[0] else ""
         text = f"\n{name} = TypedDict({name!r}, {{\n{body}\n}}{ending})\n"
-        add_read_only = not self._added_read_only and "__graphql_desk_ReadOnly[" in body
-        size = len(text.encode()) + (len(self._read_only) if add_read_only else 0)
+        add_read_only = (
+            read_only not in self._read_only_imports and f"{read_only}[" in body
+        )
+        header = f"from typing_extensions import ReadOnly as {read_only}\n"
+        size = len(text.encode()) + (len(header) if add_read_only else 0)
         if self._bytes + size > self.max_bytes:
             return None
         if add_read_only:
-            self._parts.append(self._read_only)
-            self._added_read_only = True
+            self._parts.append(header)
+            self._read_only_imports.add(read_only)
         self._parts.append(text)
         self._bytes += size
         self._saved_bytes += reference_budget - len(reference)
-        self._shared[shape] = reference
+        self._shared[shape] = name
         return reference
 
     def initializer(self) -> str:
@@ -163,13 +169,12 @@ class _SupportedSyntax(Visitor):
 
 
 def _output_type(
-    type_: TypeNode, leaf: str, *, nullable: bool = True, readonly: bool = False
+    type_: TypeNode, leaf: str, *, nullable: bool = True, container: str = "list"
 ) -> str:
     if isinstance(type_, NonNullTypeNode):
-        return _output_type(type_.type, leaf, nullable=False, readonly=readonly)
+        return _output_type(type_.type, leaf, nullable=False, container=container)
     if isinstance(type_, ListTypeNode):
-        container = "__graphql_desk_Sequence" if readonly else "list"
-        result = f"{container}[{_output_type(type_.type, leaf, readonly=readonly)}]"
+        result = f"{container}[{_output_type(type_.type, leaf, container=container)}]"
     elif isinstance(type_, NamedTypeNode):
         result = leaf
     else:
@@ -203,6 +208,7 @@ def _render_operation_types(
     _share_result_shapes: bool = False,
     _editor_types: EditorTypedDicts | None = None,
     _companion_headers: dict[str, None] | None = None,
+    _companion_ordinal: int | None = None,
     _schema_module: str | None = None,
     _validated: bool = False,
 ) -> str:
@@ -227,6 +233,24 @@ def _render_operation_types(
         assert _schema_module is not None and _shared_schema
         _companion_headers[f"from {_schema_module} import *\n"] = None
         output = ""
+
+    packed = _companion_headers is not None
+    private = (
+        f"D{_companion_ordinal}_" if packed and _companion_ordinal is not None else name
+    )
+    read_only = "__R" if packed else "__graphql_desk_ReadOnly"
+    sequence = "__S" if packed else "__graphql_desk_Sequence"
+    callback = "__C" if packed else "__graphql_desk_Callable"
+    mapping = "__M" if packed else "__graphql_desk_Mapping"
+    never = "__N" if packed else "__graphql_desk_Never"
+    leaves = "__l" if packed else "_gd_leaves"
+    assign = "=" if packed else " = "
+    union = "|" if packed else " | "
+    stub_body = ":..." if packed else ": ..."
+    root_result = f"{name}Result"
+
+    def fixture_type(symbol: str) -> str:
+        return symbol + ("F" if packed and symbol != root_result else "FixtureInput")
 
     def prelude(text: str) -> None:
         nonlocal output
@@ -265,8 +289,8 @@ def _render_operation_types(
     if fragment_keys:
         for index, fragment_name in enumerate(sorted(fragment_keys)):
             alias = (
-                f"__graphql_desk_{name}_fragment_identity_{index}"
-                if _companion_headers is not None
+                f"__i{private}{index}"
+                if packed
                 else f"__graphql_desk_fragment_identity_{index}"
             )
             identities[fragment_name] = alias
@@ -313,16 +337,22 @@ def _render_operation_types(
             raise ValueError(f"Colliding generated declaration name: {class_name!r}")
         reserved.add(class_name)
         ending = ", closed=True" if closed else ""
-        body = "\n".join(f"    {key!r}: {annotation}," for key, annotation in fields)
-        declaration = (
-            f"{class_name} = TypedDict({class_name!r}, {{\n{body}\n}}{ending})"
-        )
+        if packed:
+            body = ",".join(f"{key!r}:{annotation}" for key, annotation in fields)
+            declaration = f"{class_name}=TypedDict({class_name!r},{{{body}}}{ending})"
+        else:
+            body = "\n".join(
+                f"    {key!r}: {annotation}," for key, annotation in fields
+            )
+            declaration = (
+                f"{class_name} = TypedDict({class_name!r}, {{\n{body}\n}}{ending})"
+            )
         if _share_result_shapes:
             shape = (closed, tuple(fields))
             first = shapes.setdefault(shape, class_name)
             if first != class_name:
                 # An empty subclass keeps a distinct named result or union member.
-                subclass = f"class {class_name}({first}{ending}): ..."
+                subclass = f"class {class_name}({first}{ending}){stub_body}"
                 if len(subclass.encode()) < len(declaration.encode()):
                     declaration = subclass
             elif (
@@ -330,12 +360,12 @@ def _render_operation_types(
                 and share_leaf
                 and fields
                 # Readonly list forward references also need Sequence in the owner.
-                and "__graphql_desk_Sequence[" not in body
+                and f"{sequence}[" not in body
             ):
                 start = f"class {class_name}("
-                end = f"{ending}): ..."
+                end = f"{ending}){stub_body}"
                 module_import = (
-                    f"import {_schema_module} as _gd_leaves\n"
+                    f"import {_schema_module} as {leaves}\n"
                     if _companion_headers is not None
                     else _editor_types.module_import
                 )
@@ -346,7 +376,9 @@ def _render_operation_types(
                     - len(end)
                     - import_bytes
                 )
-                shared = _editor_types.share(shape, owner, body, reference_budget)
+                shared = _editor_types.share(
+                    shape, owner, body, reference_budget, leaves, read_only
+                )
                 if shared is not None:
                     imports_pool = True
                     declaration = start + shared + end
@@ -371,6 +403,7 @@ def _render_operation_types(
     declare(f"{name}Variables", variables)
 
     variant_index = 0
+    child_index = 0
     needs_never = False
     needs_reader_sequence = False
     needs_reader_readonly = False
@@ -573,7 +606,7 @@ def _render_operation_types(
         closed: bool = False,
         authored_nodes: list[tuple[GraphQLCompositeType, SelectionNode]] | None = None,
     ) -> None:
-        nonlocal variant_index, needs_never, conditional_alternatives
+        nonlocal variant_index, child_index, needs_never, conditional_alternatives
         nonlocal needs_reader_sequence, needs_reader_readonly
         nonlocal needs_fixture_mapping
         abstract = any(not isinstance(parent, GraphQLObjectType) for parent in parents)
@@ -630,8 +663,8 @@ def _render_operation_types(
                 branch = class_name
                 if abstract or correlated:
                     branch = (
-                        f"{name}V{variant_index}"
-                        if _companion_headers is not None
+                        f"{private}{variant_index}"
+                        if packed
                         else f"__graphql_desk_variant_{variant_index}"
                     )
                     variant_index += 1
@@ -655,12 +688,11 @@ def _render_operation_types(
                 share_leaf = not capabilities
                 if capabilities:
                     used_identities.update(capabilities)
-                    identity = " | ".join(sorted(capabilities))
+                    identity = union.join(sorted(capabilities))
                     fields.append(
                         (
                             "_graphql_desk_φ",
-                            "__graphql_desk_ReadOnly["
-                            f"__graphql_desk_Callable[[{identity}], None]]",
+                            f"{read_only}[{callback}[[{identity}], None]]",
                         )
                     )
                 input_fields.extend(fields)
@@ -677,16 +709,14 @@ def _render_operation_types(
                     input_fields.append(
                         (
                             "__typename",
-                            f"NotRequired[__graphql_desk_ReadOnly[{literal!r}]]",
+                            f"NotRequired[{read_only}[{literal!r}]]",
                         )
                     )
-                    narrow_fields.append(
-                        ("__typename", f"__graphql_desk_ReadOnly[{literal!r}]")
-                    )
+                    narrow_fields.append(("__typename", f"{read_only}[{literal!r}]"))
                     typename = concrete.name
                     if fixture_input:
                         fixture_fields.append(
-                            ("__typename", "NotRequired[__graphql_desk_ReadOnly[str]]")
+                            ("__typename", f"NotRequired[{read_only}[str]]")
                         )
                 for key, group in sorted(groups.items()):
                     scope, node, _ = group[0]
@@ -703,11 +733,7 @@ def _render_operation_types(
                     required = required or not optional
 
                     def annotation(value: str, *, readonly: bool = False) -> str:
-                        result = (
-                            f"__graphql_desk_ReadOnly[{value!r}]"
-                            if readonly
-                            else repr(value)
-                        )
+                        result = f"{read_only}[{value!r}]" if readonly else repr(value)
                         return f"NotRequired[{result}]" if optional else result
 
                     if node.name.value == "__typename":
@@ -718,7 +744,7 @@ def _render_operation_types(
                         narrow_fields.append(
                             (
                                 key,
-                                f"__graphql_desk_ReadOnly[{literal!r}]"
+                                f"{read_only}[{literal!r}]"
                                 if key == "__typename"
                                 else annotation(literal, readonly=True),
                             )
@@ -740,7 +766,11 @@ def _render_operation_types(
                         (GraphQLObjectType, GraphQLInterfaceType, GraphQLUnionType),
                     ):
                         share_leaf = False
-                        child_name = f"{branch}_{key}"
+                        if packed:
+                            child_name = f"{private}C{child_index}"
+                            child_index += 1
+                        else:
+                            child_name = f"{branch}_{key}"
                         child_parents, children = child_selections(group)
                         authored_children = None
                         if key in authored_groups:
@@ -756,7 +786,7 @@ def _render_operation_types(
                         )
                         leaf = child_name
                         input_leaf = child_name + "Input"
-                        fixture_leaf = child_name + "FixtureInput"
+                        fixture_leaf = fixture_type(child_name)
                     elif isinstance(named, (GraphQLScalarType, GraphQLEnumType)):
                         if named.name.startswith("__"):
                             share_leaf = False
@@ -782,7 +812,7 @@ def _render_operation_types(
                     if isinstance(outer, ListTypeNode):
                         needs_reader_sequence = True
                     input_value = _output_type(
-                        outer, input_leaf, nullable=nullable, readonly=True
+                        outer, input_leaf, nullable=nullable, container=sequence
                     )
                     input_field = (key, annotation(input_value, readonly=True))
                     input_fields.append(input_field)
@@ -796,7 +826,7 @@ def _render_operation_types(
                                         outer,
                                         fixture_leaf,
                                         nullable=nullable,
-                                        readonly=True,
+                                        container=sequence,
                                     ),
                                     readonly=True,
                                 ),
@@ -821,7 +851,7 @@ def _render_operation_types(
                         if not typename_required:
                             narrow_name = input_name + "Narrow"
                             declare(narrow_name, narrow_fields, share_leaf=share_leaf)
-                    if class_name == f"{name}Result":
+                    if class_name == root_result:
                         reader_branches.append(
                             FragmentReaderBranch(
                                 input_name,
@@ -832,12 +862,7 @@ def _render_operation_types(
                             )
                         )
                 if fixture_input:
-                    # Only private packed variants get a short fixture suffix.
-                    fixture_name = branch + (
-                        "F"
-                        if _companion_headers is not None and branch != class_name
-                        else "FixtureInput"
-                    )
+                    fixture_name = fixture_type(branch)
                     fixture_inputs.append(fixture_name)
                     if fixture_fields:
                         # Masked-owned values are intentionally unchecked; direct
@@ -870,7 +895,7 @@ def _render_operation_types(
                                 )
                         checked = {key for key, _ in fixture_fields}
                         fixture_fields.extend(
-                            (key, "NotRequired[__graphql_desk_ReadOnly[object]]")
+                            (key, f"NotRequired[{read_only}[object]]")
                             for key in sorted(ignored - checked)
                         )
                         needs_reader_readonly = True
@@ -884,7 +909,7 @@ def _render_operation_types(
                         reserved.add(fixture_name)
                         needs_fixture_mapping = True
                         declarations.append(
-                            f"{fixture_name} = __graphql_desk_Mapping[str, object]"
+                            f"{fixture_name}{assign}{mapping}[str, object]"
                         )
         if branches != [class_name]:
             if class_name in reserved:
@@ -894,9 +919,7 @@ def _render_operation_types(
             reserved.add(class_name)
             if not branches:
                 needs_never = True
-            declarations.append(
-                f"{class_name} = " + (" | ".join(branches) or "__graphql_desk_Never")
-            )
+            declarations.append(class_name + assign + (union.join(branches) or never))
         if reader_branches is not None and reader_inputs != [class_name + "Input"]:
             input_alias = class_name + "Input"
             if input_alias in reserved:
@@ -905,21 +928,17 @@ def _render_operation_types(
                 )
             reserved.add(input_alias)
             declarations.append(
-                input_alias
-                + " = "
-                + (" | ".join(reader_inputs) or "__graphql_desk_Never")
+                input_alias + assign + (union.join(reader_inputs) or never)
             )
-        if fixture_input and fixture_inputs != [class_name + "FixtureInput"]:
-            fixture_alias = class_name + "FixtureInput"
+        if fixture_input and fixture_inputs != [fixture_type(class_name)]:
+            fixture_alias = fixture_type(class_name)
             if fixture_alias in reserved:
                 raise ValueError(
                     f"Colliding generated declaration name: {fixture_alias!r}"
                 )
             reserved.add(fixture_alias)
             declarations.append(
-                fixture_alias
-                + " = "
-                + (" | ".join(fixture_inputs) or "__graphql_desk_Never")
+                fixture_alias + assign + (union.join(fixture_inputs) or never)
             )
 
     root: GraphQLCompositeType
@@ -940,7 +959,7 @@ def _render_operation_types(
     selection(
         [root],
         [(root, node) for node in root_nodes],
-        f"{name}Result",
+        root_result,
     )
     # Standalone renderers expose every payload. Packed editor companions use
     # each fragment's declaration from its owning source.
@@ -958,51 +977,38 @@ def _render_operation_types(
                 f"{name}Fragment_{fragment_name}",
             )
     # Packed companions need only the identities used in their own declarations.
-    if fragment_keys and (_companion_headers is None or used_identities):
+    if fragment_keys and (not packed or used_identities):
+        fragment_identity = "__FI" if packed else "__graphql_desk_FragmentIdentity"
         prelude(
             "from graphql_desk.fragment_refs import "
-            "FragmentIdentity as __graphql_desk_FragmentIdentity\n"
+            f"FragmentIdentity as {fragment_identity}\n"
         )
         for fragment_name, alias in identities.items():
-            if _companion_headers is None or alias in used_identities:
+            if not packed or alias in used_identities:
                 key = fragment_keys[fragment_name]
-                output += (
-                    f"{alias} = __graphql_desk_FragmentIdentity[Literal[{key!r}]]\n"
-                )
+                output += f"{alias} = {fragment_identity}[Literal[{key!r}]]\n"
     if reader_branches is not None or fixture_input:
         if needs_reader_sequence:
-            prelude(
-                "\nfrom collections.abc import Sequence as __graphql_desk_Sequence\n"
-            )
+            prelude(f"\nfrom collections.abc import Sequence as {sequence}\n")
         if needs_reader_readonly and (
-            not imports_pool
-            or any("__graphql_desk_ReadOnly[" in line for line in declarations)
+            not imports_pool or any(f"{read_only}[" in line for line in declarations)
         ):
-            prelude(
-                "from typing_extensions import ReadOnly as __graphql_desk_ReadOnly\n"
-            )
+            prelude(f"from typing_extensions import ReadOnly as {read_only}\n")
     if needs_fixture_mapping:
-        prelude("from collections.abc import Mapping as __graphql_desk_Mapping\n")
+        prelude(f"from collections.abc import Mapping as {mapping}\n")
     if used_identities:
-        if _companion_headers is not None:
-            prelude("from collections.abc import Callable as __graphql_desk_Callable\n")
-            prelude(
-                "from typing_extensions import ReadOnly as __graphql_desk_ReadOnly\n"
-            )
-        else:
-            prelude(
-                "\nfrom collections.abc import Callable as __graphql_desk_Callable\n"
-                "from typing_extensions import ReadOnly as __graphql_desk_ReadOnly\n"
-            )
+        prelude(f"\nfrom collections.abc import Callable as {callback}\n")
+        prelude(f"from typing_extensions import ReadOnly as {read_only}\n")
     if needs_never:
-        prelude("\nfrom typing_extensions import Never as __graphql_desk_Never\n")
+        prelude(f"\nfrom typing_extensions import Never as {never}\n")
     if imports_pool and _editor_types is not None:
         prelude(
-            f"import {_schema_module} as _gd_leaves\n"
+            f"import {_schema_module} as {leaves}\n"
             if _companion_headers is not None
             else _editor_types.module_import
         )
-    return output + "\n" + "\n\n".join(declarations) + "\n"
+    separator = "\n" if packed else "\n\n"
+    return output + "\n" + separator.join(declarations) + "\n"
 
 
 def render_operation_types(
@@ -1076,6 +1082,7 @@ def render_indexed_operation_types(
     _share_result_shapes: bool = False,
     _editor_types: EditorTypedDicts | None = None,
     _companion_headers: dict[str, None] | None = None,
+    _companion_ordinal: int | None = None,
     _schema_module: str | None = None,
     unmasked_fragments: frozenset[str] = frozenset(),
     _validation: RegisteredDocumentValidator | None = None,
@@ -1117,6 +1124,7 @@ def render_indexed_operation_types(
         _share_result_shapes=_share_result_shapes,
         _editor_types=_editor_types,
         _companion_headers=_companion_headers,
+        _companion_ordinal=_companion_ordinal,
         _schema_module=_schema_module,
         _validated=_validation is not None
         and _validation.covers(context, document, client_directives),
@@ -1181,6 +1189,7 @@ def render_indexed_fragment_reader_types(
     _share_result_shapes: bool = False,
     _editor_types: EditorTypedDicts | None = None,
     _companion_headers: dict[str, None] | None = None,
+    _companion_ordinal: int | None = None,
     _schema_module: str | None = None,
     _validation: RegisteredDocumentValidator | None = None,
 ) -> FragmentReaderTypes:
@@ -1215,6 +1224,7 @@ def render_indexed_fragment_reader_types(
         _share_result_shapes=_share_result_shapes,
         _editor_types=_editor_types,
         _companion_headers=_companion_headers,
+        _companion_ordinal=_companion_ordinal,
         _schema_module=_schema_module,
         _validated=_validation is not None
         and _validation.covers(context, document, client_directives),
