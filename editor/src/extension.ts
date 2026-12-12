@@ -885,14 +885,6 @@ function activate(context: ExtensionContext) {
           publisher = createAnalysisGenerations(vscode, folderRoot, managed.root, controller.noteOwnedGenerationRemoval);
           generations.set(key, publisher);
         }
-        changedArtifacts = await publisher.recover(managed, isCurrent,
-          result.input_fingerprint, result.saved_source_fingerprint, operationManifest);
-        if (!isCurrent()) {
-          if (!disposed && ticket === generation && !result.isCurrent()) retryStaleAnalysis(ticket, token, recoveryAttempt, "analysis-snapshot-stale-after-recovery");
-          else traceSkip("analysis-snapshot-stale-after-recovery");
-          return;
-        }
-        if (disposing || disposed) return;
         const published = await publisher.publish(groups, result.id, isCurrent, managed,
           result.input_fingerprint, result.saved_source_fingerprint, operationManifest);
         output.appendLine(`GraphQL Desk trace: publish changed=${published} selected=${managed.selectedSetting} files=${[...groups.values()].reduce((sum, files) => sum + files.length, 0)} operations=${operationManifest.reduce((sum, item) => sum + item.operations.length, 0)}`);
@@ -902,7 +894,6 @@ function activate(context: ExtensionContext) {
           else traceSkip("analysis-snapshot-stale-after-publish");
           return;
         }
-        changedArtifacts = published || changedArtifacts;
       } else {
         if (disposing || disposed) return;
         const published = latestArtifacts.get(folderRoot);
