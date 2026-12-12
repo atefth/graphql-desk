@@ -7,7 +7,7 @@ import fs = require("node:fs/promises");
 import artifactModule = require("../src/ownedAnalysisArtifacts");
 import type generationTypes = require("../src/analysisGenerations");
 import type workerTypes = require("../src/analysisWorker");
-import { type HostResult, hoverText, requiredEnv } from "./recoveryHost.cjs";
+import { type HostResult, consumerStub, consumerStubPath, hoverText, requiredEnv } from "./recoveryHost.cjs";
 
 type ArtifactWorker = ReturnType<typeof workerTypes.createAnalysisWorker>;
 type Publisher = ReturnType<typeof generationTypes.createAnalysisGenerations>;
@@ -182,7 +182,6 @@ export async function run() {
         .get("analysis.stubPath", path.relative(workspace, requiredEnv("GRAPHQL_DESK_STUB_ROOT"))));
     };
     stubRoot = selectedStubRoot();
-    const documentStubPath = () => path.join(selectedStubRoot(), "graphql_desk_generated", "_documents", "default", "d0.pyi");
     await extension.activate();
     mark("extension.activation.returned", { active: extension.isActive });
     const hover = (line: number, character: number) => hoverText(consumerUri, new vscode.Position(line, character));
@@ -295,8 +294,8 @@ export async function run() {
     assert.equal(await vscode.workspace.applyEdit(invalidEdit), true);
     results.lifecycle.invalidOperationIsolation = await until(async () => {
       const root = selectedStubRoot();
-      const affected = await fs.readFile(path.join(root, "graphql_desk_generated", "_documents", "default", "d0.pyi"), "utf8").catch(() => "");
-      const unaffected = await fs.readFile(path.join(root, "graphql_desk_generated", "_documents", "default", "d1.pyi"), "utf8").catch(() => "");
+      const affected = await consumerStub(root);
+      const unaffected = await consumerStub(root, "Other");
       const diagnostic = diagnostics().some(item => /Cannot query field.*missing/.test(item.message));
       const affectedHover = await hoverAt(selectedPosition);
       const unaffectedHover = await hoverAt(otherIdPosition);
@@ -314,7 +313,7 @@ export async function run() {
     assert.equal(await vscode.workspace.applyEdit(repair), true);
     results.lifecycle.invalidOperationRepair = await until(async () => {
       const root = selectedStubRoot();
-      const affected = await fs.readFile(path.join(root, "graphql_desk_generated", "_documents", "default", "d0.pyi"), "utf8").catch(() => "");
+      const affected = await consumerStub(root);
       const affectedHover = await hoverAt(selectedPosition);
       const unaffectedHover = await hoverAt(otherIdPosition);
       const invalidDiagnostic = diagnostics().some(item => /Cannot query field.*missing/.test(item.message));
@@ -326,10 +325,12 @@ export async function run() {
     }, "repair restores affected typing and removes its validation diagnostic", 45000);
     assert.ok(results.lifecycle.invalidOperationRepair, JSON.stringify(results.lifecycle.repairedOperationProbe));
     results.lifecycle.unaffectedOperationPreserved = true;
-    const documentStubBefore = await fs.readFile(documentStubPath(), "utf8");
     const pinned = generationModule.generationFiles(vscode, workspace, selectedStubRoot());
     assert.ok(pinned);
-    const pinnedDocument = await vscode.workspace.openTextDocument(vscode.Uri.file(documentStubPath()));
+    const pinnedFile = consumerStubPath(pinned.directory, pinned.manifest);
+    assert.ok(pinnedFile);
+    const documentStubBefore = await fs.readFile(pinnedFile, "utf8");
+    const pinnedDocument = await vscode.workspace.openTextDocument(vscode.Uri.file(pinnedFile));
     await vscode.window.showTextDocument(pinnedDocument, { viewColumn: vscode.ViewColumn.Two, preview: false, preserveFocus: true });
     assert.equal(pinnedDocument.isDirty, false);
     const pinnedVersion = pinnedDocument.version;
@@ -364,7 +365,7 @@ export async function run() {
     sourceEdit.replace(consumer.uri, new vscode.Range(consumer.positionAt(0), consumer.positionAt(consumer.getText().length)), changedSource);
     assert.equal(await vscode.workspace.applyEdit(sourceEdit), true);
     results.lifecycle.unsavedArtifactRefresh = await until(async () => {
-      const stub = await fs.readFile(documentStubPath(), "utf8").catch(() => "");
+      const stub = await consumerStub(selectedStubRoot());
       return /'count': 'Int'/.test(stub) && !/'selected': 'String'/.test(stub);
     }, "unsaved embedded GraphQL edit republishes the changed result shape");
     results.pylance.unsavedOperationRefresh = results.lifecycle.unsavedArtifactRefresh && await until(async () => /Int/.test(await hover(8, 2)) && !/String/.test(await hover(8, 2)), "Pylance hover updates after the unsaved operation edit");
@@ -372,7 +373,7 @@ export async function run() {
       buffer: consumer.getText(),
       disk: await fs.readFile(consumerUri.fsPath, "utf8"),
       hover: await hover(8, 2),
-      documentStub: await fs.readFile(documentStubPath(), "utf8").catch(() => null),
+      documentStub: await consumerStub(selectedStubRoot()) || null,
     };
     assert.ok(results.pylance.unsavedOperationRefresh);
     const observedGenerations: { edited?: string | null; restored?: string | null } = {};
@@ -381,7 +382,8 @@ export async function run() {
     results.lifecycle.unsavedPythonBufferPreserved = consumer.isDirty && await fs.readFile(consumerUri.fsPath, "utf8").then(text => text === consumerOnDisk);
     assert.ok(results.lifecycle.unsavedPythonBufferPreserved, "The GraphQL edit must remain unsaved and leave the Python file unchanged on disk");
     stubRoot = selectedStubRoot();
-    const documentStubAfter = await fs.readFile(documentStubPath(), "utf8");
+    const documentStubAfter = await consumerStub(stubRoot);
+    assert.ok(documentStubAfter);
     results.lifecycle.unsavedEditAfter = {
       bufferVersion: consumer.version,
       dirty: consumer.isDirty,
@@ -632,7 +634,7 @@ export async function run() {
         selected: path.basename(selected),
         mirror: vscode.workspace.getConfiguration("python", consumerUri).get("analysis.stubPath"),
         hover: restoredHover,
-        selectedFields: (await fs.readFile(documentStubPath(), "utf8").catch(() => ""))
+        selectedFields: (await consumerStub(selected))
           .split("\n").filter(line => line.includes("'selected':")).slice(0, 2),
         operationStatuses: manifest?.operationManifest?.flatMap(group => group.operations
           .map(operation => [operation.binding, operation.status])).slice(0, 8),
@@ -655,12 +657,12 @@ export async function run() {
     assert.equal(await vscode.workspace.applyEdit(schemaEdit), true);
     assert.equal(await schemaDocument.save(), true);
     results.pylance.nullableRefresh = await until(async () => {
-      const stub = await fs.readFile(path.join(selectedStubRoot(), "graphql_desk_generated", "_documents", "default", "d0.pyi"), "utf8").catch(() => "");
+      const stub = await consumerStub(selectedStubRoot());
       return stub.includes("'selected': 'String | None'") && (await hover(8, 2)).includes("None") && diagnostics().some(item => item.range.start.line === 10);
     }, "nullable output and Pylance refresh from GraphQL edit");
     stubRoot = selectedStubRoot();
     if (!results.pylance.nullableRefresh) results.lifecycle.nullableProbe = {
-      stubHasNullableType: (await fs.readFile(path.join(selectedStubRoot(), "graphql_desk_generated", "_documents", "default", "d0.pyi"), "utf8").catch(() => "")).includes("'selected': 'String | None'"),
+      stubHasNullableType: (await consumerStub(selectedStubRoot())).includes("'selected': 'String | None'"),
       hover: await hover(8, 2),
       diagnostics: diagnostics().map(item => ({ line: item.range.start.line, message: item.message })),
       stubPath: vscode.workspace.getConfiguration("python", consumerUri).get("analysis.stubPath"),

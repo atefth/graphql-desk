@@ -40,7 +40,24 @@ from graphql_desk.source_graph import (
     resolve_project,
     resolve_type_symbols,
 )
+from graphql_desk.testing_helpers import render_testing_helper_artifacts
 from graphql_desk.validation import validate_document
+
+
+def _owner_metadata(root: Path, artifacts: FactoryArtifacts, script: str) -> str:
+    # Compare class metadata by logical owner across saved and editor layouts.
+    modules = [
+        row.declaration_path.removesuffix(".pyi").replace("/", ".")
+        for row in artifacts.provenance
+        if row.declaration_path is not None
+    ]
+    imports = "".join(f"import {name} as d{i}\n" for i, name in enumerate(modules))
+    result = subprocess.check_output(
+        [sys.executable, "-B", "-c", imports + script], cwd=root, text=True
+    )
+    for i, name in enumerate(modules):
+        result = result.replace(name, f"generated._documents.alpha.d{i}")
+    return result
 
 
 class FactoryGenerationTests(unittest.TestCase):
@@ -88,7 +105,7 @@ class FactoryGenerationTests(unittest.TestCase):
         )
         self.assertEqual(actual.diagnostics, ())
         paths = {item.declaration_path for item in actual.provenance}
-        self.assertIn("generated/_documents/alpha/d0.pyi", paths)
+        self.assertTrue(any(p and "/_documents/alpha/d_" in p for p in paths))
         self.assertIn("generated/sources/zlast.pyi", paths)
         check = """from typing import Literal, get_args, get_type_hints
 from typing_extensions import assert_type
@@ -190,6 +207,82 @@ assert get_type_hints(item)["__R"] == Literal["GOLD"]
             self.write(root, actual, modules)
             self.check(root)
 
+    def test_editor_imports_follow_bindings_across_reordering(self) -> None:
+        config, _, _, _ = self.multi_schema()
+        config = replace(config, schemas=(replace(config.schemas[0], scalars=()),))
+        context = SchemaContext(
+            "alpha", build_schema("type Query { a: Int! b: String! }"), "v1"
+        )
+
+        def generate(order: str, limit: int, field: str = "a") -> FactoryArtifacts:
+            def module(name: str, keys: str) -> ModuleSnapshot:
+                # Force the factory's compact source-literal import path.
+                source = "from generated.alpha import graphql\n"
+                for key in keys:
+                    selected = "b" if key == "b" else field
+                    query = f"query {key} {{ {selected} }} # " + "x" * 8500
+                    binding = "" if key == "i" else f"{key} = "
+                    source += f"{binding}graphql({query!r})\n"
+                return ModuleSnapshot("p", name, f"file:///{name}.py", 1, source)
+
+            modules = (module("queries", order), module("sibling", "z"))
+            index = index_fragments(
+                resolve_project(
+                    modules, bindings=(project_bindings(config, project_id="p"),)
+                ),
+                schemas={("p", "alpha"): context},
+            )
+            return generate_project_factory_artifacts(
+                config,
+                (context,),
+                index,
+                modules=modules,
+                project_id="p",
+                editor_stub_bytes=24000,
+                editor_ast_module_bytes=1024**2,
+                _editor_companion_file_limit=limit,
+            )
+
+        for limit in (4096, 1):
+            with self.subTest(limit=limit):
+                initial = generate("ab", limit)
+                self.assertEqual(initial.diagnostics, ())
+                self.assertEqual(len(initial.provenance), 3)
+                for field in ("a", "b"):
+                    edited = generate("ba", limit, field)
+                    self.assertEqual(edited.diagnostics, ())
+                    files = {f.relative_path: f.text for f in edited.files}
+                    factory = files["generated/alpha.pyi"]
+                    for row in initial.provenance:
+                        path, symbol = row.declaration_path, row.declaration_symbol
+                        assert path and symbol
+                        owner = path.removesuffix(".pyi").replace("/", ".")
+                        literal = symbol.removesuffix("Document") + "SourceLiteral"
+                        self.assertIn(f"from {owner} import {symbol} as ", factory)
+                        self.assertIn(f"from {owner} import {literal} as ", factory)
+                        self.assertIn(f"class {symbol}(", files[path])
+                        selected = "b" if row.binding == "b" else field
+                        self.assertIn(
+                            f"{literal} = __graphql_desk_Literal['query "
+                            f"{row.binding} {{ {selected} }} # ",
+                            files[path],
+                        )
+                with patch(
+                    "graphql_desk.factory_generation._editor_owner", return_value=b"x"
+                ):
+                    collision = generate("ab", limit)
+                self.assertFalse(collision.files)
+                self.assertIn("identities collide", collision.diagnostics[0].message)
+
+        def inline_paths(order: str) -> list[str | None]:
+            result = generate(order, 4096)
+            self.assertEqual(result.diagnostics, ())
+            return [r.declaration_path for r in result.provenance if r.binding is None]
+
+        original = inline_paths("iai")
+        self.assertEqual(len(set(original)), 2)
+        self.assertEqual(inline_paths("aii"), original)
+
     def test_editor_companion_has_independent_operation_and_fragment_symbols(
         self,
     ) -> None:
@@ -200,7 +293,9 @@ assert get_type_hints(item)["__R"] == Literal["GOLD"]
         fields = " ".join(f"alias{i}:id @include(if:$show)" for i in range(30))
         source = (
             "from generated.alpha import graphql\n"
+            "from graphql_desk import mask_fragments\n"
             "fragment = graphql('fragment Fields on Item { value }')\n"
+            "mask_fragments((fragment,), {'value': 1})\n"
             "doc = graphql('query A($show:Boolean! = false) { item { id ...Fields "
             + fields
             + " } }', (fragment,))\n"
@@ -263,6 +358,15 @@ assert get_type_hints(item)["__R"] == Literal["GOLD"]
         self.assertEqual(operation.declaration_path, shared)
         self.assertEqual(fragment.declaration_path, shared)
         self.assertNotEqual(operation.declaration_symbol, fragment.declaration_symbol)
+        registry = render_testing_helper_artifacts(
+            config,
+            ((config.schemas[0], context),),
+            index,
+            modules,
+            actual.provenance,
+        )
+        self.assertEqual(registry.diagnostics, ())
+        ((_, mask_stub),) = registry.files
         self.assertEqual(owners["B"].declaration_path, "generated/sources/sibling.pyi")
         self.assertTrue(
             any("GraphqlDeskFragment_Fields" in item.text for item in classic.files)
@@ -340,6 +444,7 @@ assert get_type_hints(item)["__R"] == Literal["GOLD"]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.write(root, actual, modules)
+            (root / "check_mask.pyi").write_text(mask_stub, encoding="utf8")
             check = (
                 "from typing import Literal, cast, get_type_hints\n"
                 "from typing_extensions import assert_type\n"
@@ -870,7 +975,6 @@ if TYPE_CHECKING:
         )
         metadata = """
 import json
-from generated._documents.alpha import d0
 from typing_extensions import is_typeddict
 types = {name: value for name, value in vars(d0).items() if is_typeddict(value)}
 assert len(types) == len({id(value) for value in types.values()})
@@ -895,14 +999,12 @@ print(json.dumps({
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 self.write(root, artifacts, modules)
-                observed.append(
-                    subprocess.check_output(
-                        [sys.executable, "-c", metadata], cwd=root, text=True
-                    )
-                )
+                observed.append(_owner_metadata(root, artifacts, metadata))
                 if limit is None:
                     continue
-                stub = (root / "generated/_documents/alpha/d0.pyi").read_text("utf8")
+                path = artifacts.provenance[0].declaration_path
+                assert path is not None
+                stub = (root / path).read_text("utf8")
                 self.assertRegex(stub, r"class \w+\(\w+, closed=True\):")
                 (root / "consumer.py").write_text(
                     "from generated.sources.app import QueryResult\n"
@@ -922,7 +1024,7 @@ print(json.dumps({
         schema = build_schema("enum _l { A } type Query { a: Int! b: String! }")
         context = SchemaContext("alpha", schema, "v1")
 
-        def generate(order: str, limit: int) -> dict[str, str]:
+        def generate(order: str, limit: int) -> tuple[str, dict[str, str]]:
             modules = tuple(
                 ModuleSnapshot(
                     "p",
@@ -953,15 +1055,15 @@ print(json.dumps({
                 _editor_companion_file_limit=limit,
             )
             self.assertEqual(result.diagnostics, ())
-            return {item.relative_path: item.text for item in result.files}
+            path = result.provenance[-1].declaration_path
+            assert path is not None
+            return path, {item.relative_path: item.text for item in result.files}
 
-        for limit, path in (
-            (4096, "generated/_documents/alpha/d8.pyi"),
-            (1, "generated/sources/m8.pyi"),
-        ):
-            with self.subTest(path=path):
-                old = generate("aaaabbbba", limit)
-                new = generate("bbbbaaaaa", limit)
+        for limit in (4096, 1):
+            with self.subTest(limit=limit):
+                path, old = generate("aaaabbbba", limit)
+                new_path, new = generate("bbbbaaaaa", limit)
+                self.assertEqual(new_path, path)
                 reference = re.search(r"Result\(__l\.(\w+)\)", old[path])
                 assert reference is not None
                 self.assertIn(reference[0], new[path])
@@ -1003,7 +1105,6 @@ print(json.dumps({
 import json
 from typing import get_type_hints
 from typing_extensions import is_typeddict
-from generated._documents.alpha import d0, d1, d2, d3, d4, d5
 from generated.sources.first import QueryResult as First
 from generated.sources.second import QueryResult as Second, QueryFixtureInput
 from generated.sources.third import QueryResult as Third
@@ -1050,7 +1151,10 @@ print(json.dumps([facts(m) for m in (d0, d1, d2, d3, d4, d5)], sort_keys=True))
             self.assertEqual(artifacts.diagnostics, ())
             files = {item.relative_path: item.text for item in artifacts.files}
             self.assertEqual(files[shared + ".py"], files[shared + ".pyi"])
-            owner = "generated/_documents/alpha/d2"
+            second = artifacts.provenance[2].declaration_path
+            conditional = artifacts.provenance[3].declaration_path
+            assert second is not None and conditional is not None
+            owner = second.removesuffix(".pyi")
             if mode == "saved":
                 original = files[shared + ".py"]
                 self.assertNotRegex(original, r"\nL\w+ = TypedDict")
@@ -1066,7 +1170,7 @@ print(json.dumps([facts(m) for m in (d0, d1, d2, d3, d4, d5)], sort_keys=True))
                 )
                 self.assertIn("class GraphqlDeskResult_item(_l.L", files[owner + ".py"])
                 self.assertRegex(
-                    files["generated/_documents/alpha/d3.pyi"],
+                    files[conditional],
                     r"class \w+\(_l\.L\w+, closed=True\)",
                 )
             elif mode == "partial-initializer":
@@ -1084,11 +1188,7 @@ print(json.dumps([facts(m) for m in (d0, d1, d2, d3, d4, d5)], sort_keys=True))
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 self.write(root, artifacts, modules)
-                observed.append(
-                    subprocess.check_output(
-                        [sys.executable, "-B", "-c", runtime], cwd=root, text=True
-                    )
-                )
+                observed.append(_owner_metadata(root, artifacts, runtime))
                 if editor:
                     (root / "consumer.py").write_text(
                         "from generated.sources.second import QueryResult\n"

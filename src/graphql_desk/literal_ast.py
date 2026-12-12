@@ -3,7 +3,7 @@
 import keyword
 import unicodedata
 from collections import ChainMap
-from collections.abc import MutableMapping
+from collections.abc import Iterable, MutableMapping
 from dataclasses import dataclass, fields
 from typing import cast
 
@@ -18,11 +18,19 @@ from graphql import (
 )
 from graphql.language.ast import Location
 
-_HEADER = (
-    '"""Checker-only literal AST declarations; no runtime class identity."""\n\n'
-    "from typing import ClassVar as _ClassVar, Literal as _Literal\n"
-    "from graphql.language import ast as _ast\n\n"
-)
+from ._editor_symbols import symbol_key
+
+
+def _header(class_var: str, literal: str, ast: str) -> str:
+    return (
+        '"""Checker-only literal AST declarations; no runtime class identity."""\n\n'
+        f"from typing import ClassVar as {class_var}, Literal as {literal}\n"
+        f"from graphql.language import ast as {ast}\n\n"
+    )
+
+
+_HEADER = _header("_ClassVar", "_Literal", "_ast")
+_EDITOR_HEADER = _header("C", "L", "A")
 _FragmentSymbols = MutableMapping[int, tuple[FragmentDefinitionNode, str]]
 # Pyright rejects dense 1 MiB AST modules as too complex to analyze.
 _EDITOR_AST_TARGET_BYTES = 128 * 1024
@@ -78,25 +86,25 @@ def _append_document(
         raise ValueError("Only executable GraphQL definitions are supported")
     names: dict[tuple[int, bool], str] = {}
     attributes_by_type: dict[type[Node], tuple[str, ...]] = {}
+    editor = children is not None
+    indent, colon, class_var, literal, ast = (
+        (" ", ":", "C", "L", "A")
+        if editor
+        else ("    ", ": ", "_ClassVar", "_Literal", "_ast")
+    )
 
     def definition_symbols(shared: _FragmentSymbols) -> list[str]:
-        # Skip only a known suffix. Earlier nodes count toward the names of
-        # later declarations, even when their projections have already appeared.
-        suffix: list[str] = []
-        for definition in reversed(document.definitions):
-            cached = shared.get(id(definition))
-            if cached is None:
-                break
-            suffix.append(cached[1])
         symbols: list[str] = []
-        prefix_length = len(document.definitions) - len(suffix)
-        for definition in document.definitions[:prefix_length]:
+        for definition in document.definitions:
+            cached = shared.get(id(definition))
+            if cached is not None:
+                symbols.append(cached[1])
+                continue
             symbol = declaration(definition)
             symbols.append(symbol)
             if isinstance(definition, FragmentDefinitionNode):
                 # Keep the frozen node alive so its ID cannot be recycled.
                 shared[id(definition)] = (definition, symbol)
-        symbols.extend(reversed(suffix))
         return symbols
 
     def annotation(
@@ -108,13 +116,13 @@ def _append_document(
                 dependencies.add(symbol)
             return symbol
         if isinstance(value, Location):
-            return "_ast.Location"
+            return f"{ast}.Location"
         if isinstance(value, OperationType):
-            return f"_Literal[_ast.OperationType.{value.name}]"
+            return f"{literal}[{ast}.OperationType.{value.name}]"
         if value is None:
             return "None"
         if isinstance(value, (str, bool, int)):
-            return f"_Literal[{value!r}]"
+            return f"{literal}[{value!r}]"
         if isinstance(value, tuple):
             if (
                 fragments is not None
@@ -141,14 +149,11 @@ def _append_document(
         identity = (id(node), constant)
         if identity in names:
             return names[identity]
-        class_name = (
-            root_name
-            if isinstance(node, DocumentNode)
-            else f"{node_prefix}{len(names)}"
-        )
-        names[identity] = class_name
+        root = isinstance(node, DocumentNode)
+        if not editor:
+            names[identity] = root_name if root else f"{node_prefix}{len(names)}"
         dependencies: set[str] | None = set() if children is not None else None
-        attributes = [f"    kind: _ClassVar[_Literal[{node.kind!r}]]"]
+        attributes = [f"{indent}kind{colon}{class_var}[{literal}[{node.kind!r}]]"]
         keys = attributes_by_type.get(type(node))
         if keys is None:
             keys = attributes_by_type[type(node)] = tuple(f.name for f in fields(node))
@@ -159,7 +164,7 @@ def _append_document(
                 and attribute in ("default_value", "directives")
             )
             annotation_text = annotation(value, dependencies, constant=const_attribute)
-            attributes.append(f"    {attribute}: {annotation_text}")
+            attributes.append(f"{indent}{attribute}{colon}{annotation_text}")
         base = type(node).__name__
         # The parser uses ordinary node classes even in const-annotated positions.
         if constant and base in {
@@ -170,11 +175,19 @@ def _append_document(
             "ArgumentNode",
         }:
             base = f"Const{base}"
-        projection = f"(_ast.{base}):\n" + "\n".join(attributes)
-        if not isinstance(node, DocumentNode):
-            if projection in projections:
-                names[identity] = projections[projection]
-                return names[identity]
+        projection = f"({ast}.{base}):\n" + "\n".join(attributes)
+        if not root and projection in projections:
+            names[identity] = projections[projection]
+            return names[identity]
+        if children is not None:
+            # Child names already identify their projections, including const views.
+            names[identity] = (root_name if root else node_prefix) + symbol_key(
+                projection.encode()
+            )
+            if names[identity] in children:
+                raise ValueError("Editor AST symbol collision")
+        class_name = names[identity]
+        if not root:
             projections[projection] = class_name
         if children is not None and dependencies is not None:
             children[class_name] = dependencies
@@ -195,6 +208,7 @@ class EditorAstRecord:
     projections: dict[str, str]
     external: tuple[str, ...]
     root: str
+    symbol: str
 
 
 class EditorAstStubs:
@@ -206,25 +220,38 @@ class EditorAstStubs:
         self._first: int | None = None
         self._declarations: list[str] = []
         self._projections: dict[str, str] = {}
+        self._previous: dict[str, str] = {}
         self._unchanged: set[str] = set()
         self.last_record: EditorAstRecord | None = None
         self._fragments: dict[int, tuple[FragmentDefinitionNode, str]] = {}
         self._owners: dict[str, int] = {}
-        self._imports: set[str] = set()
-        self._bytes = len(_HEADER) - 1
+        self._imports: dict[int, set[str]] = {}
+        self._bytes = len(_EDITOR_HEADER) - 1
+
+    def reuse_from(self, records: Iterable[EditorAstRecord | None]) -> None:
+        """A shared declaration may change owners in the new generation."""
+        for record in records:
+            if record is not None:
+                self._previous[record.symbol] = record.root
+                self._previous.update(
+                    (name, body) for body, name in record.projections.items()
+                )
 
     def _finish_module(self) -> None:
         if self._first is not None:
             self._modules[self._first] = (
-                _HEADER
-                + "".join(sorted(self._imports))
+                _EDITOR_HEADER
+                + "".join(
+                    f"from .d{owner}_ast import {','.join(sorted(names))}\n"
+                    for owner, names in sorted(self._imports.items())
+                )
                 + "\n\n".join(self._declarations)
                 + "\n"
             )
         self._first = None
         self._declarations.clear()
         self._imports.clear()
-        self._bytes = len(_HEADER) - 1
+        self._bytes = len(_EDITOR_HEADER) - 1
 
     def replay(self, number: int, previous: EditorAstRecord) -> tuple[int, str] | None:
         """Caller verifies unchanged inputs and supplies one prior generation."""
@@ -248,18 +275,16 @@ class EditorAstStubs:
         self,
         number: int,
         document: DocumentNode,
-        *,
-        previous: EditorAstRecord | None = None,
     ) -> tuple[int, str]:
         self.last_record = None
         declarations: list[str] = []
         added: dict[str, str] = {}
         fragments: dict[int, tuple[FragmentDefinitionNode, str]] = {}
         children: dict[str, set[str]] = {}
-        _append_document(
+        symbol = _append_document(
             document,
-            f"D{number}",
-            f"N{number}_",
+            f"D{number}_",
+            "N",
             declarations,
             ChainMap(added, self._projections),
             children,
@@ -268,19 +293,31 @@ class EditorAstStubs:
         external = {
             name for refs in children.values() for name in refs if name not in children
         }
-        record = EditorAstRecord(number, added, tuple(external), declarations[-1])
+        record = EditorAstRecord(
+            number, added, tuple(external), declarations[-1], symbol
+        )
+        if self._previous:
+            if self._previous.get(symbol, record.root) != record.root or any(
+                self._previous.get(name, body) != body for body, name in added.items()
+            ):
+                raise ValueError("Editor AST symbol collision with prior generation")
         result = self._pack(record, declarations)
         if result is None:
             # Standalone output cannot supply packed symbols to later documents.
-            self._modules[number] = render_document_ast_types(document, name="Exact")
-            return number, "ExactDocument"
+            if external:
+                declarations.clear()
+                symbol = _append_document(
+                    document, f"D{number}_", "N", declarations, {}, {}
+                )
+            self._modules[number] = _EDITOR_HEADER + "\n\n".join(declarations) + "\n"
+            return number, symbol
         self._fragments.update(fragments)
-        if previous is not None and previous.number == number:
+        if self._previous:
             # Children precede their parents. A matching declaration is reusable
             # only if its child symbols still describe the same nodes.
             for body, name in added.items():
                 if (
-                    previous.projections.get(body) == name
+                    self._previous.get(name) == body
                     and children[name] <= self._unchanged
                 ):
                     self._unchanged.add(name)
@@ -290,14 +327,19 @@ class EditorAstStubs:
         self, record: EditorAstRecord, declarations: list[str]
     ) -> tuple[int, str] | None:
         first = record.number if self._first is None else self._first
-        imports = {
-            f"from .d{owner}_ast import {name}\n"
-            for name in record.external
-            if (owner := self._owners.get(name)) is not None and owner != first
-        } - self._imports
-        size = sum(len(line.encode("utf-8")) + 2 for line in declarations) + sum(
-            map(len, imports)
-        )
+        if not self._owners.keys().isdisjoint(record.projections.values()):
+            raise ValueError("Editor AST symbol collision")
+        imports: dict[int, set[str]] = {}
+        size = sum(len(line.encode("utf-8")) + 2 for line in declarations)
+        for name in record.external:
+            owner = self._owners[name]
+            if owner == first or name in self._imports.get(owner, ()):
+                continue
+            if owner not in self._imports and owner not in imports:
+                size += len(f"from .d{owner}_ast import ")
+            # Each ASCII name adds one separator, either a comma or the newline.
+            size += len(name) + 1
+            imports.setdefault(owner, set()).add(name)
         if self._bytes + size > self.max_bytes:
             if self._first is not None:
                 self._finish_module()
@@ -306,11 +348,12 @@ class EditorAstStubs:
         self._first = first
         self._projections.update(record.projections)
         self._owners.update(dict.fromkeys(record.projections.values(), first))
-        self._imports.update(imports)
+        for owner, names in imports.items():
+            self._imports.setdefault(owner, set()).update(names)
         self._declarations.extend(declarations)
         self._bytes += size
         self.last_record = record
-        return first, f"D{record.number}"
+        return first, record.symbol
 
     def finish(self) -> dict[int, str]:
         self._finish_module()

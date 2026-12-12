@@ -42,8 +42,7 @@ class ParseGenerationTests(unittest.TestCase):
             "PersistedDocument as RuntimePersistedDocument\n"
             "from graphql_desk.fragment_refs import FragmentRef\n"
             "from graphql_desk_generated.default import graphql\n"
-            "from graphql_desk_generated._documents.default.d0 import "
-            "GraphqlDeskIdentity as FieldsIdentity\n"
+            "from fields_module import GraphqlDeskIdentity as FieldsIdentity\n"
             "from typing import Any, Literal\n"
             "from typing_extensions import assert_type\n"
             "fields = graphql('fragment Fields on Query { field }')\n"
@@ -114,6 +113,19 @@ class ParseGenerationTests(unittest.TestCase):
                     path = root / file["relative_path"]
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(file["text"], encoding="utf8")
+            (fields_path,) = (
+                cast(str, row["declaration_path"])
+                for project in projects
+                for row in cast(list[dict[str, object]], project["provenance"])
+                if row["binding"] == "fields"
+            )
+            fields_module = fields_path.removesuffix(".pyi").replace("/", ".")
+            source_path.write_text(
+                source.replace(
+                    "from fields_module import", f"from {fields_module} import"
+                ),
+                encoding="utf8",
+            )
             overlay = cast(list[dict[str, str]], artifacts["parser_overlay"])
             for base in (root / "typings", root / "site-packages"):
                 for file in overlay:
