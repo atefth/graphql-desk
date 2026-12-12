@@ -86,13 +86,17 @@ class OperationTypesTests(unittest.TestCase):
         original = EditorTypedDicts("alpha", "", 1024)
         add(original, "a")
         original.recording = []
-        self.assertEqual(add(original, "a"), "types.Leaf0")
+        first = add(original, "a")
+        self.assertIsNotNone(first)
         self.assertIsNone(add(original, "b"))
         uses = tuple(original.recording)
         unchanged = EditorTypedDicts("alpha", "", 1024)
         add(unchanged, "a")
         self.assertTrue(unchanged.replay(uses))
         self.assertEqual(unchanged.initializer(), original.initializer())
+        remapped = EditorTypedDicts("alpha", "TokenOutput = str\n", 1024)
+        add(remapped, "a")
+        self.assertFalse(remapped.replay(uses))
 
         # Another document introduced b. Its new shared reference invalidates
         # the replay after it has already added a to the schema initializer.
@@ -101,9 +105,27 @@ class OperationTypesTests(unittest.TestCase):
         add(changed, "b")
         self.assertFalse(changed.replay(uses))
         self.assertEqual(changed.initializer(), "")
-        self.assertEqual(add(changed, "b"), "types.Leaf0")
-        self.assertEqual(add(changed, "a"), "types.Leaf1")
+        self.assertNotEqual(add(changed, "b"), first)
+        self.assertEqual(add(changed, "a"), first)
         self.assertEqual(changed.initializer().count("import ReadOnly"), 1)
+
+    def test_shared_leaf_collisions_leave_the_other_shape_local(self) -> None:
+        def add(pool: EditorTypedDicts, field: str) -> str | None:
+            return pool.share(
+                (False, ((field, "int"),)), object(), f"'{field}':int", 100, "m", "R"
+            )
+
+        pool = EditorTypedDicts("alpha", "", 1024, ("Lexport",))
+        with patch.object(EditorTypedDicts, "_leaf_name", return_value="Lexport"):
+            self.assertIsNone(add(pool, "a"))
+            self.assertIsNone(add(pool, "a"))
+            self.assertEqual(pool.initializer(), "")
+        with patch.object(EditorTypedDicts, "_leaf_name", return_value="Lcollision"):
+            self.assertEqual(add(pool, "a"), "m.Lcollision")
+            self.assertIsNone(add(pool, "b"))
+            self.assertIsNone(add(pool, "b"))
+            self.assertEqual(add(pool, "a"), "m.Lcollision")
+            self.assertNotIn("'b':int", pool.initializer())
 
     def test_shared_leaf_admission_counts_utf8_owner_import_bytes(self) -> None:
         schema = build_schema("type Query { greeting: String! }")
@@ -122,8 +144,8 @@ class OperationTypesTests(unittest.TestCase):
             "OwnerResult = TypedDict('OwnerResult', {\n"
             "    'a': 'String',\n    'b': 'String',\n    'c': 'String',\n})"
         )
-        shared = "class OwnerResult(_gd_leaves.Leaf0): ..."
-        available = len(local) - len(shared) - len("from .. import  as _gd_leaves\n")
+        shared = "class OwnerResult(_l.Labc123def456): ..."
+        available = len(local) - len(shared) - len("from .. import  as _l\n")
         exact = "é" + "x" * (available - 2)
         for schema_name, admitted in ((exact, True), (exact + "x", False)):
             with self.subTest(admitted=admitted):
@@ -147,7 +169,8 @@ class OperationTypesTests(unittest.TestCase):
 
                 before = render(first)
                 self.assertIn(local, before)
-                actual = render(second)
+                with patch.object(pool, "_leaf_name", return_value="Labc123def456"):
+                    actual = render(second)
                 expected = (
                     before.replace(
                         "\n\nOwnerVariables",

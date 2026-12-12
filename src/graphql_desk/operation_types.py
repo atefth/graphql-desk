@@ -1,5 +1,8 @@
 """Render the supported operation subset as static dictionary declarations."""
 
+import base64
+import hashlib
+import json
 import keyword
 import unicodedata
 from collections.abc import Iterable
@@ -64,20 +67,26 @@ class EditorLeafUse:
 class EditorTypedDicts:
     """Share leaf layouts within the existing private schema module."""
 
-    def __init__(self, schema: str, initializer: str, max_bytes: int) -> None:
-        self.module_import = f"from .. import {schema} as _gd_leaves\n"
+    def __init__(
+        self, schema: str, initializer: str, max_bytes: int, exports: Iterable[str] = ()
+    ) -> None:
+        self._names = set(exports)
+        self.alias = "__l" if "_l" in self._names else "_l"
+        self.module_import = f"from .. import {schema} as {self.alias}\n"
         self.max_bytes = max_bytes
         self._seen: dict[_TypedDictShape, object] = {}
         self._shared: dict[_TypedDictShape, str] = {}
+        schema_bytes = initializer.encode()
+        self._schema_digest = hashlib.sha256(schema_bytes).digest()
         self._parts = [initializer]
         self._read_only_imports: set[str] = set()
-        self._initial_bytes = self._bytes = len(initializer.encode())
+        self._initial_bytes = self._bytes = len(schema_bytes)
         self._saved_bytes = 0
         self._uses: dict[EditorLeafUse, EditorLeafUse] = {}
         self.recording: list[EditorLeafUse] | None = None
 
     def replay(self, uses: tuple[EditorLeafUse, ...]) -> bool:
-        # A preceding edit may have reassigned a leaf number or exhausted the
+        # A preceding edit may have changed which shapes recur or exhausted the
         # shared module budget. Roll back this document if any decision changed.
         if not uses:
             return True
@@ -93,7 +102,7 @@ class EditorTypedDicts:
                 while len(self._seen) > seen:
                     self._seen.popitem()
                 while len(self._shared) > shared:
-                    self._shared.popitem()
+                    self._names.remove(self._shared.popitem()[1])
                 del self._parts[parts:]
                 self._bytes, self._saved_bytes = size, saved
                 self._read_only_imports = imports
@@ -117,6 +126,13 @@ class EditorTypedDicts:
             self.recording.append(self._uses.setdefault(use, use))
         return ref
 
+    def _leaf_name(self, shape: _TypedDictShape) -> str:
+        # An older owner must not resolve its leaf to a different shape after an edit.
+        data = json.dumps(shape, separators=(",", ":")).encode()
+        digest = hashlib.sha256(self._schema_digest + data).digest()[:9]
+        token = base64.urlsafe_b64encode(digest).decode("ascii")
+        return "L" + token.replace("_", "_0").replace("-", "_1")
+
     def _share(
         self,
         shape: _TypedDictShape,
@@ -129,7 +145,7 @@ class EditorTypedDicts:
         previous = self._shared.get(shape)
         if previous is None and self._seen.setdefault(shape, owner) is owner:
             return None
-        name = previous or f"Leaf{len(self._shared)}"
+        name = previous or self._leaf_name(shape)
         # A schema can serve packed and classic owners with different imports.
         reference = f"{module_alias}.{name}"
         if len(reference) > reference_budget:
@@ -137,6 +153,8 @@ class EditorTypedDicts:
         if previous is not None:
             self._saved_bytes += reference_budget - len(reference)
             return reference
+        if name in self._names:
+            return None
         ending = ", closed=True" if shape[0] else ""
         text = f"\n{name} = TypedDict({name!r}, {{\n{body}\n}}{ending})\n"
         add_read_only = (
@@ -153,6 +171,7 @@ class EditorTypedDicts:
         self._bytes += size
         self._saved_bytes += reference_budget - len(reference)
         self._shared[shape] = name
+        self._names.add(name)
         return reference
 
     def initializer(self) -> str:
@@ -298,7 +317,6 @@ def _render_operation_types(
     callback = "__C" if packed else "__graphql_desk_Callable"
     mapping = "__M" if packed else "__graphql_desk_Mapping"
     never = "__N" if packed else "__graphql_desk_Never"
-    leaves = "__l" if packed else "_gd_leaves"
     assign = "=" if packed else " = "
     union = "|" if packed else " | "
     stub_body = ":..." if packed else ": ..."
@@ -420,7 +438,7 @@ def _render_operation_types(
                 start = f"class {class_name}("
                 end = f"{ending}){stub_body}"
                 module_import = (
-                    f"import {_schema_module} as {leaves}\n"
+                    f"import {_schema_module} as {_editor_types.alias}\n"
                     if _companion_headers is not None
                     else _editor_types.module_import
                 )
@@ -432,7 +450,7 @@ def _render_operation_types(
                     - import_bytes
                 )
                 shared = _editor_types.share(
-                    shape, owner, body, reference_budget, leaves, read_only
+                    shape, owner, body, reference_budget, _editor_types.alias, read_only
                 )
                 if shared is not None:
                     imports_pool = True
@@ -1077,7 +1095,7 @@ def _render_operation_types(
         prelude(f"\nfrom typing_extensions import Never as {never}\n")
     if imports_pool and _editor_types is not None:
         prelude(
-            f"import {_schema_module} as {leaves}\n"
+            f"import {_schema_module} as {_editor_types.alias}\n"
             if _companion_headers is not None
             else _editor_types.module_import
         )
