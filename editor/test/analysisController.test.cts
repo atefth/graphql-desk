@@ -2281,6 +2281,142 @@ test("in-flight artifacts abort and cannot publish after dependency, schema, con
   }
 });
 
+for (const outcome of ["success", "failure", "invalidate", "cancel", "dispose", "abort-artifacts"] as const) {
+  test(`analysis reports pending at five seconds until ${outcome}`, async t => {
+    const fixture = await setup(t);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.after(() => t.mock.timers.reset());
+    const notices: boolean[] = [];
+    const statuses: (string | null)[] = [];
+    let started!: () => void;
+    let release!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const controller = createAnalysisController(fixture.vscode, {
+      showPending: value => notices.push(value),
+      status: message => statuses.push(message),
+      workerFactory: () => ({ invalidate() {}, dispose() {}, async request(message) {
+        if (message.op === "prepare") return { id: "capture", configuration_diagnostics: [], remote_schemas: [],
+          remote_revisions: [], project_preferences: [], local_schemas: [], required_buffers: [] };
+        if (message.op === (outcome === "abort-artifacts" ? "artifacts" : "analyze")) {
+          started();
+          await held;
+          if (outcome === "failure") throw new Error("worker timed out");
+        }
+        return { request: { modules: [] }, unavailable_schemas: [] };
+      } }),
+    });
+    t.after(() => controller.dispose());
+    const snapshot = controller.snapshot(fixture.main);
+    const cancellation = event<unknown>();
+    const token = { isCancellationRequested: false, onCancellationRequested: cancellation.subscribe };
+    const request = outcome === "abort-artifacts" ? controller.artifacts(snapshot, token) : controller.analyze(snapshot, token);
+    await ready;
+    t.mock.timers.tick(4999);
+    assert.deepEqual(notices, []);
+    t.mock.timers.tick(1);
+    assert.deepEqual(notices, [true]);
+    if (outcome === "dispose") controller.dispose();
+    if (outcome === "invalidate") controller.invalidate();
+    if (outcome === "cancel" || outcome === "abort-artifacts") {
+      token.isCancellationRequested = true;
+      cancellation.fire();
+    }
+    if (outcome !== "success" && outcome !== "failure") assert.deepEqual(notices, [true, false]);
+    release();
+    const reply = await request;
+    if (outcome === "success") assert.ok(reply);
+    else assert.equal(reply, null);
+    t.mock.timers.tick(5000);
+    assert.deepEqual(notices, [true, false]);
+    assert.deepEqual(statuses, outcome === "failure" ? ["Analysis unavailable"] : outcome === "success" ? [null] : []);
+  });
+}
+
+test("schema refresh ends the pending notice before selection and refuses a stale choice", async t => {
+  const fixture = await setup(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => t.mock.timers.reset());
+  const notices: boolean[] = [];
+  const requests: string[] = [];
+  let release!: () => void;
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const controller = createAnalysisController(fixture.vscode, {
+    showPending: value => notices.push(value),
+    workerFactory: () => ({ invalidate() {}, dispose() {}, async request(message) {
+      requests.push(message.op);
+      if (message.op === "prepare") {
+        started();
+        await held;
+        return { id: "capture", configuration_diagnostics: [], remote_revisions: [], project_preferences: [],
+          local_schemas: [], required_buffers: [], remote_schemas: ["a", "b"].map(schema_name =>
+            ({ schema_name, project: "project", environment_names: [], refresh_interval: 0 })) };
+      }
+      return { request: { modules: [] }, unavailable_schemas: [] };
+    } }),
+  });
+  t.after(() => controller.dispose());
+  let atPicker: boolean[] | undefined;
+  fixture.vscode.window.showQuickPick = async choices => {
+    atPicker = [...notices];
+    controller.invalidate();
+    return choices[0];
+  };
+  const refresh = controller.refresh();
+  await ready;
+  t.mock.timers.tick(5000);
+  assert.deepEqual(notices, [true]);
+  release();
+  await refresh;
+  assert.deepEqual(atPicker, [true, false]);
+  assert.deepEqual(requests, ["prepare", "analyze"]);
+});
+
+test("cancelling one slow request keeps the notice for another queued reader", async t => {
+  const fixture = await setup(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => t.mock.timers.reset());
+  const notices: boolean[] = [];
+  let release!: () => void;
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const controller = createAnalysisController(fixture.vscode, {
+    showPending: value => notices.push(value),
+    workerFactory: () => ({ invalidate() {}, dispose() {}, async request(message) {
+      if (message.op === "prepare") return { id: "capture", configuration_diagnostics: [], remote_schemas: [],
+        remote_revisions: [], project_preferences: [], local_schemas: [], required_buffers: [] };
+      started();
+      await held;
+      return { request: { modules: [] }, unavailable_schemas: [] };
+    } }),
+  });
+  t.after(() => controller.dispose());
+  const snapshot = controller.snapshot(fixture.main);
+  const cancellation = event<unknown>();
+  const token = { isCancellationRequested: false, onCancellationRequested: cancellation.subscribe };
+  const first = controller.analyze(snapshot, token);
+  await ready;
+  let queued!: () => void;
+  const scheduled = new Promise<void>(resolve => { queued = resolve; });
+  const second = controller.analyze(snapshot, {
+    isCancellationRequested: false,
+    onCancellationRequested: () => { queued(); return { dispose() {} }; },
+  });
+  await scheduled;
+  t.mock.timers.tick(5000);
+  assert.deepEqual(notices, [true]);
+  token.isCancellationRequested = true;
+  cancellation.fire();
+  assert.deepEqual(notices, [true]);
+  release();
+  assert.equal(await first, null);
+  assert.ok(await second);
+  assert.deepEqual(notices, [true, false]);
+});
+
 test("untrusted, cancelled, superseded and disposed captures cannot publish or launch unauthorized workers", async t => {
   const fixture = await setup(t);
   let launches = 0;

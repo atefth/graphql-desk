@@ -188,6 +188,23 @@ fingerprint cache. Polling adds roughly one metadata check per selected module
 per five seconds; project-scale idle CPU and latency remain unverified under
 the open performance acceptance #77.
 
+### Slow requests and Windows input reads (#77)
+
+The editor shows **Analysis pending** after five seconds of waiting for
+analysis, freshness, generated types, Doctor or schema refresh preflight.
+This includes queue time
+after workspace selection. The indicator clears when all slow requests
+finish, are cancelled or lose their current workspace or input. It has a
+separate status bar item so it cannot hide a typing error. A pending
+notice grants no permission to publish. The worker deadline stays at
+ten seconds per request.
+
+On Windows the worker reads selected Python sources in batches of 64
+when a project has at least that many files. Up to six reads overlap.
+The caller assembles observations in selection order and still checks
+saved files and editor buffers before publication. Smaller projects and
+other platforms use sequential reads.
+
 ### Measuring worker latency (#77)
 
 From the repository root, use the installed development environment and
