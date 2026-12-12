@@ -50,6 +50,16 @@ _Field = tuple[GraphQLCompositeType, FieldNode, bool]
 _TypedDictShape = tuple[bool, tuple[tuple[str, str], ...]]
 
 
+@dataclass(frozen=True, slots=True)
+class EditorLeafUse:
+    shape: _TypedDictShape
+    body: str
+    budget: int
+    alias: str
+    read_only: str
+    reference: str | None
+
+
 class EditorTypedDicts:
     """Share leaf layouts within the existing private schema module."""
 
@@ -62,8 +72,51 @@ class EditorTypedDicts:
         self._read_only_imports: set[str] = set()
         self._initial_bytes = self._bytes = len(initializer.encode())
         self._saved_bytes = 0
+        self._uses: dict[EditorLeafUse, EditorLeafUse] = {}
+        self.recording: list[EditorLeafUse] | None = None
+
+    def replay(self, uses: tuple[EditorLeafUse, ...]) -> bool:
+        # A preceding edit may have reassigned a leaf number or exhausted the
+        # shared module budget. Roll back this document if any decision changed.
+        if not uses:
+            return True
+        owner = object()
+        seen, shared, parts = len(self._seen), len(self._shared), len(self._parts)
+        size, saved = self._bytes, self._saved_bytes
+        imports = self._read_only_imports.copy()
+        for use in uses:
+            ref = self._share(
+                use.shape, owner, use.body, use.budget, use.alias, use.read_only
+            )
+            if ref != use.reference:
+                while len(self._seen) > seen:
+                    self._seen.popitem()
+                while len(self._shared) > shared:
+                    self._shared.popitem()
+                del self._parts[parts:]
+                self._bytes, self._saved_bytes = size, saved
+                self._read_only_imports = imports
+                return False
+        return True
 
     def share(
+        self,
+        shape: _TypedDictShape,
+        owner: object,
+        body: str,
+        reference_budget: int,
+        module_alias: str,
+        read_only: str,
+    ) -> str | None:
+        ref = self._share(shape, owner, body, reference_budget, module_alias, read_only)
+        if self.recording is not None:
+            use = EditorLeafUse(
+                shape, body, reference_budget, module_alias, read_only, ref
+            )
+            self.recording.append(self._uses.setdefault(use, use))
+        return ref
+
+    def _share(
         self,
         shape: _TypedDictShape,
         owner: object,
