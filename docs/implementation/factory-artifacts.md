@@ -36,6 +36,16 @@ can change between generations. If the combined declarations exceed the byte
 budget, the generator falls back to separate modules. Both the runtime and
 stub files count toward the publication limit.
 
+To check the publication budget, build the editor with `npm run build` in
+`editor/` and use the repository's editable Python environment. From the same
+directory, set `GRAPHQL_DESK_PUBLICATION_PROFILE` to `small` or `large` for one run of
+`node --test --test-name-pattern="publish the deterministic" test/analysisGenerations.test.cjs`.
+The check generates the seed-1 fixture, sends it through the Python worker
+and verifies the selected generation on disk. It reports the file count and
+stored artifact bytes including ownership headers. The manifest has a separate
+budget. The test uses a mock settings owner and a ten-minute worker timeout.
+It does not measure live Pylance behavior or enforce the latency budgets.
+
 Original-AST GraphQL validation runs before rendering. A semantically invalid
 indexed document and its fragment dependents receive nominal, abstract
 `Unavailable` views instead of trusted result/variable types. Existing companion
