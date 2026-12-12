@@ -21,6 +21,8 @@ from graphql import GraphQLSchema, build_schema, introspection_from_schema, pars
 import graphql_desk.editor_worker as editor_worker
 from graphql_desk.config import SchemaOrigin
 from graphql_desk.editor_worker import MAX_LINE_BYTES, EditorWorker, serve
+from graphql_desk.factory_generation import EditorSchemaCache
+from graphql_desk.operation_types import render_indexed_operation_types
 from graphql_desk.schema_loading import load_from_sdl
 from graphql_desk.standalone import read_standalone_document
 from graphql_desk.validation import validate_document
@@ -2366,7 +2368,7 @@ if TYPE_CHECKING:
             ["missing-schema-context"],
         )
 
-    def test_factory_artifacts_generate_all_named_schemas_for_one_project(self) -> None:
+    def configure_named_schemas(self) -> None:
         (self.base / "alpha.graphql").write_text(
             "type Query { alpha: String! }", encoding="utf8"
         )
@@ -2383,6 +2385,78 @@ if TYPE_CHECKING:
             'schema_output="graphql_desk_generated/beta.pyi"\n',
             encoding="utf8",
         )
+
+    def test_editor_renders_only_changed_schemas_and_reassembles_projects(self) -> None:
+        self.configure_named_schemas()
+        sibling = self.root / "other.py"
+        sibling.write_text(
+            "from graphql_desk_generated.beta import graphql\n"
+            'b=graphql("{ beta }")\nc=graphql("{ copy: beta }")\n'
+        )
+        header = "from graphql_desk_generated.alpha import graphql\n"
+        self.source.write_text(header + 'a=graphql("{ alpha }")\n')
+        capture = self.capture()
+        capture["candidates"] = [str(self.source), str(sibling)]
+
+        def generate(*schemas: str) -> object:
+            identity = self.prepare(capture)
+            self.assertTrue(self.analyze(capture, identity)["ok"])
+            with patch(
+                "graphql_desk.factory_generation.render_indexed_operation_types",
+                wraps=render_indexed_operation_types,
+            ) as render:
+                reply = self.worker.handle(
+                    {"op": "artifacts", **capture, "id": identity, "schema_buffers": []}
+                )
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual(
+                [item.args[0].schema_name for item in render.call_args_list],
+                list(schemas),
+            )
+            return [
+                project["files"]
+                for project in cast(list[dict[str, object]], reply["projects"])
+            ]
+
+        initial = generate("alpha", "beta", "beta")
+        self.assertEqual(generate(), initial)
+        # A cache miss for lack of space must not truncate the current reply.
+        with patch.object(
+            editor_worker,
+            "EditorSchemaCache",
+            return_value=EditorSchemaCache(remaining=1),
+        ):
+            self.assertEqual(generate(), initial)
+        self.assertEqual(generate("alpha", "beta", "beta"), initial)
+        capture["documents"] = [self.document(self.source)]
+        warm = initial
+        for alias in ("first", "other"):
+            capture["buffers"] = [
+                self.buffer(
+                    self.source, header + f'a=graphql("{{ {alias}: alpha }}")\n'
+                )
+            ]
+            warm = generate("alpha")
+            self.assertNotEqual(warm, initial)
+            with patch.object(self, "worker", EditorWorker()):
+                self.assertEqual(warm, generate("alpha", "beta", "beta"))
+
+        # Packing is a project-wide decision, even for an untouched schema.
+        with patch.object(editor_worker, "MAX_GENERATION_FILES", 1):
+            packed = generate("alpha", "beta", "beta")
+            self.assertNotEqual(packed, warm)
+            self.assertEqual(generate(), packed)
+        self.assertEqual(generate("alpha", "beta", "beta"), warm)
+        self.worker.invalidate()
+        generate("alpha", "beta", "beta")
+        (self.base / "beta.graphql").write_text("type Query { beta: String }")
+        changed = generate("beta", "beta")
+        self.assertNotEqual(changed, warm)
+        with patch.object(self, "worker", EditorWorker()):
+            self.assertEqual(changed, generate("alpha", "beta", "beta"))
+
+    def test_factory_artifacts_generate_all_named_schemas_for_one_project(self) -> None:
+        self.configure_named_schemas()
         self.source.write_text(
             "from graphql_desk_generated.alpha import graphql as alpha\n"
             "from graphql_desk_generated.beta import graphql as beta\n"

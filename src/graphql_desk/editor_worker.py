@@ -41,6 +41,7 @@ from .editor_snapshot import (
     prepare_editor_snapshot,
 )
 from .factory_generation import (
+    EditorSchemaCache,
     FactoryArtifacts,
     GeneratedFile,
     generate_project_factory_artifacts,
@@ -1024,6 +1025,7 @@ class EditorWorker:
         self._previous: EditorSnapshot | None = None
         self._previous_fragments: FragmentReuse | None = None
         self._validations = EditorValidations()
+        self._rendered = EditorSchemaCache()
         self._schema_buffers: tuple[OpenBuffer, ...] = ()
         self._resolver = IncrementalResolver()
         self._remote: dict[tuple[str, str], RemoteSchemaSnapshot] = {}
@@ -1052,6 +1054,7 @@ class EditorWorker:
         self._previous = None
         self._previous_fragments = None
         self._validations = EditorValidations()
+        self._rendered = EditorSchemaCache()
         self._resolver.clear()
 
     def invalidate(self) -> None:
@@ -1385,6 +1388,7 @@ class EditorWorker:
                     "report": report,
                 }
             projects: list[dict[str, object]] = []
+            rendered = EditorSchemaCache()
             testing_result_overloads: list[str] = []
             masking_overloads: list[str] = []
             facts = self._analysis
@@ -1466,6 +1470,7 @@ class EditorWorker:
                         editor_ast_module_bytes=MAX_EDITOR_STUB_BYTES,
                         _editor_companion_file_limit=MAX_GENERATION_FILES,
                         _editor_validations=self._validations,
+                        _editor_cache=(self._rendered, rendered),
                     )
                 )
                 generated_files = {
@@ -1548,6 +1553,7 @@ class EditorWorker:
                         ),
                     }
                 )
+            self._rendered = rendered
             overlay = render_captured_parse_overlay(facts.modules)
             overload_imports = (
                 "from typing import overload as _graphql_desk_overload\n"
@@ -1794,6 +1800,7 @@ class EditorWorker:
         self._previous = None
         self._previous_fragments = None
         self._validations = EditorValidations()
+        self._rendered = EditorSchemaCache()
         self._resolver.clear()
         self._generation += 1
         try:
