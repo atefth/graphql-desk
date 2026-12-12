@@ -112,6 +112,56 @@ class EditorWorkerTests(unittest.TestCase):
         self.worker.invalidate()
         generate(3)
 
+    def test_edit_renders_only_dependent_declarations_in_one_schema(self) -> None:
+        header = "from graphql_desk_generated.default import graphql\n"
+        fragment = self.root / "fields.py"
+        sibling = self.root / "sibling.py"
+        fragment.write_text(header + 'f=graphql("fragment Fields on Query { disk }")\n')
+        self.source.write_text(
+            header + 'from fields import f\nq=graphql("{ ...Fields }", (f,))\n'
+        )
+        neighbors = [f"other{i}" for i in range(8)]
+        sibling.write_text(
+            header
+            + "".join(
+                f'{name}=graphql("query Q{name} {{ copy: disk }}")\n'
+                for name in neighbors
+            )
+        )
+        capture = self.capture()
+        capture["candidates"] = [str(path) for path in (self.source, fragment, sibling)]
+        capture["documents"] = [self.document(fragment)]
+
+        def generate(alias: str, expected: list[str]) -> object:
+            capture["buffers"] = [
+                self.buffer(
+                    fragment,
+                    header
+                    + f'f=graphql("fragment Fields on Query {{ {alias}: disk }}")\n',
+                )
+            ]
+            identity = self.prepare(capture)
+            self.assertTrue(self.analyze(capture, identity)["ok"])
+            with patch(
+                "graphql_desk.factory_generation.render_indexed_operation_types",
+                wraps=render_indexed_operation_types,
+            ) as render:
+                reply = self.worker.handle(
+                    {"op": "artifacts", **capture, "id": identity, "schema_buffers": []}
+                )
+            self.assertTrue(reply["ok"], reply)
+            self.assertCountEqual(
+                [c.args[1].call.binding for c in render.call_args_list], expected
+            )
+            return reply["projects"]
+
+        cold = generate("first", ["q", *neighbors])
+        for alias in ("other", "third"):
+            warm = generate(alias, ["q"])
+            self.assertNotEqual(cold, warm)
+            with patch.object(self, "worker", EditorWorker()):
+                self.assertEqual(warm, generate(alias, ["q", *neighbors]))
+
     def test_artifact_validation_rechecks_directives_and_schema(self) -> None:
         self.source.write_text(
             "from graphql_desk_generated.default import graphql\n"
@@ -2419,6 +2469,11 @@ if TYPE_CHECKING:
             ]
 
         initial = generate("alpha", "beta", "beta")
+        limited = EditorSchemaCache(replay_budget=1)
+        with patch.object(editor_worker, "EditorSchemaCache", return_value=limited):
+            self.assertEqual(generate(), initial)
+        self.assertTrue(limited.parts)
+        self.assertFalse(any(part.renders for _, _, part in limited.parts.values()))
         self.assertEqual(generate(), initial)
         # A cache miss for lack of space must not truncate the current reply.
         with patch.object(

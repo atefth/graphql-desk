@@ -54,6 +54,39 @@ _SOURCE = """
 
 
 class OperationTypesTests(unittest.TestCase):
+    def test_leaf_replay_rolls_back_changed_sharing_decisions(self) -> None:
+        def add(pool: EditorTypedDicts, key: str) -> str | None:
+            return pool.share(
+                (False, ((key, "int"),)),
+                object(),
+                f"'{key}':__R[int]",
+                100,
+                "types",
+                "__R",
+            )
+
+        original = EditorTypedDicts("alpha", "", 1024)
+        add(original, "a")
+        original.recording = []
+        self.assertEqual(add(original, "a"), "types.Leaf0")
+        self.assertIsNone(add(original, "b"))
+        uses = tuple(original.recording)
+        unchanged = EditorTypedDicts("alpha", "", 1024)
+        add(unchanged, "a")
+        self.assertTrue(unchanged.replay(uses))
+        self.assertEqual(unchanged.initializer(), original.initializer())
+
+        # Another document introduced b. Its new shared reference invalidates
+        # the replay after it has already added a to the schema initializer.
+        changed = EditorTypedDicts("alpha", "", 1024)
+        add(changed, "a")
+        add(changed, "b")
+        self.assertFalse(changed.replay(uses))
+        self.assertEqual(changed.initializer(), "")
+        self.assertEqual(add(changed, "b"), "types.Leaf0")
+        self.assertEqual(add(changed, "a"), "types.Leaf1")
+        self.assertEqual(changed.initializer().count("import ReadOnly"), 1)
+
     def test_shared_leaf_admission_counts_utf8_owner_import_bytes(self) -> None:
         schema = build_schema("type Query { greeting: String! }")
         sources = tuple(

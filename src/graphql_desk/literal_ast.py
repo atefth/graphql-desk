@@ -4,7 +4,7 @@ import keyword
 import unicodedata
 from collections import ChainMap
 from collections.abc import MutableMapping
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from typing import cast
 
 from graphql import (
@@ -23,7 +23,6 @@ _HEADER = (
     "from typing import ClassVar as _ClassVar, Literal as _Literal\n"
     "from graphql.language import ast as _ast\n\n"
 )
-_Projection = tuple[str, tuple[str, ...]]
 _FragmentSymbols = MutableMapping[int, tuple[FragmentDefinitionNode, str]]
 # Pyright rejects dense 1 MiB AST modules as too complex to analyze.
 _EDITOR_AST_TARGET_BYTES = 128 * 1024
@@ -68,8 +67,8 @@ def _append_document(
     root_name: str,
     node_prefix: str,
     declarations: list[str],
-    projections: MutableMapping[_Projection, str],
-    referenced: set[str] | None = None,
+    projections: MutableMapping[str, str],
+    children: dict[str, set[str]] | None = None,
     fragments: _FragmentSymbols | None = None,
 ) -> str:
     if any(
@@ -148,7 +147,7 @@ def _append_document(
             else f"{node_prefix}{len(names)}"
         )
         names[identity] = class_name
-        dependencies: set[str] | None = set() if referenced is not None else None
+        dependencies: set[str] | None = set() if children is not None else None
         attributes = [f"    kind: _ClassVar[_Literal[{node.kind!r}]]"]
         keys = attributes_by_type.get(type(node))
         if keys is None:
@@ -171,23 +170,31 @@ def _append_document(
             "ArgumentNode",
         }:
             base = f"Const{base}"
-        projection = (base, tuple(attributes))
+        projection = f"(_ast.{base}):\n" + "\n".join(attributes)
         if not isinstance(node, DocumentNode):
             if projection in projections:
                 names[identity] = projections[projection]
                 return names[identity]
             projections[projection] = class_name
-        if referenced is not None and dependencies is not None:
-            referenced.update(dependencies)
-        declarations.append(
-            f"class {class_name}(_ast.{base}):\n" + "\n".join(attributes)
-        )
+        if children is not None and dependencies is not None:
+            children[class_name] = dependencies
+        declarations.append(f"class {class_name}{projection}")
         return class_name
 
     try:
         return declaration(document)
     except RecursionError:
         raise ValueError("Literal AST exceeds declaration nesting limits") from None
+
+
+@dataclass(frozen=True)
+class EditorAstRecord:
+    """One packed document's declarations, without parser nodes or locations."""
+
+    number: int
+    projections: dict[str, str]
+    external: tuple[str, ...]
+    root: str
 
 
 class EditorAstStubs:
@@ -198,7 +205,9 @@ class EditorAstStubs:
         self._modules: dict[int, str] = {}
         self._first: int | None = None
         self._declarations: list[str] = []
-        self._projections: dict[_Projection, str] = {}
+        self._projections: dict[str, str] = {}
+        self._unchanged: set[str] = set()
+        self.last_record: EditorAstRecord | None = None
         self._fragments: dict[int, tuple[FragmentDefinitionNode, str]] = {}
         self._owners: dict[str, int] = {}
         self._imports: set[str] = set()
@@ -217,24 +226,73 @@ class EditorAstStubs:
         self._imports.clear()
         self._bytes = len(_HEADER) - 1
 
-    def add(self, number: int, document: DocumentNode) -> tuple[int, str]:
-        first = number if self._first is None else self._first
+    def replay(self, number: int, previous: EditorAstRecord) -> tuple[int, str] | None:
+        """Caller verifies unchanged inputs and supplies one prior generation."""
+        self.last_record = None
+        if (
+            previous.number != number
+            or not self._unchanged.issuperset(previous.external)
+            or not self._projections.keys().isdisjoint(previous.projections)
+        ):
+            return None
+        declarations = [
+            f"class {name}{body}" for body, name in previous.projections.items()
+        ]
+        declarations.append(previous.root)
+        result = self._pack(previous, declarations)
+        if result is not None:
+            self._unchanged.update(previous.projections.values())
+        return result
+
+    def add(
+        self,
+        number: int,
+        document: DocumentNode,
+        *,
+        previous: EditorAstRecord | None = None,
+    ) -> tuple[int, str]:
+        self.last_record = None
         declarations: list[str] = []
-        added: dict[_Projection, str] = {}
+        added: dict[str, str] = {}
         fragments: dict[int, tuple[FragmentDefinitionNode, str]] = {}
-        referenced: set[str] = set()
-        root = _append_document(
+        children: dict[str, set[str]] = {}
+        _append_document(
             document,
             f"D{number}",
             f"N{number}_",
             declarations,
             ChainMap(added, self._projections),
-            referenced,
+            children,
             ChainMap(fragments, self._fragments),
         )
+        external = {
+            name for refs in children.values() for name in refs if name not in children
+        }
+        record = EditorAstRecord(number, added, tuple(external), declarations[-1])
+        result = self._pack(record, declarations)
+        if result is None:
+            # Standalone output cannot supply packed symbols to later documents.
+            self._modules[number] = render_document_ast_types(document, name="Exact")
+            return number, "ExactDocument"
+        self._fragments.update(fragments)
+        if previous is not None and previous.number == number:
+            # Children precede their parents. A matching declaration is reusable
+            # only if its child symbols still describe the same nodes.
+            for body, name in added.items():
+                if (
+                    previous.projections.get(body) == name
+                    and children[name] <= self._unchanged
+                ):
+                    self._unchanged.add(name)
+        return result
+
+    def _pack(
+        self, record: EditorAstRecord, declarations: list[str]
+    ) -> tuple[int, str] | None:
+        first = record.number if self._first is None else self._first
         imports = {
             f"from .d{owner}_ast import {name}\n"
-            for name in referenced
+            for name in record.external
             if (owner := self._owners.get(name)) is not None and owner != first
         } - self._imports
         size = sum(len(line.encode("utf-8")) + 2 for line in declarations) + sum(
@@ -243,19 +301,16 @@ class EditorAstStubs:
         if self._bytes + size > self.max_bytes:
             if self._first is not None:
                 self._finish_module()
-                return self.add(number, document)
-            # Preserve the standalone representation at its exact size boundary.
-            self._finish_module()
-            self._modules[number] = render_document_ast_types(document, name="Exact")
-            return number, "ExactDocument"
+                return self._pack(record, declarations)
+            return None
         self._first = first
-        self._projections.update(added)
-        self._fragments.update(fragments)
-        self._owners.update(dict.fromkeys(added.values(), first))
+        self._projections.update(record.projections)
+        self._owners.update(dict.fromkeys(record.projections.values(), first))
         self._imports.update(imports)
         self._declarations.extend(declarations)
         self._bytes += size
-        return first, root
+        self.last_record = record
+        return first, f"D{record.number}"
 
     def finish(self) -> dict[int, str]:
         self._finish_module()

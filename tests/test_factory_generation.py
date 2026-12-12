@@ -575,6 +575,80 @@ if TYPE_CHECKING:
         self.assertEqual(index.diagnostics, ())
         return config, contexts, modules, index
 
+    def test_editor_rechecks_packing_when_a_reserved_position_moves(self) -> None:
+        config, _, _, _ = self.multi_schema()
+        config = replace(
+            config,
+            schemas=(replace(config.schemas[0], scalars=()),),
+            client_directives=(),
+        )
+        context = SchemaContext(
+            "alpha",
+            build_schema(
+                "type D1_Foo { value: String } "
+                "type Query { value: String other: String }"
+            ),
+            "1",
+        )
+        header = "from generated.alpha import graphql\n"
+        b = 'b=graphql("{ b: value }")'
+        cache = EditorSchemaCache()
+        index = FragmentIndex((), ())
+        for changed in (False, True):
+            # The schema type D1_Foo rules out packing the module at slot 1.
+            # Moving that slot changes the layout of both unchanged neighbors.
+            modules = (
+                ModuleSnapshot(
+                    "p",
+                    "m0",
+                    "file:///m0.py",
+                    1,
+                    header
+                    + 'a=graphql("{ value }")\n'
+                    + ('d=graphql("{ d: value }")\n' if changed else ""),
+                ),
+                ModuleSnapshot(
+                    "p",
+                    "m1",
+                    "file:///m1.py",
+                    1,
+                    header
+                    + (" " * len(b) if changed else b)
+                    + '\nc=graphql("{ other }")\n',
+                ),
+            )
+            previous = index.documents
+            index = index_fragments(
+                resolve_project(
+                    modules, bindings=(project_bindings(config, project_id="p"),)
+                ),
+                schemas={("p", "alpha"): context},
+                previous_documents=previous,
+                unchanged_schemas=frozenset({("p", "alpha")}),
+            )
+            if changed:
+                for pos in (0, 2):
+                    self.assertIs(
+                        index.documents[pos].definitions, previous[pos].definitions
+                    )
+            prior, cache = cache, EditorSchemaCache()
+            results = [
+                generate_project_factory_artifacts(
+                    config,
+                    (context,),
+                    index,
+                    modules=modules,
+                    project_id="p",
+                    editor_stub_bytes=1024**2,
+                    editor_ast_module_bytes=1024**2,
+                    _editor_companion_file_limit=1,
+                    _editor_cache=pair,
+                )
+                for pair in ((prior, cache), None)
+            ]
+            self.assertEqual(results[0].diagnostics, ())
+            self.assertEqual(results[0], results[1])
+
     def test_editor_reuses_completed_layout_after_pool_fallback(self) -> None:
         config, contexts, modules, index = self.multi_schema()
 
