@@ -6,8 +6,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from dataclasses import replace
+from dataclasses import fields, replace
 from pathlib import Path
+from unittest.mock import patch
 
 from graphql import (
     FieldNode,
@@ -15,6 +16,7 @@ from graphql import (
     ListValueNode,
     OperationDefinitionNode,
     parse,
+    print_ast,
 )
 
 from graphql_desk import gql
@@ -116,6 +118,32 @@ class LiteralAstTests(unittest.TestCase):
                 singletons[number], render_document_ast_types(doc, name="Exact")
             )
 
+    def test_shared_fragment_suffix_keeps_numbering_and_imports(self) -> None:
+        shared = gql("fragment Shared on User { avatar { url } }")
+        tail = gql("fragment Tail on User { id }")
+        first = gql("fragment First on User { ...Shared ...Tail }", (shared, tail))
+        second = gql("query Read { user { ...First } }", (first,))
+        # A known fragment before a new definition must still count toward
+        # that definition's private node numbers.
+        new = gql("fragment New on User { name }")
+        mixed = gql("{ user { ...Shared ...New ...Tail } }", (shared, new, tail))
+        limit = len(render_document_ast_types(first.ast, name="Exact").encode())
+        stubs = EditorAstStubs(limit)
+        self.assertEqual(stubs.add(0, first.ast), (0, "D0"))
+        with patch("graphql_desk.literal_ast.fields", wraps=fields) as visited:
+            self.assertEqual(stubs.add(1, second.ast), (1, "D1"))
+        self.assertFalse(
+            any(
+                isinstance(c.args[0], FragmentDefinitionNode)
+                for c in visited.call_args_list
+            )
+        )
+        self.assertEqual(stubs.add(2, mixed.ast)[1], "D2")
+        fresh = EditorAstStubs(limit)
+        for number, document in enumerate((first, second, mixed)):
+            fresh.add(number, parse(print_ast(document.ast)))
+        self.assertEqual(stubs.finish(), fresh.finish())
+
     def test_identical_private_node_projections_share_declarations(self) -> None:
         document = parse("{ left { id name } right { id name } }")
         original = document.definitions
@@ -128,12 +156,16 @@ class LiteralAstTests(unittest.TestCase):
 
     def test_oversized_document_does_not_supply_symbols_to_later_stubs(self) -> None:
         shared = parse("{ shared }")
-        oversized = parse("{ shared " + " ".join(f"extra{i}" for i in range(25)) + " }")
-        limit = len(render_document_ast_types(shared, name="Exact").encode())
+        fragment = gql("fragment Extra on Query { extra0 }")
+        oversized = gql(
+            "{ shared ...Extra " + " ".join(f"extra{i}" for i in range(25)) + " }",
+            (fragment,),
+        ).ast
+        limit = len(render_document_ast_types(fragment.ast, name="Exact").encode())
         stubs = EditorAstStubs(limit)
         self.assertEqual(stubs.add(0, shared), (0, "D0"))
         self.assertEqual(stubs.add(1, oversized), (1, "ExactDocument"))
-        self.assertEqual(stubs.add(2, parse("{ extra0 }")), (2, "D2"))
+        self.assertEqual(stubs.add(2, fragment.ast), (2, "D2"))
         modules = stubs.finish()
         self.assertEqual(modules[1], render_document_ast_types(oversized, name="Exact"))
         self.assertNotIn("from .d1_ast", modules[2])

@@ -72,6 +72,15 @@ An edit to a fragment invalidates its dependent operations. Diagnostics are
 recomputed on errors. Source maps, job freshness and publication checks still
 run. This in-memory reuse requires no persistent cache.
 
+For editor artifacts, the worker can reuse a schema's last successful render
+when the schema context, ordered indexed documents, type mappings and their
+dependencies, package, directives, masking and file layout inputs still match.
+It checks each source and its diagnostics first and rebuilds project exports
+and helpers each time. A changed schema still renders as a unit. The worker
+retains at most 32 MiB of generated UTF-8 text across schemas for the next
+reply. Larger parts still render normally. This limit excludes metadata and
+working memory. Invalidation and explicit schema refresh discard the parts.
+
 The worker cannot prove that supplied document metadata is complete or current.
 The editor must recapture it, invalidate on new/closed/changed buffers, and check
 the latest job, cancellation, workspace epoch and trust after the final await

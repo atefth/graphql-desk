@@ -16,6 +16,7 @@ from graphql_desk.cli import OutputGenerationError, generate_output
 from graphql_desk.config import ProjectConfig, ScalarMapping, parse_project_config
 from graphql_desk.factory_generation import (
     ConfigDependency,
+    EditorSchemaCache,
     FactoryArtifacts,
     SchemaCoordinateDependency,
     generate_factory_artifacts,
@@ -573,6 +574,40 @@ if TYPE_CHECKING:
         )
         self.assertEqual(index.diagnostics, ())
         return config, contexts, modules, index
+
+    def test_editor_reuses_completed_layout_after_pool_fallback(self) -> None:
+        config, contexts, modules, index = self.multi_schema()
+
+        def generate(
+            previous: EditorSchemaCache, current: EditorSchemaCache
+        ) -> FactoryArtifacts:
+            return generate_project_factory_artifacts(
+                config,
+                contexts,
+                index,
+                modules=modules,
+                project_id="p",
+                editor_stub_bytes=1024**2,
+                editor_ast_module_bytes=1024**2,
+                _editor_cache=(previous, current),
+            )
+
+        saved = EditorSchemaCache()
+        with patch.object(
+            EditorTypedDicts, "grows_output", return_value=True
+        ) as fallback:
+            initial = generate(EditorSchemaCache(), saved)
+        self.assertEqual(fallback.call_count, 2)
+        self.assertEqual(initial.diagnostics, ())
+        with (
+            patch(
+                "graphql_desk.factory_generation.render_indexed_operation_types"
+            ) as render,
+            patch("graphql_desk.runtime.parse", wraps=parse) as parse_runtime,
+        ):
+            self.assertEqual(generate(saved, EditorSchemaCache()), initial)
+        render.assert_not_called()
+        parse_runtime.assert_not_called()
 
     def test_schema_validation_runs_once_per_factory_document(self) -> None:
         config, contexts, modules, index = self.multi_schema()

@@ -24,6 +24,7 @@ _HEADER = (
     "from graphql.language import ast as _ast\n\n"
 )
 _Projection = tuple[str, tuple[str, ...]]
+_FragmentSymbols = MutableMapping[int, tuple[FragmentDefinitionNode, str]]
 # Pyright rejects dense 1 MiB AST modules as too complex to analyze.
 _EDITOR_AST_TARGET_BYTES = 128 * 1024
 
@@ -69,6 +70,7 @@ def _append_document(
     declarations: list[str],
     projections: MutableMapping[_Projection, str],
     referenced: set[str] | None = None,
+    fragments: _FragmentSymbols | None = None,
 ) -> str:
     if any(
         not isinstance(definition, (OperationDefinitionNode, FragmentDefinitionNode))
@@ -76,6 +78,27 @@ def _append_document(
     ):
         raise ValueError("Only executable GraphQL definitions are supported")
     names: dict[tuple[int, bool], str] = {}
+    attributes_by_type: dict[type[Node], tuple[str, ...]] = {}
+
+    def definition_symbols(shared: _FragmentSymbols) -> list[str]:
+        # Skip only a known suffix. Earlier nodes count toward the names of
+        # later declarations, even when their projections have already appeared.
+        suffix: list[str] = []
+        for definition in reversed(document.definitions):
+            cached = shared.get(id(definition))
+            if cached is None:
+                break
+            suffix.append(cached[1])
+        symbols: list[str] = []
+        prefix_length = len(document.definitions) - len(suffix)
+        for definition in document.definitions[:prefix_length]:
+            symbol = declaration(definition)
+            symbols.append(symbol)
+            if isinstance(definition, FragmentDefinitionNode):
+                # Keep the frozen node alive so its ID cannot be recycled.
+                shared[id(definition)] = (definition, symbol)
+        symbols.extend(reversed(suffix))
+        return symbols
 
     def annotation(
         value: object, dependencies: set[str] | None, *, constant: bool = False
@@ -94,6 +117,15 @@ def _append_document(
         if isinstance(value, (str, bool, int)):
             return f"_Literal[{value!r}]"
         if isinstance(value, tuple):
+            if (
+                fragments is not None
+                and dependencies is not None
+                and value is document.definitions
+                and value
+            ):
+                symbols = definition_symbols(fragments)
+                dependencies.update(symbols)
+                return "tuple[" + ", ".join(symbols) + "]"
             items = cast(tuple[object, ...], value)
             return (
                 "tuple["
@@ -118,14 +150,17 @@ def _append_document(
         names[identity] = class_name
         dependencies: set[str] | None = set() if referenced is not None else None
         attributes = [f"    kind: _ClassVar[_Literal[{node.kind!r}]]"]
-        for attribute in fields(node):
-            value: object = getattr(node, attribute.name)
+        keys = attributes_by_type.get(type(node))
+        if keys is None:
+            keys = attributes_by_type[type(node)] = tuple(f.name for f in fields(node))
+        for attribute in keys:
+            value: object = getattr(node, attribute)
             const_attribute = constant or (
                 isinstance(node, VariableDefinitionNode)
-                and attribute.name in ("default_value", "directives")
+                and attribute in ("default_value", "directives")
             )
             annotation_text = annotation(value, dependencies, constant=const_attribute)
-            attributes.append(f"    {attribute.name}: {annotation_text}")
+            attributes.append(f"    {attribute}: {annotation_text}")
         base = type(node).__name__
         # The parser uses ordinary node classes even in const-annotated positions.
         if constant and base in {
@@ -164,6 +199,7 @@ class EditorAstStubs:
         self._first: int | None = None
         self._declarations: list[str] = []
         self._projections: dict[_Projection, str] = {}
+        self._fragments: dict[int, tuple[FragmentDefinitionNode, str]] = {}
         self._owners: dict[str, int] = {}
         self._imports: set[str] = set()
         self._bytes = len(_HEADER) - 1
@@ -185,6 +221,7 @@ class EditorAstStubs:
         first = number if self._first is None else self._first
         declarations: list[str] = []
         added: dict[_Projection, str] = {}
+        fragments: dict[int, tuple[FragmentDefinitionNode, str]] = {}
         referenced: set[str] = set()
         root = _append_document(
             document,
@@ -193,6 +230,7 @@ class EditorAstStubs:
             declarations,
             ChainMap(added, self._projections),
             referenced,
+            ChainMap(fragments, self._fragments),
         )
         imports = {
             f"from .d{owner}_ast import {name}\n"
@@ -212,6 +250,7 @@ class EditorAstStubs:
             return number, "ExactDocument"
         self._first = first
         self._projections.update(added)
+        self._fragments.update(fragments)
         self._owners.update(dict.fromkeys(added.values(), first))
         self._imports.update(imports)
         self._declarations.extend(declarations)

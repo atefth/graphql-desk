@@ -193,6 +193,45 @@ class _SchemaArtifacts:
     exports: tuple[_SourceExport, ...]
 
 
+@dataclass(frozen=True)
+class _RenderInputs:
+    documents: tuple[IndexedDocument, ...]
+    package: str
+    scalars: tuple[ScalarMapping, ...]
+    enums: tuple[tuple[str, str], ...]
+    mapping_sources: dict[str, tuple[ModuleDependency, ...]]
+    directives: tuple[str, ...]
+    disable_masking: bool
+    stub_bytes: int | None
+    ast_bytes: int
+    companions: frozenset[str]
+
+
+_SchemaParts = dict[
+    tuple[str, str], tuple[SchemaContext, _RenderInputs, _SchemaArtifacts]
+]
+
+
+@dataclass
+class EditorSchemaCache:
+    """Keep only successful, unassembled parts from the last editor reply."""
+
+    parts: _SchemaParts = field(default_factory=_SchemaParts)
+    remaining: int = 32 * 1024 * 1024
+
+    def remember(
+        self,
+        key: tuple[str, str],
+        context: SchemaContext,
+        inputs: _RenderInputs,
+        part: _SchemaArtifacts,
+    ) -> None:
+        size = sum(len(file.text.encode("utf-8")) for file in part.artifacts.files)
+        if size <= self.remaining:
+            self.remaining -= size
+            self.parts[key] = context, inputs, part
+
+
 def _identifier(value: str) -> bool:
     return (
         value.isidentifier()
@@ -866,6 +905,7 @@ def _generate_factory_artifacts(
     _share_editor_leaves: bool = True,
     _companion_sources: frozenset[str] = frozenset(),
     _editor_validations: EditorValidations | None = None,
+    _editor_cache: tuple[EditorSchemaCache, EditorSchemaCache] | None = None,
 ) -> _SchemaArtifacts:
     """Generate one schema's retained runtime/stub files without writing them.
 
@@ -945,7 +985,10 @@ def _generate_factory_artifacts(
             document.call.source, supplied, operation=document.call.operation
         )
         active.remove(identity)
-        carriers[identity] = value
+        # Only fragments can be supplied to another document. Retaining every
+        # operation would also pin its entire parser token stream.
+        if document.primary_fragment is not None:
+            carriers[identity] = value
         return value
 
     try:
@@ -1051,14 +1094,75 @@ def _generate_factory_artifacts(
                 or selected.kind == "fragment"
                 or selected not in document.definitions
                 or selected.document != identity
-                or carrier(document).operation_name != selected.name
             ):
                 raise ValueError("Indexed selected operation identity differs")
             errors = validate_originals(document)
             if errors:
                 rejected.add(identity)
                 diagnostics.extend(errors)
-            carrier(document)
+        # All source, mapping, precision and validation checks run on the new
+        # capture. Only reuse the pure render step, before cross-schema assembly.
+        render_inputs = None
+        cache_key = project_id, context.schema_name
+        if _editor_cache is not None and editor_asts is not None and not diagnostics:
+            render_inputs = _RenderInputs(
+                tuple(documents),
+                generated_package,
+                scalars,
+                enums,
+                mapping_sources,
+                client_directives,
+                disable_masking,
+                editor_stub_bytes,
+                editor_asts.max_bytes,
+                _companion_sources.intersection(
+                    d.call.module.module for d in documents
+                ),
+            )
+            cached = _editor_cache[0].parts.get(cache_key)
+            if (
+                cached is not None
+                and cached[0] is context
+                and cached[1] == render_inputs
+            ):
+                _editor_cache[1].remember(cache_key, context, render_inputs, cached[2])
+                return cached[2]
+
+        def finish(part: _SchemaArtifacts) -> _SchemaArtifacts:
+            if (
+                _editor_cache is not None
+                and render_inputs is not None
+                and not part.artifacts.diagnostics
+            ):
+                _editor_cache[1].remember(cache_key, context, render_inputs, part)
+            return part
+
+        def retry_layout(
+            share_leaves: bool, packed: frozenset[str]
+        ) -> _SchemaArtifacts:
+            # Cache the chosen layout under the original request, even if a
+            # second fallback is needed to fit the editor limits.
+            assert editor_asts is not None
+            files.clear()
+            return finish(
+                _generate_factory_artifacts(
+                    context,
+                    index,
+                    modules=modules,
+                    project_id=project_id,
+                    generated_package=generated_package,
+                    scalars=scalars,
+                    enums=enums,
+                    client_directives=client_directives,
+                    disable_masking=disable_masking,
+                    editor_stub_bytes=editor_stub_bytes,
+                    editor_asts=EditorAstStubs(editor_asts.max_bytes),
+                    _share_editor_leaves=share_leaves,
+                    _companion_sources=packed,
+                    _editor_validations=_editor_validations,
+                )
+            )
+
         representatives = {identity: identity for identity in owners}
         # Coalesced fragment views also make their consumers indistinguishable.
         changed = True
@@ -1154,6 +1258,12 @@ def _generate_factory_artifacts(
             call = document.call
             error_call = call
             identity = DocumentIdentity(call.module, call.range)
+            runtime = carrier(document)
+            if (
+                document.selected_operation is not None
+                and runtime.operation_name != document.selected_operation.name
+            ):
+                raise ValueError("Indexed selected operation identity differs")
             label = _pascal(call.binding) if call.binding else f"Inline{number}"
             if not _identifier(label):
                 raise ValueError("Document binding has no safe generated alias")
@@ -1365,7 +1475,6 @@ def _generate_factory_artifacts(
                         f"{name}Identity = {identity_type}[Literal[{key!r}]]\n"
                         f"{name}FragmentRef = {ref_type}[{name}Identity]\n"
                     )
-                runtime = carrier(document)
                 if editor_asts is None:
                     ast_number, ast_name = number, "ExactDocument"
                     put(path + "_ast.py", ast_runtime)
@@ -1494,24 +1603,7 @@ def _generate_factory_artifacts(
         if typed_dicts is not None:
             if typed_dicts.grows_output():
                 # Rarely, too few owners reuse the layouts to pay for the pool.
-                assert editor_asts is not None
-                files.clear()
-                return _generate_factory_artifacts(
-                    context,
-                    index,
-                    modules=modules,
-                    project_id=project_id,
-                    generated_package=generated_package,
-                    scalars=scalars,
-                    enums=enums,
-                    client_directives=client_directives,
-                    disable_masking=disable_masking,
-                    editor_stub_bytes=editor_stub_bytes,
-                    editor_asts=EditorAstStubs(editor_asts.max_bytes),
-                    _share_editor_leaves=False,
-                    _companion_sources=_companion_sources,
-                    _editor_validations=_editor_validations,
-                )
+                return retry_layout(False, _companion_sources)
             files[shared_path + ".py"] = files[shared_path + ".pyi"] = (
                 typed_dicts.initializer()
             )
@@ -1743,23 +1835,7 @@ def _generate_factory_artifacts(
                     fits_companions = False
                     break
             if not fits_companions:
-                assert editor_asts is not None
-                files.clear()
-                return _generate_factory_artifacts(
-                    context,
-                    index,
-                    modules=modules,
-                    project_id=project_id,
-                    generated_package=generated_package,
-                    scalars=scalars,
-                    enums=enums,
-                    client_directives=client_directives,
-                    disable_masking=disable_masking,
-                    editor_stub_bytes=editor_stub_bytes,
-                    editor_asts=EditorAstStubs(editor_asts.max_bytes),
-                    _share_editor_leaves=_share_editor_leaves,
-                    _editor_validations=_editor_validations,
-                )
+                return retry_layout(_share_editor_leaves, frozenset())
         named = _named_graphql_exports(context, documents, declarations, rejected)
         if named is not None:
             runtime_text, stub_text = named
@@ -1832,7 +1908,7 @@ def _generate_factory_artifacts(
                 mapping_dependencies=mapping_dependencies,
             )
         )
-    return _SchemaArtifacts(
+    part = _SchemaArtifacts(
         FactoryArtifacts(
             tuple(GeneratedFile(path, files[path]) for path in sorted(files)),
             tuple(diagnostics),
@@ -1840,6 +1916,7 @@ def _generate_factory_artifacts(
         ),
         tuple(exports),
     )
+    return finish(part)
 
 
 def _definition_owners(
@@ -2441,6 +2518,7 @@ def generate_project_factory_artifacts(
     editor_ast_module_bytes: int | None = None,
     _editor_companion_file_limit: int | None = None,
     _editor_validations: EditorValidations | None = None,
+    _editor_cache: tuple[EditorSchemaCache, EditorSchemaCache] | None = None,
 ) -> FactoryArtifacts:
     """Assemble all configured schemas atomically from trusted captured facts.
 
@@ -2545,6 +2623,7 @@ def generate_project_factory_artifacts(
             else None,
             _companion_sources=companion_sources,
             _editor_validations=_editor_validations,
+            _editor_cache=_editor_cache,
         )
         for name in sorted(settings)
     )
