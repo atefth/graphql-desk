@@ -2042,6 +2042,10 @@ test("workspace folder watchers follow additions and removals and refresh closed
   fixture.events.onDidOpenTextDocument.fire({ uri: Uri.file(markerTemporary) });
   fixture.events.onDidChangeTextDocument.fire({ document: { uri: Uri.file(markerTemporary), isDirty: true }, contentChanges: [{ rangeOffset: 0, rangeLength: 0 }] });
   assert.equal(invalidations, beforeGeneratedStub + 2, "Owned marker temporary files must not invalidate their own publication");
+  const receiptTemporary = markerTemporary.replace("-marker-", "-receipt-");
+  await fs.writeFile(receiptTemporary, "{}");
+  addedWatch.fire(Uri.file(receiptTemporary));
+  assert.equal(invalidations, beforeGeneratedStub + 2, "Owned receipt temporaries must not invalidate their publication");
   const foreignMarkerTemporary = path.join(path.dirname(generationDir), ".graphql-desk-not-a-uuid-marker-not-a-uuid.tmp");
   await fs.writeFile(foreignMarkerTemporary, "preserve me\n");
   addedWatch.fire(Uri.file(foreignMarkerTemporary));

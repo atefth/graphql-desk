@@ -37,7 +37,7 @@ function fixture(t: test.TestContext, onRemoved?: (file: string) => void, worksp
   fs.mkdirSync(root, { recursive: true });
   fs.writeFileSync(path.join(root, "user.txt"), "keep");
   const owned = new Map<string, string>();
-  const stagingOwned = new Map<string, { fingerprint: string; markerTemporary: string }>();
+  const stagingOwned = new Map<string, { fingerprint: string; markerTemporary: string; refreshOf?: string }>();
   const documents: MockDocument[] = [];
   const workspaceState = { isTrusted: true, textDocuments: documents, getWorkspaceFolder: () => ({ uri: { fsPath: workspace } }) };
   const vscode = {
@@ -48,7 +48,10 @@ function fixture(t: test.TestContext, onRemoved?: (file: string) => void, worksp
     async recordGeneration(directory, fingerprint) { owned.set(path.basename(directory), fingerprint); return true; },
     async forgetGeneration(directory, fingerprint) { if (owned.get(path.basename(directory)) === fingerprint) owned.delete(path.basename(directory)); return true; },
     ownsStaging(directory, fingerprint) { return stagingOwned.get(path.basename(directory))?.fingerprint === fingerprint; },
-    async recordStaging(directory, fingerprint, markerTemporary) { stagingOwned.set(path.basename(directory), { fingerprint, markerTemporary }); return this.ownsStaging(directory, fingerprint); },
+    async recordStaging(directory, fingerprint, markerTemporary, refreshOf) {
+      stagingOwned.set(path.basename(directory), { fingerprint, markerTemporary, ...(refreshOf === undefined ? {} : { refreshOf }) });
+      return this.ownsStaging(directory, fingerprint);
+    },
     async forgetStaging(directory, fingerprint) { if (stagingOwned.get(path.basename(directory))?.fingerprint === fingerprint) stagingOwned.delete(path.basename(directory)); return true; },
     stagingEntries() { return Object.fromEntries(stagingOwned); },
     async selectGeneration(directory, isCurrent = () => true, verification) {
@@ -333,6 +336,169 @@ test("deduplicates only when both captured inputs and generated stubs match", as
   assert.ok(latest.manifest.savedSourceFingerprint);
   assert.match(latest.manifest.savedSourceFingerprint, /^[a-f0-9]{64}$/);
   assert.ok(latest.manifest.files.some(item => item.path === "graphql_desk_generated/_documents/default/d0.pyi"));
+});
+
+test("metadata updates keep the selected stubs and open readers stable until the payload changes", async t => {
+  const f = fixture(t);
+  const packages = files("str");
+  await publish(f, packages, "first");
+  const first = f.publisher.current(f.managed)[0];
+  const select = t.mock.method(f.managed, "selectGeneration");
+  const input = "1".repeat(64), saved = "2".repeat(64);
+  const updated = operationManifest();
+  updated[0].operations[0].owner.module.version++;
+  const stub = path.join(first.directory, "graphql_desk_generated/default.pyi");
+  f.workspaceState.textDocuments.push({ uri: f.vscode.Uri.file(stub), isDirty: false });
+  const reader = await fs.promises.open(stub, "r");
+  try {
+    assert.equal(await publish(f, packages, "input", () => true, input), true);
+    const refresh = (id: string, operations: Manifest) =>
+      f.publisher.publish(packages, id, () => true, f.managed, input, saved, operations);
+    assert.equal(await refresh("saved", operationManifest()), true);
+    assert.equal(await f.publisher.recover(f.managed, packages, () => true, input, saved, updated), false);
+    const before = f.publisher.current(f.managed)[0];
+    assert.deepEqual(before.manifest.operationManifest, operationManifest());
+    assert.equal(await refresh("version", updated), true);
+    const current = f.publisher.current(f.managed)[0];
+    assert.equal(current.directory, first.directory);
+    assert.equal(current.manifest.inputFingerprint, input);
+    assert.equal(current.manifest.savedSourceFingerprint, saved);
+    assert.deepEqual(current.manifest.operationManifest, updated);
+    assert.equal(current.manifest.analysisId, "version");
+    for (const { file, identity } of first.files.values()) {
+      const now = fs.statSync(file);
+      assert.deepEqual([now.dev, now.ino, now.mtimeMs], [identity.dev, identity.ino, identity.mtimeMs]);
+    }
+    assert.equal(await refresh("exact", updated), false);
+    assert.equal(f.publisher.verification(f.managed)?.analysisId, "exact");
+    assert.deepEqual(fs.readFileSync(path.join(first.directory, "complete.json")), current.manifestBytes);
+    assert.equal(select.mock.callCount(), 0);
+    assert.deepEqual(f.managed.stagingEntries(), {});
+    assert.deepEqual(fs.readdirSync(path.dirname(first.directory)), [first.manifest.id]);
+    assert.equal(await f.publisher.publish(files("int"), "changed", () => true, f.managed, input, saved, updated), true);
+    assert.equal(select.mock.callCount(), 1);
+    assert.notEqual(f.publisher.verification(f.managed)?.directory, first.directory);
+    assert.match(await reader.readFile("utf8"), /selected: str/);
+    assert.deepEqual(fs.readFileSync(path.join(first.directory, "complete.json")), current.manifestBytes);
+  } finally { await reader.close(); }
+});
+
+for (const isDirty of [false, true]) {
+  test(`an open ${isDirty ? "dirty" : "clean"} receipt forces normal generation rotation`, async t => {
+    const f = fixture(t);
+    await publish(f, files("str"), "first");
+    const first = f.publisher.current(f.managed)[0];
+    const manifest = path.join(first.directory, "complete.json");
+    f.workspaceState.textDocuments.push({ uri: f.vscode.Uri.file(manifest), isDirty });
+    assert.equal(await publish(f, files("str"), "next", () => true, "3".repeat(64)), true);
+    assert.notEqual(path.resolve(f.workspace, f.managed.selectedSetting), first.directory);
+    assert.deepEqual(fs.readFileSync(manifest), first.manifestBytes);
+    assert.deepEqual(f.managed.stagingEntries(), {});
+  });
+}
+
+for (const change of ["superseded", "revoked", "reselected", "disowned", "manifest replaced"]) {
+  test(`metadata refresh checks ownership after staging: ${change}`, async t => {
+    const f = fixture(t);
+    await publish(f, files("str"), "first");
+    const first = f.publisher.current(f.managed)[0];
+    const manifest = path.join(first.directory, "complete.json");
+    const record = f.managed.recordStaging.bind(f.managed);
+    let current = true, staged = false;
+    f.managed.recordStaging = async (...args) => {
+      const recorded = await record(...args);
+      assert.equal(args[0], first.directory);
+      assert.equal(args[3], first.manifestFingerprint);
+      assert.match(args[2], /^\.graphql-desk-[0-9a-f-]{36}-receipt-[0-9a-f-]{36}\.tmp$/);
+      staged = true;
+      if (change === "superseded") current = false;
+      if (change === "revoked") f.managed.stillOwnsSetting = () => false;
+      if (change === "reselected") f.managed.selectedSetting = ".graphql-desk/typings";
+      if (change === "disowned") await f.managed.forgetGeneration(first.directory, first.manifestFingerprint);
+      if (change === "manifest replaced") {
+        fs.renameSync(manifest, path.join(f.workspace, "original.json"));
+        fs.writeFileSync(manifest, first.manifestBytes);
+      }
+      return recorded;
+    };
+    const attempt = publish(f, files("str"), "stale", () => current, "4".repeat(64));
+    if (change === "superseded") assert.equal(await attempt, false);
+    else await assert.rejects(attempt, Error);
+    assert.ok(staged);
+    assert.deepEqual(fs.readFileSync(manifest), first.manifestBytes);
+    assert.equal(path.resolve(f.workspace, f.managed.selectedSetting), change === "reselected" ? f.root : first.directory);
+    assert.deepEqual(fs.readdirSync(path.dirname(first.directory)), [first.manifest.id]);
+    assert.deepEqual(f.managed.stagingEntries(), {});
+  });
+}
+
+test("restart verifies and registers a committed metadata refresh before rotating", async t => {
+  const f = fixture(t);
+  await publish(f, files("str"), "first");
+  const first = f.publisher.current(f.managed)[0];
+  const input = "5".repeat(64);
+  const register = f.managed.recordGeneration;
+  f.managed.recordGeneration = async () => { throw new Error("interrupted registration"); };
+  await assert.rejects(publish(f, files("str"), "committed", () => true, input), /interrupted registration/);
+  f.managed.recordGeneration = register;
+  const committed = generationFiles(f.vscode, f.workspace, first.directory);
+  assert.equal(committed.manifest.inputFingerprint, input);
+  assert.equal(f.managed.ownsGeneration(first.directory, first.manifestFingerprint), true);
+  const pending = f.managed.stagingEntries()[first.manifest.id];
+  assert.equal(pending.refreshOf, first.manifestFingerprint);
+  assert.equal(pending.fingerprint, committed.manifestFingerprint);
+  const restarted = createAnalysisGenerations(f.vscode, f.workspace, f.root);
+  assert.equal(await publish({ ...f, publisher: restarted }, files("str"), "restart", () => true, input), false);
+  assert.equal(restarted.verification(f.managed)?.directory, first.directory);
+  assert.equal(f.managed.ownsGeneration(first.directory, committed.manifestFingerprint), true);
+  assert.deepEqual(f.managed.stagingEntries(), {});
+  assert.deepEqual(fs.readdirSync(path.dirname(first.directory)), [first.manifest.id]);
+});
+
+for (const altered of [false, true]) {
+  test(`restart ${altered ? "preserves an edited" : "removes an intact"} uncommitted receipt temporary`, async t => {
+    const f = fixture(t);
+    await publish(f, files("str"), "first");
+    const first = f.publisher.current(f.managed)[0];
+    const temporary = markerTemporaryName.replace("-marker-", "-receipt-");
+    const file = path.join(path.dirname(first.directory), temporary);
+    const bytes = Buffer.from(first.manifestBytes.toString("utf8").replace(first.manifest.inputFingerprint, "6".repeat(64)));
+    const pending = createHash("sha256").update(bytes).digest("hex");
+    await f.managed.recordStaging(first.directory, pending, temporary, first.manifestFingerprint);
+    fs.writeFileSync(file, altered ? "user data" : bytes);
+    const restarted = createAnalysisGenerations(f.vscode, f.workspace, f.root);
+    assert.equal(await recover(restarted, f.managed, files("str")), false);
+    if (altered) assert.equal(fs.readFileSync(file, "utf8"), "user data");
+    else {
+      assert.equal(fs.existsSync(file), false);
+      assert.equal(f.managed.ownsStaging(first.directory, pending), false);
+    }
+    assert.deepEqual(fs.readFileSync(path.join(first.directory, "complete.json")), first.manifestBytes);
+    assert.equal(f.managed.ownsGeneration(first.directory, first.manifestFingerprint), true);
+  });
+}
+
+test("an open receipt temporary defers retirement until it can be safely cleaned", async t => {
+  const f = fixture(t);
+  await publish(f, files("str"), "first");
+  const first = f.publisher.current(f.managed)[0];
+  const temporary = markerTemporaryName.replace("-marker-", "-receipt-");
+  const file = path.join(path.dirname(first.directory), temporary);
+  const bytes = Buffer.from(first.manifestBytes.toString("utf8").replace(first.manifest.inputFingerprint, "6".repeat(64)));
+  const pending = createHash("sha256").update(bytes).digest("hex");
+  await f.managed.recordStaging(first.directory, pending, temporary, first.manifestFingerprint);
+  fs.writeFileSync(file, bytes);
+  const document = { uri: f.vscode.Uri.file(file), isDirty: false, isClosed: false };
+  f.workspaceState.textDocuments.push(document);
+  await publish(f, files("int"), "second");
+  await publish(f, files("bool"), "third");
+  assert.deepEqual(fs.readFileSync(file), bytes);
+  assert.ok(fs.existsSync(first.directory));
+  document.isClosed = true;
+  await publish(f, files("float"), "fourth");
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(fs.existsSync(first.directory), false);
+  assert.deepEqual(f.managed.stagingEntries(), {});
 });
 
 test("reselecting an exact snapshot keeps it readable across the next selection", async t => {
