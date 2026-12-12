@@ -63,6 +63,38 @@ const original = [
   { relative_path: "graphql_desk_generated/default_ast.pyi", text: "class Exact: ...\n" },
 ];
 
+test("package verification, update and cleanup preserve an adjacent 64-bit file ID", async t => {
+  const f = fixture(t);
+  const file = path.join(f.root, original[0].relative_path);
+  const first = 2n ** 55n;
+  let id = first;
+  const lstat = fs.lstatSync;
+  t.mock.method(fs, "lstatSync", (target: string, options?: fs.StatOptions) => {
+    const stat = lstat(target, options);
+    if (target === file) stat!.ino = options?.bigint ? id : Number(id);
+    return stat;
+  });
+  const fstat = fs.fstatSync;
+  t.mock.method(fs, "fstatSync", (fd: number, options?: fs.StatOptions) => {
+    const stat = fstat(fd, options);
+    if (fs.existsSync(file) && stat!.ino === lstat(file, options)!.ino) {
+      stat!.ino = options?.bigint ? id : Number(id);
+    }
+    return stat;
+  });
+  const handle = f.make(original);
+  assert.ok(handle.verifyExact(original));
+  const bytes = fs.readFileSync(file);
+  fs.renameSync(file, path.join(f.workspace, "before.pyi"));
+  fs.writeFileSync(file, bytes);
+  id += 1n;
+  assert.equal(Number(first), Number(id));
+  assert.throws(() => handle.verifyExact(original), /changed externally/);
+  await assert.rejects(handle.publish([], () => true), /changed externally/);
+  await assert.rejects(handle.cleanup(), /changed externally/);
+  assert.deepEqual(fs.readFileSync(file), bytes);
+});
+
 test("read-only publication proof requires exact owned files and preserves foreign content", t => {
   const f = fixture(t);
   const handle = f.make(original);

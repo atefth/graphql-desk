@@ -22,11 +22,11 @@ type StagingMarker = { owner: string; format: number; id: string; sequence: numb
 type GenerationManifest = { owner: string; format: number; id: string; sequence: number; analysisId?: unknown;
   inputFingerprint: string; savedSourceFingerprint?: string; artifactFingerprint: string; files: FileDigest[];
   operationManifest: OperationManifest };
-type ReadArtifact = { file: string; bytes: Buffer; identity: fs.Stats };
+type ReadArtifact = { file: string; bytes: Buffer; identity: fs.BigIntStats };
 type ReadGeneration = { directory: string; manifest: GenerationManifest; manifestFingerprint: string;
   operationFingerprint: string;
-  files: Map<string, ReadArtifact>; directories: Map<string, fs.Stats>; manifestBytes: Buffer;
-  manifestIdentity: fs.Stats; identity: fs.Stats; verify(): ReadGeneration };
+  files: Map<string, ReadArtifact>; directories: Map<string, fs.BigIntStats>; manifestBytes: Buffer;
+  manifestIdentity: fs.BigIntStats; identity: fs.BigIntStats; verify(): ReadGeneration };
 type StagingRecord = { fingerprint?: string; markerTemporary?: string; refreshOf?: string };
 type ManagedRoot = { readonly ownsSetting: boolean; readonly selectedSetting: string;
   ownsGeneration(directory: string, fingerprint: string): boolean;
@@ -69,7 +69,8 @@ const inside = (root: string, value: string) => {
   const relative = path.relative(root, value);
   return relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`));
 };
-const same = (left: fs.Stats, right: fs.Stats) => left.dev === right.dev && left.ino === right.ino;
+const fileStat = (file: string) => fs.lstatSync(file, { bigint: true });
+const same = (left: fs.BigIntStats, right: fs.BigIntStats) => left.dev === right.dev && left.ino === right.ino;
 
 const exactKeys = <K extends string>(value: unknown, keys: readonly K[]): value is Record<K, unknown> => (value as boolean) && Object.getPrototypeOf(value) === Object.prototype &&
   Object.keys(value as object).sort().join(",") === [...keys].sort().join(",");
@@ -78,8 +79,8 @@ const validArtifactPath = (value: unknown): value is string => typeof value === 
   (["graphql_desk-stubs/__init__.pyi", "graphql_desk-stubs/typed_document.pyi", "graphql_desk-stubs/fragment_refs.pyi",
     "graphql_desk-stubs/testing.pyi", "graphql_desk-stubs/py.typed"].includes(value) ||
     value.split("/").every((part, index) => /^[A-Za-z_]\w*$/.test(part) || index === value.split("/").length - 1 && /^[A-Za-z_]\w*\.pyi?$/.test(part)) && /\.pyi?$/.test(value));
-function readStagingMarker(markerPath: string, id: string): { marker: StagingMarker; bytes: Buffer; identity: fs.Stats; fingerprint: string } {
-  const stat = fs.lstatSync(markerPath);
+function readStagingMarker(markerPath: string, id: string): { marker: StagingMarker; bytes: Buffer; identity: fs.BigIntStats; fingerprint: string } {
+  const stat = fileStat(markerPath);
   if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 8 * 1024 * 1024) throw new Error("Invalid staging marker");
   const bytes = fs.readFileSync(markerPath);
   const marker: unknown = JSON.parse(bytes.toString("utf8"));
@@ -232,10 +233,10 @@ function readOperations(format: number, value: unknown, bytes: Buffer): Operatio
 function generationFiles(vscode: GenerationHost, workspace: string, directory: string, expectedKey: SnapshotKey | undefined): ReadGeneration | null;
 function generationFiles(vscode: GenerationHost, workspace: string, directory: string): ReadGeneration;
 function generationFiles(vscode: GenerationHost, workspace: string, directory: string, expectedKey?: SnapshotKey): ReadGeneration | null {
-  const directoryIdentity = fs.lstatSync(directory);
+  const directoryIdentity = fileStat(directory);
   if (directoryIdentity.isSymbolicLink() || !directoryIdentity.isDirectory()) throw new Error("Invalid generation directory");
   const manifestPath = path.join(directory, MANIFEST);
-  const stat = fs.lstatSync(manifestPath);
+  const stat = fileStat(manifestPath);
   if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_GENERATION_MANIFEST_BYTES) throw new Error("Invalid generation manifest");
   const manifestBytes = fs.readFileSync(manifestPath);
   const raw: (Omit<GenerationManifest, "operationManifest"> & { operationManifest: unknown }) | null = JSON.parse(manifestBytes.toString("utf8"));
@@ -282,7 +283,7 @@ function generationFiles(vscode: GenerationHost, workspace: string, directory: s
   for (const group of manifest.operationManifest) for (const operation of group.operations) {
     if (operation.declaration_path && !expected.has(operation.declaration_path)) throw new Error("Generation operation declaration is missing");
   }
-  const directories = new Map<string, fs.Stats>();
+  const directories = new Map<string, fs.BigIntStats>();
   let totalBytes = 0;
   let filesRead = 0;
   function visit(folder: string, relative = "") {
@@ -290,7 +291,7 @@ function generationFiles(vscode: GenerationHost, workspace: string, directory: s
     try {
       for (let entry; (entry = entries.readSync()); ) {
         const file = path.join(folder, entry.name);
-        const child = fs.lstatSync(file);
+        const child = fileStat(file);
         if (child.isSymbolicLink()) throw new Error("Generation contains a symbolic link; preserved");
         const childRelative = relative ? `${relative}/${entry.name}` : entry.name;
         if (child.isDirectory()) {
@@ -309,13 +310,13 @@ function generationFiles(vscode: GenerationHost, workspace: string, directory: s
         }
         const sha256 = expected.get(childRelative);
         if (typeof sha256 !== "string") throw new Error("Generation contains foreign files; preserved");
-        if (!child.isFile() || child.size > MAX_FILE_BYTES + 160 || totalBytes + child.size > MAX_TOTAL_BYTES) {
+        if (!child.isFile() || child.size > MAX_FILE_BYTES + 160 || child.size > MAX_TOTAL_BYTES - totalBytes) {
           throw new Error("Invalid generated file");
         }
         const bytes = fs.readFileSync(file);
         totalBytes += bytes.length;
         const marker = childRelative === "graphql_desk-stubs/py.typed";
-        if (bytes.length !== child.size || digest(bytes) !== sha256 || (marker ? bytes.toString("utf8") !== "partial\n" :
+        if (BigInt(bytes.length) !== child.size || digest(bytes) !== sha256 || (marker ? bytes.toString("utf8") !== "partial\n" :
           !bytes.subarray(0, 36).toString("utf8").startsWith("# Generated by GraphQL Desk;"))) throw new Error("Generation artifact changed");
         expected.set(childRelative, { file, bytes, identity: child });
         filesRead += 1;
@@ -323,10 +324,10 @@ function generationFiles(vscode: GenerationHost, workspace: string, directory: s
     } finally { entries.closeSync(); }
   }
   visit(directory);
-  if (filesRead !== expected.size || !same(directoryIdentity, fs.lstatSync(directory))) throw new Error("Generation inventory changed; preserved");
-  const currentManifest = fs.lstatSync(manifestPath);
+  if (filesRead !== expected.size || !same(directoryIdentity, fileStat(directory))) throw new Error("Generation inventory changed; preserved");
+  const currentManifest = fileStat(manifestPath);
   if (!currentManifest.isFile() || !same(stat, currentManifest) || stat.size !== currentManifest.size ||
-      stat.mtimeMs !== currentManifest.mtimeMs || stat.ctimeMs !== currentManifest.ctimeMs) {
+      stat.mtimeNs !== currentManifest.mtimeNs || stat.ctimeNs !== currentManifest.ctimeNs) {
     throw new Error("Generation manifest changed; preserved");
   }
   const fingerprint = digest(Buffer.from(JSON.stringify(manifest.files.map(({ path, sha256 }) => ({ path, sha256 }))
@@ -346,20 +347,20 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
   const generationsRoot = path.join(root, "generations");
   let publicationQueue: Promise<unknown> = Promise.resolve();
   let selectedProof: SelectionProof | undefined;
-  const initialRoot = fs.lstatSync(root);
+  const initialRoot = fileStat(root);
   if (initialRoot.isSymbolicLink() || !initialRoot.isDirectory()) throw new Error("Analysis generation root is not safe");
-  const workspaceStat = fs.lstatSync(workspace);
+  const workspaceStat = fileStat(workspace);
   if (workspaceStat.isSymbolicLink() || !workspaceStat.isDirectory()) throw new Error("Workspace path is not safe");
-  const rootAncestors: [string, fs.Stats][] = [[workspace, workspaceStat]];
+  const rootAncestors: [string, fs.BigIntStats][] = [[workspace, workspaceStat]];
   let ancestor = workspace;
   for (const part of path.relative(workspace, root).split(path.sep).filter(Boolean)) {
     ancestor = path.join(ancestor, part);
-    const stat = fs.lstatSync(ancestor);
+    const stat = fileStat(ancestor);
     if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("Analysis generation ancestor is not safe");
     rootAncestors.push([ancestor, stat]);
   }
   try { fs.mkdirSync(generationsRoot); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-  const parentIdentity = fs.lstatSync(generationsRoot);
+  const parentIdentity = fileStat(generationsRoot);
   if (parentIdentity.isSymbolicLink() || !parentIdentity.isDirectory()) throw new Error("Analysis generations directory is not safe");
   rootAncestors.push([generationsRoot, parentIdentity]);
 
@@ -379,10 +380,10 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     const owner = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(root));
     if (vscode.workspace.isTrusted !== true || !owner || normalized(owner.uri.fsPath) !== normalized(workspace) ||
         rootAncestors.some(([directory, original]) => {
-          const current = fs.lstatSync(directory);
+          const current = fileStat(directory);
           return current.isSymbolicLink() || !current.isDirectory() || !same(original, current);
-        }) || !same(workspaceStat, fs.lstatSync(workspace)) || !same(initialRoot, fs.lstatSync(root)) ||
-        !same(parentIdentity, fs.lstatSync(generationsRoot))) throw new Error("Analysis generation root changed; preserved");
+        }) || !same(workspaceStat, fileStat(workspace)) || !same(initialRoot, fileStat(root)) ||
+        !same(parentIdentity, fileStat(generationsRoot))) throw new Error("Analysis generation root changed; preserved");
   }
 
   function rememberSelection({ directory, manifestFingerprint, identity, manifestIdentity }: Pick<ReadGeneration, "directory" | "manifestFingerprint" | "identity" | "manifestIdentity">, analysisId: unknown) {
@@ -395,7 +396,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
         path.resolve(workspace, managed.selectedSetting) !== proof.directory ||
         !managed.ownsGeneration(proof.directory, proof.manifestFingerprint)) return null;
     verifyRoot();
-    const directory = fs.lstatSync(proof.directory);
+    const directory = fileStat(proof.directory);
     if (directory.isSymbolicLink() || !directory.isDirectory() || !same(directory, proof.identity)) return null;
     const checked = generationFiles(vscode, workspace, proof.directory);
     if (checked.manifestFingerprint !== proof.manifestFingerprint || !same(checked.identity, proof.identity) ||
@@ -420,13 +421,13 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     let identity;
     let bytes;
     try {
-      identity = fs.lstatSync(temporary);
+      identity = fileStat(temporary);
       if (identity.isSymbolicLink() || !identity.isFile() || identity.size > 8 * 1024 * 1024) return false;
       bytes = fs.readFileSync(temporary);
     } catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
     if (hasDirtyDocument(temporary)) return false;
     verifyRoot();
-    const current = fs.lstatSync(temporary);
+    const current = fileStat(temporary);
     if (!same(identity, current) || current.isSymbolicLink() || !bytes.equals(fs.readFileSync(temporary))) return false;
     fs.unlinkSync(temporary);
     return true;
@@ -443,14 +444,14 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     const markerOwned = managed.ownsStaging?.(directory, marker.fingerprint) === true;
     let directoryStat;
     try {
-      directoryStat = fs.lstatSync(directory);
+      directoryStat = fileStat(directory);
       if (directoryStat.isSymbolicLink() || !directoryStat.isDirectory()) return false;
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false; }
     if (!cleanupStagingTemporary(managed, id, marker.fingerprint)) return false;
     if (!directoryStat) {
       if (!markerOwned) return false;
       verifyRoot();
-      const current = fs.lstatSync(markerPath);
+      const current = fileStat(markerPath);
       if (!same(marker.identity, current) || !marker.bytes.equals(fs.readFileSync(markerPath)) || hasDirtyDocument(markerPath)) return false;
       fs.unlinkSync(markerPath);
       await managed.forgetStaging?.(directory, marker.fingerprint);
@@ -467,7 +468,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       if (!managed.ownsGeneration(directory, completed.manifestFingerprint) &&
           !await managed.recordGeneration(directory, completed.manifestFingerprint)) return false;
       verifyRoot();
-      const current = fs.lstatSync(markerPath);
+      const current = fileStat(markerPath);
       if (!same(marker.identity, current) || !marker.bytes.equals(fs.readFileSync(markerPath)) || hasDirtyDocument(markerPath)) return false;
       fs.unlinkSync(markerPath);
       await managed.forgetStaging?.(directory, marker.fingerprint);
@@ -480,8 +481,8 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       let parent = path.posix.dirname(relative);
       while (parent !== ".") { expectedDirectories.add(parent); parent = path.posix.dirname(parent); }
     }
-    const files: { file: string; bytes: Buffer; stat: fs.Stats }[] = [];
-    const directories: { file: string; stat: fs.Stats }[] = [];
+    const files: { file: string; bytes: Buffer; stat: fs.BigIntStats }[] = [];
+    const directories: { file: string; stat: fs.BigIntStats }[] = [];
     let safe = true;
     const uuidPattern = "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}";
     const stagingPattern = new RegExp(`^\\.graphql-desk-${marker.marker.token}-([0-9a-f]{16})-${uuidPattern}\\.tmp$`, "i");
@@ -489,7 +490,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     function visit(folder: string, relative = "") {
       for (const name of fs.readdirSync(folder)) {
         const file = path.join(folder, name);
-        const stat = fs.lstatSync(file);
+        const stat = fileStat(file);
         if (stat.isSymbolicLink()) { safe = false; return; }
         const childRelative = relative ? `${relative}/${name}` : name;
         if (stat.isDirectory()) {
@@ -530,22 +531,22 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     if (!safe) return false;
     for (const item of files) {
       verifyRoot();
-      const current = fs.lstatSync(item.file);
+      const current = fileStat(item.file);
       if (!same(item.stat, current) || current.isSymbolicLink() || !item.bytes.equals(fs.readFileSync(item.file))) return false;
       fs.unlinkSync(item.file);
     }
     for (const item of directories.reverse()) {
       verifyRoot();
-      const current = fs.lstatSync(item.file);
+      const current = fileStat(item.file);
       if (!same(item.stat, current) || current.isSymbolicLink() || fs.readdirSync(item.file).length) return false;
       fs.rmdirSync(item.file);
     }
     verifyRoot();
-    const currentDirectory = fs.lstatSync(directory);
+    const currentDirectory = fileStat(directory);
     if (!same(directoryStat, currentDirectory) || fs.readdirSync(directory).length) return false;
     fs.rmdirSync(directory);
     verifyRoot();
-    const currentMarker = fs.lstatSync(markerPath);
+    const currentMarker = fileStat(markerPath);
     if (!same(marker.identity, currentMarker) || !marker.bytes.equals(fs.readFileSync(markerPath)) || hasDirtyDocument(markerPath)) return false;
     fs.unlinkSync(markerPath);
     await managed.forgetStaging?.(directory, marker.fingerprint);
@@ -569,12 +570,12 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       managed.ownsGeneration(directory, fingerprint);
   }
 
-  function checkTemporary(file: string, fingerprint: string, created?: fs.Stats) {
-    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  function checkTemporary(file: string, fingerprint: string, created?: fs.BigIntStats) {
+    const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
     if (!stat) return false;
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_GENERATION_MANIFEST_BYTES ||
+    if (!stat.isFile() || stat.nlink !== 1n || stat.size > MAX_GENERATION_MANIFEST_BYTES ||
         created && !same(created, stat) || openFile(file) || hasDirtyDocument(file) ||
-        digest(fs.readFileSync(file)) !== fingerprint || !same(stat, fs.lstatSync(file))) {
+        digest(fs.readFileSync(file)) !== fingerprint || !same(stat, fileStat(file))) {
       throw new Error("Receipt temporary changed; preserved");
     }
     return true;
@@ -593,7 +594,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     const temporary = path.join(generationsRoot, markerTemporary);
     const generation = generationFiles(vscode, workspace, directory);
     const actual = generation.manifestFingerprint;
-    if (!receiptPending(managed, id, entry) || generation.manifestIdentity.nlink !== 1 ||
+    if (!receiptPending(managed, id, entry) || generation.manifestIdentity.nlink !== 1n ||
         actual !== refreshOf && actual !== fingerprint) throw new Error("Receipt changed; preserved");
     // A previous attempt can still have an open temporary when selection moves on.
     // Reconcile only the recorded hashes, without selecting the old generation.
@@ -622,7 +623,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     if (!isCurrent()) return null;
     if (!await managed.recordStaging(directory, fingerprint, markerTemporary, refreshOf)) throw new Error("Could not stage receipt");
     let committed = false;
-    let created: fs.Stats | undefined;
+    let created: fs.BigIntStats | undefined;
     try {
       if (!isCurrent()) return null;
       verifyRoot();
@@ -630,14 +631,14 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
           openFile(manifest) || openFile(temporary)) throw new Error("Receipt no longer writable");
       const fd = fs.openSync(temporary, "wx");
       try {
-        created = fs.fstatSync(fd);
+        created = fs.fstatSync(fd, { bigint: true });
         fs.writeFileSync(fd, bytes);
         fs.fsyncSync(fd);
       } finally { fs.closeSync(fd); }
       if (!isCurrent()) return null;
       verifyRoot();
       const before = selected.verify();
-      if (!sameInventory(selected, before) || before.manifestIdentity.nlink !== 1 || openFile(manifest) ||
+      if (!sameInventory(selected, before) || before.manifestIdentity.nlink !== 1n || openFile(manifest) ||
           !receiptPending(managed, id, entry) || !selectedAndOwned(managed, directory, refreshOf) ||
           !checkTemporary(temporary, fingerprint, created)) throw new Error("Receipt changed during staging; preserved");
       fs.renameSync(temporary, manifest);
@@ -675,7 +676,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       const directory = path.join(generationsRoot, id);
       let exists = true;
       try {
-        const stat = fs.lstatSync(directory);
+        const stat = fileStat(directory);
         if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") continue;
@@ -715,13 +716,13 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     if (vscode.workspace.textDocuments.some(document => !document.isClosed && document.uri.scheme === "file" &&
         inside(generationRoot, normalized(document.uri.fsPath)))) return false;
     if (!sameInventory(generation, generation.verify())) return false;
-    const generationNow = fs.lstatSync(generation.directory);
+    const generationNow = fileStat(generation.directory);
     if (generationNow.isSymbolicLink() || !same(generation.identity, generationNow)) throw new Error("Generation directory changed; preserved");
     for (const [relative, record] of generation.files) {
       verifyRoot();
-      if (!same(generation.identity, fs.lstatSync(generation.directory))) throw new Error("Generation directory changed; preserved");
+      if (!same(generation.identity, fileStat(generation.directory))) throw new Error("Generation directory changed; preserved");
       const file = path.join(generation.directory, ...relative.split("/"));
-      const now = fs.lstatSync(file);
+      const now = fileStat(file);
       if (now.isSymbolicLink() || !same(record.identity, now) || !record.bytes.equals(fs.readFileSync(file))) throw new Error("Generation artifact changed; preserved");
       if (vscode.workspace.textDocuments.some(document => document.isDirty && document.uri.fsPath && normalized(document.uri.fsPath) === normalized(file))) throw new Error("Generation contains user edits; preserved");
       fs.unlinkSync(file);
@@ -729,19 +730,19 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     }
     verifyRoot();
     const manifest = path.join(generation.directory, MANIFEST);
-    const manifestStat = fs.lstatSync(manifest);
+    const manifestStat = fileStat(manifest);
     if (manifestStat.isSymbolicLink() || !same(generation.manifestIdentity, manifestStat) || !generation.manifestBytes.equals(fs.readFileSync(manifest))) throw new Error("Generation manifest changed; preserved");
     fs.unlinkSync(manifest);
     onRemoved?.(manifest);
     // The verified inventory visits parents first, so remove it in reverse.
     for (const [relative, identity] of [...generation.directories].reverse()) {
       const directory = path.join(generation.directory, ...relative.split("/"));
-      const now = fs.lstatSync(directory);
+      const now = fileStat(directory);
       if (now.isSymbolicLink() || !same(identity, now) || fs.readdirSync(directory).length) throw new Error("Generation directory changed; preserved");
       fs.rmdirSync(directory);
       onRemoved?.(directory);
     }
-    const current = fs.lstatSync(generation.directory);
+    const current = fileStat(generation.directory);
     if (!same(generation.identity, current) || fs.readdirSync(generation.directory).length) throw new Error("Generation directory changed; preserved");
     fs.rmdirSync(generation.directory);
     onRemoved?.(generation.directory);
@@ -800,7 +801,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     const selected = candidates.find(item => normalized(item.directory) === previous);
     const exact = (item: ReadGeneration) => item.manifest.inputFingerprint === inputFingerprint &&
       item.manifest.savedSourceFingerprint === savedSourceFingerprint && item.operationFingerprint === stored.fingerprint;
-    if (selected && selected.manifest.format === stored.format && !exact(selected) && selected.manifestIdentity.nlink === 1 &&
+    if (selected && selected.manifest.format === stored.format && !exact(selected) && selected.manifestIdentity.nlink === 1n &&
         !openFile(path.join(selected.directory, MANIFEST)) && !managed.stagingEntries?.()[selected.manifest.id]) {
       const bytes = operationsBytes(stored.value);
       const operations = readOperations(stored.format, stored.value, bytes);
@@ -854,7 +855,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
     const handles: ReturnType<typeof createOwnedAnalysisArtifacts>[] = [];
     let completed = false;
     let manifestTemporary: string | undefined;
-    let temporaryIdentity: fs.Stats | undefined;
+    let temporaryIdentity: fs.BigIntStats | undefined;
     let stagingRecorded = false;
     try {
       if (!await managed.recordStaging(directory, markerFingerprint, markerTemporaryName)) {
@@ -868,12 +869,12 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       try { fs.writeFileSync(markerDescriptor, markerBytes); fs.fsyncSync(markerDescriptor); }
       finally { fs.closeSync(markerDescriptor); }
       fs.linkSync(markerTemporary, markerPath);
-      markerIdentity = fs.lstatSync(markerPath);
+      markerIdentity = fileStat(markerPath);
       fs.unlinkSync(markerTemporary);
       if (isCurrent() !== true) return false;
       verifyRoot();
       fs.mkdirSync(directory);
-      const directoryIdentity = fs.lstatSync(directory);
+      const directoryIdentity = fileStat(directory);
       for (const [packageName, files] of groups) {
         if (isCurrent() !== true) return false;
         handles.push(createOwnedAnalysisArtifacts(vscode, workspace, directory, packageName, files, stagingToken,
@@ -883,7 +884,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       verifyRoot();
       manifestTemporary = path.join(directory, `.graphql-desk-${stagingToken}-manifest-${randomUUID()}.tmp`);
       const descriptor = fs.openSync(manifestTemporary, "wx");
-      temporaryIdentity = fs.fstatSync(descriptor);
+      temporaryIdentity = fs.fstatSync(descriptor, { bigint: true });
       try { fs.writeFileSync(descriptor, manifestBytes); fs.fsyncSync(descriptor); }
       finally { fs.closeSync(descriptor); }
       if (isCurrent() !== true) return false;
@@ -895,7 +896,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       verifyRoot();
       if (!await managed.recordGeneration(directory, verified.manifestFingerprint)) return false;
       verifyRoot();
-      const currentMarker = fs.lstatSync(markerPath);
+      const currentMarker = fileStat(markerPath);
       if (!markerIdentity || !same(markerIdentity, currentMarker) || !markerBytes.equals(fs.readFileSync(markerPath)) || hasDirtyDocument(markerPath)) throw new Error("Analysis staging marker changed or is open with unsaved edits; preserved");
       fs.unlinkSync(markerPath);
       await managed.forgetStaging(directory, digest(markerBytes));
@@ -926,7 +927,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
       // Cancellation during staging needs the same ownership checks as a failed write.
       if (!completed) {
         if (manifestTemporary) try {
-          const stat = fs.lstatSync(manifestTemporary);
+          const stat = fileStat(manifestTemporary);
           const bytes = fs.readFileSync(manifestTemporary);
           if (!stat.isSymbolicLink() && stat.isFile() && temporaryIdentity && same(temporaryIdentity, stat) &&
               bytes.length <= manifestBytes.length && manifestBytes.subarray(0, bytes.length).equals(bytes) &&
@@ -936,7 +937,7 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
         try { await cleanupStagedGeneration(managed, `${id}${STAGING_SUFFIX}`); } catch { /* Preserve incomplete or changed staging data for manual inspection. */ }
         if (markerIdentity && !fs.existsSync(directory)) try {
           verifyRoot();
-          const current = fs.lstatSync(markerPath);
+          const current = fileStat(markerPath);
           const bytes = fs.readFileSync(markerPath);
           if (same(markerIdentity, current) && bytes.length <= markerBytes.length && markerBytes.subarray(0, bytes.length).equals(bytes) && !hasDirtyDocument(markerPath)) fs.unlinkSync(markerPath);
         } catch { /* Preserve unverified marker bytes. */ }
