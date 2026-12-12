@@ -1,0 +1,62 @@
+{
+  "sourceCommit": "cfe64f433bd29ff6f79e462596389b81c6e01aec",
+  "packages": [
+    {
+      "name": "gql.tada",
+      "version": "1.11.4",
+      "sha256": "daf61fcf419905a9057c7f2d7e308673682c163b962aa642fd73f2c007919583"
+    },
+    {
+      "name": "@0no-co/graphql.web",
+      "version": "1.3.4",
+      "sha256": "36d35942baceb6842fac14295c18af66dba397c5bde0d446384d74bcc5bd0748"
+    },
+    {
+      "name": "graphql",
+      "version": "16.12.0",
+      "sha256": "773eaea8a59184a68b2017a5c651835f484f5a40f993adc6cbc885058cc69ad2"
+    },
+    {
+      "name": "typescript",
+      "version": "5.9.3",
+      "sha256": "10e108c9cf7d5f2879053dff18515fb405abf2ccef63eaaf017d9c571687a1d3"
+    }
+  ],
+  "inputSha256": "9829688650f91d95bd3269da2818382dfc3626b05b6561b598a9a60743325e99",
+  "diagnostics": {
+    "minimal": null,
+    "null_filter": null,
+    "full": null,
+    "missing_required": 2345,
+    "wrong_variable": 2322,
+    "null_default": 2322,
+    "extra_variable": 2353,
+    "missing_input_key": 2741,
+    "bad_enum": 2322,
+    "null_list_member": 2322,
+    "selected_alias": null,
+    "original_name": 2339,
+    "wrong_result": 2345,
+    "nullable": null,
+    "unguarded_null": 2345,
+    "conditional": null,
+    "unselected_branch": 2339,
+    "selected_branch": null,
+    "wrong_branch": 2339,
+    "masked": 2339,
+    "read": null,
+    "wrong_read": 2345,
+    "ref": null,
+    "missing_ref": 2345,
+    "unguarded_conditional": 2345,
+    "list_reader": null,
+    "wrong_list_reader": 2345,
+    "scalar": null,
+    "wrong_scalar": 2769,
+    "scalar_null": 2345,
+    "input_scalar": null,
+    "bad_input_scalar": 2769,
+    "persisted_label": null,
+    "persisted_wrong_label": 2345
+  }
+}

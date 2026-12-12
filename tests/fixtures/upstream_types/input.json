@@ -1,0 +1,143 @@
+{
+  "schema": "enum Tier { BASIC PRO } input Filter { tier: Tier! labels: [String!]! } type User { id: ID! displayName: String! nickname: String score: Int! secret: String! } type Team { title: String! } union Hit = User | Team type Query { user(count: Int!, filter: Filter): User! hit: Hit! }",
+  "fragment": "fragment Card on User { secret }",
+  "query": "query Lookup($count: Int!, $filter: Filter, $show: Boolean! = true) { user(count: $count, filter: $filter) { id label: displayName nickname score @include(if: $show) ...Card } hit { __typename ... on User { id } ... on Team { title } } }",
+  "cases": {
+    "minimal": [
+      "variables({count: 2})",
+      "variables({'count': 2})"
+    ],
+    "null_filter": [
+      "variables({count: 2, filter: null})",
+      "variables({'count': 2, 'filter': None})"
+    ],
+    "full": [
+      "variables({count: 2, show: false, filter: {tier: \"PRO\", labels: [\"x\"]}})",
+      "variables({'count': 2, 'show': False, 'filter': {'tier': 'PRO', 'labels': ['x']}})"
+    ],
+    "missing_required": [
+      "variables({})",
+      "variables({})"
+    ],
+    "wrong_variable": [
+      "variables({count: \"2\"})",
+      "variables({'count': '2'})"
+    ],
+    "null_default": [
+      "variables({count: 2, show: null})",
+      "variables({'count': 2, 'show': None})"
+    ],
+    "extra_variable": [
+      "variables({count: 2, other: 1})",
+      "variables({'count': 2, 'other': 1})"
+    ],
+    "missing_input_key": [
+      "variables({count: 2, filter: {tier: \"BASIC\"}})",
+      "variables({'count': 2, 'filter': {'tier': 'BASIC'}})"
+    ],
+    "bad_enum": [
+      "variables({count: 2, filter: {tier: \"INVALID\", labels: []}})",
+      "variables({'count': 2, 'filter': {'tier': 'INVALID', 'labels': []}})"
+    ],
+    "null_list_member": [
+      "variables({count: 2, filter: {tier: \"PRO\", labels: [null]}})",
+      "variables({'count': 2, 'filter': {'tier': 'PRO', 'labels': [None]}})"
+    ],
+    "selected_alias": [
+      "text(user.label)",
+      "text(user['label'])"
+    ],
+    "original_name": [
+      "text(user.displayName)",
+      "text(user['displayName'])"
+    ],
+    "wrong_result": [
+      "integer(user.label)",
+      "integer(user['label'])"
+    ],
+    "nullable": [
+      "if (user.nickname !== null) text(user.nickname)",
+      "if user['nickname'] is not None: text(user['nickname'])"
+    ],
+    "unguarded_null": [
+      "text(user.nickname)",
+      "text(user['nickname'])"
+    ],
+    "conditional": [
+      "if (user.score !== undefined) integer(user.score)",
+      "if 'score' in user: integer(user['score'])"
+    ],
+    "unselected_branch": [
+      "text(hit.title)",
+      "text(hit['title'])"
+    ],
+    "selected_branch": [
+      "if (hit.__typename === \"Team\") text(hit.title)",
+      "if hit['__typename'] == 'Team': text(hit['title'])"
+    ],
+    "wrong_branch": [
+      "if (hit.__typename === \"User\") text(hit.title)",
+      "if hit['__typename'] == 'User': text(hit['title'])"
+    ],
+    "masked": [
+      "text(user.secret)",
+      "text(user['secret'])"
+    ],
+    "read": [
+      "text(readFragment(card, user).secret)",
+      "text(read_fragment(card, user)['secret'])"
+    ],
+    "wrong_read": [
+      "integer(readFragment(card, user).secret)",
+      "integer(read_fragment(card, user)['secret'])"
+    ],
+    "ref": [
+      "reference(user)",
+      "reference(user)"
+    ],
+    "missing_ref": [
+      "reference({})",
+      "reference({})"
+    ],
+    "unguarded_conditional": [
+      "integer(user.score)",
+      "integer(user.get('score'))"
+    ],
+    "list_reader": [
+      "text(readFragment(card, [user])[0].secret)",
+      "text(read_fragment(card, [user])[0]['secret'])"
+    ],
+    "wrong_list_reader": [
+      "integer(readFragment(card, [user])[0].secret)",
+      "integer(read_fragment(card, [user])[0]['secret'])"
+    ],
+    "scalar": [
+      "integer(graphql.scalar(\"Int\", 3))",
+      "integer(graphql.scalar('Int', 3))"
+    ],
+    "wrong_scalar": [
+      "graphql.scalar(\"Int\", \"3\")",
+      "graphql.scalar('Int', '3')"
+    ],
+    "scalar_null": [
+      "integer(graphql.scalar(\"Int\", null))",
+      "integer(graphql.scalar('Int', None))"
+    ],
+    "input_scalar": [
+      "graphql.scalar(\"Filter\", {tier:\"PRO\",labels:[]})",
+      "graphql.scalar('Filter', {'tier': 'PRO', 'labels': []})"
+    ],
+    "bad_input_scalar": [
+      "graphql.scalar(\"Filter\", {tier:\"UNKNOWN\",labels:[]})",
+      "graphql.scalar('Filter', {'tier': 'UNKNOWN', 'labels': []})"
+    ],
+    "persisted_label": [
+      "text(saved.user.label)",
+      "text(saved['user']['label'])"
+    ],
+    "persisted_wrong_label": [
+      "integer(saved.user.label)",
+      "integer(saved['user']['label'])"
+    ]
+  }
+}
