@@ -175,7 +175,8 @@ function planQuarantine(projects: Publication["projects"], manifest: OperationMa
   return { owners, projects: projects.flatMap(project => {
     const provenance = byProject.get(project.project);
     if (!provenance) return [];
-    const paths = new Set(provenance.filter(item => item.status === "precise").map(item => item.declaration_path));
+    const paths = new Set(provenance.filter(item => item.status === "precise").flatMap(item =>
+      [item.declaration_path, ...item.source_exports.map(entry => entry.relative_path)]));
     return [{ project: project.project, generated_package: project.generated_package, provenance,
       files: project.files.filter(file => file.relative_path.endsWith(".pyi") && paths.has(file.relative_path)) }];
   }) };

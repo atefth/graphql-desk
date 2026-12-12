@@ -10,6 +10,7 @@ import keyword
 import re
 import unicodedata
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from typing import Literal
 
 from graphql import GraphQLError, parse
@@ -296,10 +297,6 @@ class _Module:
         self.identity = ModuleDependency(
             snapshot.project, snapshot.module, snapshot.uri, snapshot.version
         )
-        self.lines = re.split(r"(?<=\n)|(?<=\r)(?!\n)", snapshot.source)
-        self.starts = [0]
-        for line in self.lines:
-            self.starts.append(self.starts[-1] + len(line))
         if parsed.tree is None:
             raise ValueError(parsed.error)
         self.tree = parsed.tree
@@ -457,14 +454,24 @@ class _Module:
         visitor.visit(node)
         return visitor.names
 
+    @cached_property
+    def _line_starts(self) -> list[int]:
+        # Type and parser lookups often need no spans. Index only physical
+        # Python newlines, without copying each line of a long GraphQL literal.
+        return [0, *(m.end() for m in re.finditer(r"\r\n?|\n", self.snapshot.source))]
+
     def span(self, node: ast.AST) -> Span:
         assert isinstance(node, (ast.expr, ast.stmt, ast.keyword))
         assert node.end_lineno is not None and node.end_col_offset is not None
 
         def offset(line: int, column: int) -> int:
-            return self.starts[line - 1] + len(
-                self.lines[line - 1].encode("utf-8")[:column].decode("utf-8")
-            )
+            start = self._line_starts[line - 1]
+            source = self.snapshot.source
+            if source.isascii():
+                return start + column
+            # A UTF-8 byte column bounds the number of source characters.
+            prefix = source[start : start + column].encode("utf-8")
+            return start + len(prefix[:column].decode("utf-8"))
 
         return Span(
             offset(node.lineno, node.col_offset),

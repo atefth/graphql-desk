@@ -845,7 +845,8 @@ export async function run() {
             const symbol = operations.doc?.declaration_symbol;
             const lines = stub.split(/\r?\n/);
             const target = typeof symbol === "string" ? lines.find(line => line.startsWith(`class ${symbol}(`)) : undefined;
-            const targetUsesUnavailableObject = Boolean(target?.includes("FixtureDocument[object, object, __graphql_desk_QuarantineMapping[str, object]]")
+            const targetUsesUnavailableObject = Boolean(target?.includes("FixtureDocument[__graphql_desk_Q, __graphql_desk_Q, __graphql_desk_QuarantineMapping[str, __graphql_desk_Q]]")
+              && lines.includes("from builtins import object as __graphql_desk_Q")
               && lines.includes("from collections.abc import Mapping as __graphql_desk_QuarantineMapping"));
             observed = { selectedGeneration, analysisId: manifest.analysisId, targetStatus: operations.doc?.status,
               siblingStatus: operations.other_doc?.status, targetUsesUnavailableObject };

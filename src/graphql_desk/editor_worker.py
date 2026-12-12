@@ -691,7 +691,9 @@ def _operation_provenance(
     for record in records:
         if not isinstance(record, OperationProvenance):
             raise ValueError("Invalid operation provenance")
-        serialized = asdict(record)
+        # Deep conversion walks the entire fragment closure only to discard
+        # those identities below. Copy the record and its flat leaves once.
+        serialized = vars(record).copy()
         serialized["owner"] = _provenance_identity(record.owner, utf16_positions)
         for field_name in ("direct_fragments", "definition_owners"):
             values = getattr(record, field_name)
@@ -705,16 +707,17 @@ def _operation_provenance(
             if record.canonical_owner is None
             else _provenance_identity(record.canonical_owner, utf16_positions)
         )
-        serialized["dependencies"] = [
-            {
-                "project": item.project,
-                "module": item.module,
-                "uri": item.uri,
-                "version": item.version,
-            }
-            for item in record.dependencies
+        serialized["dependencies"] = [vars(item).copy() for item in record.dependencies]
+        serialized["source_exports"] = [
+            vars(item).copy() for item in record.source_exports
         ]
-        serialized["source_exports"] = [asdict(item) for item in record.source_exports]
+        for key, items in (
+            ("mapping_dependencies", record.mapping_dependencies),
+            ("schema_dependencies", record.schema_dependencies),
+            ("config_dependencies", record.config_dependencies),
+        ):
+            if items != "unknown":
+                serialized[key] = tuple(vars(item).copy() for item in items)
         result.append(serialized)
     return result
 
@@ -2019,7 +2022,7 @@ def _compact_artifact_provenance(provenance: object) -> dict[str, object]:
         return {**item, "module": module_ref(item["module"])}
 
     def dependency_items(value: object) -> tuple[object, ...] | list[object]:
-        # asdict preserves the tuple containers from OperationProvenance.
+        # OperationProvenance keeps its typed dependency groups as tuples.
         return (
             cast(tuple[object, ...], value)
             if isinstance(value, tuple)

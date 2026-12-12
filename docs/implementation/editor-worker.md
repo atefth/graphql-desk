@@ -64,6 +64,11 @@ IDs. Failure clears preparation, snapshots and source caches. Process restart
 invalidates all IDs. The editor can send `retire_job: true` with a source
 quarantine to revoke the idle job while retaining inputs for the next capture.
 Selective quarantine after analysis omits this flag to keep its current job.
+The editor sends affected declarations and their source companion stubs.
+The worker widens result, variable and fixture aliases to `object`, disables
+their reader helpers and removes the precise fragment reader property.
+Fragment identities and unrelated bindings in the same file remain intact.
+Missing or conflicting companion exports fail quarantine.
 
 The worker reuses unchanged schema contexts and resolved fragment closures.
 It retains successful executable checks only for the current graph, with the

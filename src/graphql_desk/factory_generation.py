@@ -177,15 +177,18 @@ class _CompanionBlocks:
     stubs: list[str] = field(default_factory=list[str])
 
 
+def source_export_line(module: str, target: str, symbol: str, alias: str) -> str:
+    if module != target:
+        return f"from {target} import {symbol} as {alias}"
+    return f"{alias} = {symbol}" if alias != symbol else ""
+
+
 def _source_exports_text(module: str, aliases: list[_SourceExport]) -> str:
     return (
         "".join(
-            f"from {item.module} import {item.symbol} as {item.name}\n"
-            if item.module != module
-            else f"{item.name} = {item.symbol}\n"
-            if item.name != item.symbol
-            else ""
+            line + "\n"
             for item in aliases
+            if (line := source_export_line(module, item.module, item.symbol, item.name))
         )
         + f"\n__all__ = {[item.name for item in aliases]!r}\n"
     )
@@ -285,7 +288,7 @@ def _identifier(value: str) -> bool:
     )
 
 
-def _pascal(value: str) -> str:
+def binding_label(value: str) -> str:
     return "".join(part[:1].upper() + part[1:] for part in value.split("_") if part)
 
 
@@ -684,11 +687,15 @@ def _recoverable_index(
         for item in index.unavailable
     ]
     bindings = [
-        (module.project, module.module, _pascal(binding))
+        (module.project, module.module, binding_label(binding))
         for module, _, binding in owners
         if binding is not None
     ] + [
-        (item.call.module.project, item.call.module.module, _pascal(item.call.binding))
+        (
+            item.call.module.project,
+            item.call.module.module,
+            binding_label(item.call.binding),
+        )
         for item in index.documents
         if item.call.binding is not None
     ]
@@ -1373,7 +1380,7 @@ def _generate_factory_artifacts(
                     raise ValueError("Indexed selected operation identity differs")
                 if editor_asts is not None and identity not in rejected:
                     ast_result = editor_asts.add(number, runtime.ast)
-            label = _pascal(call.binding) if call.binding else f"Inline{number}"
+            label = binding_label(call.binding) if call.binding else f"Inline{number}"
             if not _identifier(label):
                 raise ValueError("Document binding has no safe generated alias")
             packed = (

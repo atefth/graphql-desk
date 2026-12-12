@@ -535,7 +535,7 @@ test("quarantine sends only the affected canonical declarations from a large gen
     owner: { module: { project, module: binding, uri: `file:///${binding}.py`, version: 1 },
       codepoint: { start: 0, end: 1 }, utf16: { start: 0, end: 1 } },
     binding, status: "precise" as const, declaration_path: `${project}/${declaration}.pyi`,
-    canonical_owner: null,
+    canonical_owner: null, source_exports: [{ relative_path: `${project}/sources/${binding}.pyi` }],
   });
   const canonical = operation("generated", "pick");
   const coalesced = { ...operation("generated", "alias"), canonical_owner: {
@@ -551,12 +551,13 @@ test("quarantine sends only the affected canonical declarations from a large gen
     { project: "another", generated_package: "another", operations: [external] },
   ];
   const target = { relative_path: canonical.declaration_path, text: "selected: int\n" };
+  const companion = { relative_path: "generated/sources/pick.pyi", text: "PickResult = int\n" };
   const aliasTarget = { relative_path: coalesced.declaration_path, text: "selected: int\n" };
   const alternateTarget = { relative_path: alternateOffsets.declaration_path, text: "selected: int\n" };
   const large = "#".repeat(900 * 1024);
   const projects = [
     { project: "generated", generated_package: "generated", provenance: [], files: [
-      target, aliasTarget, alternateTarget, { relative_path: "generated/pick.py", text: "selected = 1" },
+      target, companion, aliasTarget, alternateTarget, { relative_path: "generated/pick.py", text: "selected = 1" },
       ...Array.from({ length: 5 }, (_, index) => ({ relative_path: `generated/other${index}.pyi`, text: large })),
     ] },
     { project: "another", generated_package: "another", provenance: [], files: [
@@ -567,9 +568,9 @@ test("quarantine sends only the affected canonical declarations from a large gen
   assert.deepEqual(planQuarantine(projects, manifest as unknown as Manifest, [coalesced, unavailable]), {
     owners: [canonical, coalesced, alternateOffsets, unavailable],
     projects: [{ project: "generated", generated_package: "generated",
-      provenance: [canonical, coalesced, alternateOffsets, unavailable], files: [target, aliasTarget, alternateTarget] }],
+      provenance: [canonical, coalesced, alternateOffsets, unavailable], files: [target, companion, aliasTarget, alternateTarget] }],
   });
-  assert.equal(projects[0].files.length, 9, "unaffected files remain available to the publisher");
+  assert.equal(projects[0].files.length, 10, "unaffected files remain available to the publisher");
 });
 
 test("a rehydrated generation can preserve the exact owned bytes of its unchanged files", () => {

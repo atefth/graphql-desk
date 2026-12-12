@@ -3643,6 +3643,22 @@ alias('{ id }')
         )
         self.assertEqual(result.persisted, ())
 
+    def test_call_spans_follow_python_newlines_and_utf8_columns(self) -> None:
+        for marker in ("ascii", "é🐍\u2028"):
+            with self.subTest(marker=marker):
+                call = f'gql(\r\n"{{ id }} # {marker}"\r)'
+                source = (
+                    "from graphql_desk import gql\r"
+                    f'x = "{marker}"; first = {call}\n'
+                    f'second = gql("{{ value }} # {marker}"); y = 1\r\n'
+                )
+                result = resolve_project((module("main", source),))
+                self.assertEqual(result.diagnostics, ())
+                self.assertEqual(
+                    [source[c.range.start : c.range.end] for c in result.calls],
+                    [call, f'gql("{{ value }} # {marker}")'],
+                )
+
     def test_unicode_crlf_and_opaque_code_are_not_executed(self) -> None:
         source = (
             'from graphql_desk import gql\r\nraise RuntimeError("never execute")\r\n'
