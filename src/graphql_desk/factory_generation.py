@@ -985,7 +985,10 @@ def _generate_factory_artifacts(
             document.call.source, supplied, operation=document.call.operation
         )
         active.remove(identity)
-        carriers[identity] = value
+        # Only fragments can be supplied to another document. Retaining every
+        # operation would also pin its entire parser token stream.
+        if document.primary_fragment is not None:
+            carriers[identity] = value
         return value
 
     try:
@@ -1091,14 +1094,12 @@ def _generate_factory_artifacts(
                 or selected.kind == "fragment"
                 or selected not in document.definitions
                 or selected.document != identity
-                or carrier(document).operation_name != selected.name
             ):
                 raise ValueError("Indexed selected operation identity differs")
             errors = validate_originals(document)
             if errors:
                 rejected.add(identity)
                 diagnostics.extend(errors)
-            carrier(document)
         # All source, mapping, precision and validation checks run on the new
         # capture. Only reuse the pure render step, before cross-schema assembly.
         render_inputs = None
@@ -1257,6 +1258,12 @@ def _generate_factory_artifacts(
             call = document.call
             error_call = call
             identity = DocumentIdentity(call.module, call.range)
+            runtime = carrier(document)
+            if (
+                document.selected_operation is not None
+                and runtime.operation_name != document.selected_operation.name
+            ):
+                raise ValueError("Indexed selected operation identity differs")
             label = _pascal(call.binding) if call.binding else f"Inline{number}"
             if not _identifier(label):
                 raise ValueError("Document binding has no safe generated alias")
@@ -1468,7 +1475,6 @@ def _generate_factory_artifacts(
                         f"{name}Identity = {identity_type}[Literal[{key!r}]]\n"
                         f"{name}FragmentRef = {ref_type}[{name}Identity]\n"
                     )
-                runtime = carrier(document)
                 if editor_asts is None:
                     ast_number, ast_name = number, "ExactDocument"
                     put(path + "_ast.py", ast_runtime)

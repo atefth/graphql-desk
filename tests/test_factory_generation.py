@@ -599,11 +599,15 @@ if TYPE_CHECKING:
             initial = generate(EditorSchemaCache(), saved)
         self.assertEqual(fallback.call_count, 2)
         self.assertEqual(initial.diagnostics, ())
-        with patch(
-            "graphql_desk.factory_generation.render_indexed_operation_types"
-        ) as render:
+        with (
+            patch(
+                "graphql_desk.factory_generation.render_indexed_operation_types"
+            ) as render,
+            patch("graphql_desk.runtime.parse", wraps=parse) as parse_runtime,
+        ):
             self.assertEqual(generate(saved, EditorSchemaCache()), initial)
         render.assert_not_called()
+        parse_runtime.assert_not_called()
 
     def test_schema_validation_runs_once_per_factory_document(self) -> None:
         config, contexts, modules, index = self.multi_schema()
