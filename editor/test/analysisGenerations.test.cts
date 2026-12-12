@@ -4,6 +4,8 @@ import fs = require("node:fs");
 import os = require("node:os");
 import path = require("node:path");
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import workerModule = require("../src/analysisWorker");
 import generations = require("../src/analysisGenerations");
 import artifacts = require("../src/ownedAnalysisArtifacts");
 import managedPaths = require("../src/managedStubPath");
@@ -24,8 +26,13 @@ type ManifestFile = { path: string; sha256: string };
 type MarkerFile = { path: string; sha256: unknown };
 type MockDocument = { uri: Pick<import("vscode").Uri, "scheme" | "fsPath" | "toString">; isDirty: boolean; isClosed?: boolean };
 
-function fixture(t: test.TestContext, onRemoved?: (file: string) => void) {
-  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "graphql-desk-generations-"));
+function temporaryDirectory(t: test.TestContext, base = os.tmpdir()) {
+  const directory = fs.mkdtempSync(path.join(base, "graphql-desk-generations-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+function fixture(t: test.TestContext, onRemoved?: (file: string) => void, workspace = temporaryDirectory(t)) {
   const root = path.join(workspace, ".graphql-desk", "typings");
   fs.mkdirSync(root, { recursive: true });
   fs.writeFileSync(path.join(root, "user.txt"), "keep");
@@ -50,7 +57,6 @@ function fixture(t: test.TestContext, onRemoved?: (file: string) => void) {
     this.selectedSetting = path.relative(workspace, directory).split(path.sep).join("/");
     return true;
   } };
-  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
   return { workspace, root, vscode, workspaceState, managed, publisher: createAnalysisGenerations(vscode, workspace, root, onRemoved) };
 }
 
@@ -110,6 +116,49 @@ const markerBytes = (id: string, files: MarkerFile[], token: unknown = "11111111
 }, null, 2)}\n`);
 const markerPath = (root: string, id: string) => path.join(root, "generations", `${id}.staging.json`);
 const markerTemporaryName = ".graphql-desk-11111111-1111-4111-8111-111111111111-marker-22222222-2222-4222-8222-222222222222.tmp";
+
+// Opt in from editor/ after building. This checks publication size, not latency.
+const profile = process.env.GRAPHQL_DESK_PUBLICATION_PROFILE;
+if (profile) test("publish the deterministic PERF-01 fixture through the real worker", async t => {
+  assert.ok(profile === "small" || profile === "large");
+  const repo = path.resolve("..");
+  const python = process.env.GRAPHQL_DESK_PYTHON ?? path.join(repo, ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
+  const script = path.join(repo, "scripts", "make_performance_fixture.py");
+  assert.ok(fs.existsSync(script), "Run the publication check from editor/");
+  fs.mkdirSync(".tmp", { recursive: true });
+  const workspace = path.join(temporaryDirectory(t, path.resolve(".tmp")), "fixture");
+  execFileSync(python, ["-B", script, profile, workspace]);
+  const f = fixture(t, undefined, workspace);
+  const worker = workerModule.createAnalysisWorker({ python, workspace, isTrusted: () => true, timeoutMs: 600_000 });
+  const candidates = fs.readdirSync(workspace).filter(name => name.endsWith(".py")).map(name => path.join(workspace, name));
+  const capture = { workspace, candidates, buffers: [], documents: [], editor_fallback: null };
+  try {
+    const { id } = await worker.request({ op: "prepare", ...capture }) as { id: string };
+    const job = { ...capture, id, schema_buffers: [] };
+    await worker.request({ op: "analyze", ...job });
+    const result = await worker.request({ op: "artifacts", ...job }) as {
+      projects: { project: string; generated_package: string; provenance: Manifest[number]["operations"]; files: Artifact[]; diagnostics: unknown[] }[];
+      parser_overlay: Artifact[]; input_fingerprint: string; saved_source_fingerprint: string;
+    };
+    assert.deepEqual(result.projects.flatMap(project => project.diagnostics), []);
+    const manifest = result.projects.map(({ project, generated_package, provenance }) => ({ project, generated_package, operations: provenance }));
+    const operations = manifest.flatMap(group => group.operations);
+    assert.equal(operations.length, profile === "large" ? 3000 : 150);
+    assert.ok(operations.every(row => row.status === "precise"));
+    const groups = new Map(result.projects.map(project => [project.generated_package, project.files]));
+    groups.set("graphql_desk-stubs", result.parser_overlay);
+    assert.equal(await f.publisher.publish(groups, id, () => true, f.managed,
+      result.input_fingerprint, result.saved_source_fingerprint, manifest), true);
+    const selected = f.publisher.verification(f.managed);
+    assert.ok(selected);
+    assert.equal(selected.analysisId, id);
+    const files = [...groups.values()].flat();
+    const bytes = files.reduce((total, file) => total + fs.statSync(path.join(selected.directory, file.relative_path)).size, 0);
+    t.diagnostic(JSON.stringify({ profile, files: files.length, bytes }));
+    assert.ok(bytes <= 32 * 1024 * 1024);
+    assert.deepEqual(f.managed.stagingEntries(), {});
+  } finally { worker.dispose(); }
+});
 
 test("doctor proves only an exact generation selected for this session's analysis", async t => {
   const f = fixture(t);

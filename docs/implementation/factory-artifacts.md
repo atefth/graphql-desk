@@ -14,7 +14,7 @@ configured schema. Each schema retains its scalar/enum mappings and masking
 policy; client directives follow the shared project setting. No configuration or
 schema is reloaded.
 
-Private document modules are scoped as `<package>._documents.<schema>.dN` for both
+Saved artifacts use private modules under `<package>._documents.<schema>.dN` for both
 entry points. Multiple documents in one schema can share their input and enum
 declarations through that package's initializer. The generator keeps declarations
 local when a schema type could shadow a document module, when sharing would
@@ -25,6 +25,26 @@ retain their full package paths; conflicting normalized public aliases reject
 rather than silently choosing a schema. Configured output, context, source/index
 identity and package-parent failures reject atomically. Resolver/index/parser
 errors still return no files; semantic validation has the bounded recovery below.
+
+When the projected document and source files exceed the editor file budget,
+the editor can pack declarations into an existing source companion. Eligible
+Python modules have at most two bound documents from one schema, including at
+most one primary fragment. Packing uses short private imports and module-local
+names for nested types when those names cannot collide with schema or export
+names. Consumers should use the public binding aliases. Private type names
+can change between generations. If the combined declarations exceed the byte
+budget, the generator falls back to separate modules. Both the runtime and
+stub files count toward the publication limit.
+
+To check the publication budget, build the editor with `npm run build` in
+`editor/` and use the repository's editable Python environment. From the same
+directory, set `GRAPHQL_DESK_PUBLICATION_PROFILE` to `small` or `large` for one run of
+`node --test --test-name-pattern="publish the deterministic" test/analysisGenerations.test.cjs`.
+The check generates the seed-1 fixture, sends it through the Python worker
+and verifies the selected generation on disk. It reports the file count and
+stored artifact bytes including ownership headers. The manifest has a separate
+budget. The test uses a mock settings owner and a ten-minute worker timeout.
+It does not measure live Pylance behavior or enforce the latency budgets.
 
 Original-AST GraphQL validation runs before rendering. A semantically invalid
 indexed document and its fragment dependents receive nominal, abstract

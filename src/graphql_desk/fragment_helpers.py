@@ -276,18 +276,25 @@ def render_fragment_helpers(
         function_name,
         *(f"{name}ReaderRef{number}" for number in range(len(by_typename))),
     }
+    packed = _stub_headers is not None
+    sequence = "__S" if packed else "__graphql_desk_Sequence"
+    overload = "__o" if packed else "__graphql_desk_overload"
+    never = "__N" if packed else "__graphql_desk_Never"
+    ref = "__Ref" if packed else "__graphql_desk_Ref"
+    empty = "__A" if packed else "__graphql_desk_FragmentAbsent"
+    extra = "__E" if packed else "__graphql_desk_FragmentExtra"
     imported_names = {
-        "__graphql_desk_Sequence",
+        sequence,
         "__graphql_desk_Protocol",
-        "__graphql_desk_overload",
-        "__graphql_desk_Never",
-        "__graphql_desk_Ref",
+        overload,
+        never,
+        ref,
         "__graphql_desk_Callable",
         "__graphql_desk_Literal",
         "__graphql_desk_ReadOnly",
         "__graphql_desk_TypedDict",
-        "__graphql_desk_FragmentAbsent",
-        "__graphql_desk_FragmentExtra",
+        empty,
+        extra,
         "__graphql_desk_TypeVar",
         "__graphql_desk_identity_fragment",
     }
@@ -295,11 +302,11 @@ def render_fragment_helpers(
         raise ValueError("Fragment helper declarations collide with renderer aliases")
     absence = not any(branch.accepts_empty for branch in reader_types.branches)
     imports = (
-        "\nfrom collections.abc import Sequence as __graphql_desk_Sequence\n"
+        f"\nfrom collections.abc import Sequence as {sequence}\n"
         "from typing import Protocol as __graphql_desk_Protocol, "
-        "overload as __graphql_desk_overload\n"
-        "from typing_extensions import Never as __graphql_desk_Never\n"
-        "from graphql_desk.fragment_refs import FragmentRef as __graphql_desk_Ref\n"
+        f"overload as {overload}\n"
+        f"from typing_extensions import Never as {never}\n"
+        f"from graphql_desk.fragment_refs import FragmentRef as {ref}\n"
     )
     if by_typename:
         imports += (
@@ -312,16 +319,13 @@ def render_fragment_helpers(
     if absence:
         imports += (
             "from graphql_desk.fragment_helpers import "
-            "FragmentAbsent as __graphql_desk_FragmentAbsent\n"
+            f"FragmentAbsent as {empty}\n"
             "from typing import TypeVar as __graphql_desk_TypeVar\n"
         )
         extra_definition = (
-            "__graphql_desk_FragmentExtra = __graphql_desk_TypeVar("
-            "'__graphql_desk_FragmentExtra', "
-            "bound=__graphql_desk_FragmentAbsent | None)\n"
+            f"{extra} = __graphql_desk_TypeVar({extra!r}, bound={empty} | None)\n"
         )
     scalar: list[tuple[str, str]] = []
-    empty = "__graphql_desk_FragmentAbsent"
     if absence:
         scalar.append((empty, empty))
     definitions = ""
@@ -340,7 +344,7 @@ def render_fragment_helpers(
         outputs = " | ".join(dict.fromkeys(output for _, output in branches))
         narrowed.append((f"{inputs} | {reference}", outputs))
     scalar.extend(narrowed)
-    raw = f"__graphql_desk_Ref[{identity_name}]"
+    raw = f"{ref}[{identity_name}]"
     if reader_types.branches:
         raw = f"{reader_types.input_name} | {raw}"
     result = reader_types.output_name
@@ -351,10 +355,8 @@ def render_fragment_helpers(
     protocol = f"\nclass {reader_name}(__graphql_desk_Protocol):\n"
     for input_, output in callback:
         if len(callback) > 1:
-            protocol += "    @__graphql_desk_overload\n"
+            protocol += f"    @{overload}\n"
         protocol += f"    def __call__(self, data: {input_}) -> {output}: ...\n"
-    sequence = "__graphql_desk_Sequence"
-    never = "__graphql_desk_Never"
     signatures = [
         ("None", "None"),
         (f"{sequence}[{never}]", f"{sequence}[{never}]"),
@@ -375,14 +377,13 @@ def render_fragment_helpers(
     signatures.extend(nullable_narrowed)
     signatures.append((f"{sequence}[{raw}]", f"{sequence}[{result}]"))
     if absence:
-        extra = "__graphql_desk_FragmentExtra"
         signatures.append(
             (f"{sequence}[{raw} | {extra}]", f"{sequence}[{result} | {extra}]")
         )
     else:
         signatures.append((f"{sequence}[{raw} | None]", f"{sequence}[{result} | None]"))
     functions = "\n" + "".join(
-        "@__graphql_desk_overload\n"
+        f"@{overload}\n"
         f"def {function_name}(data: {input_}) -> {output}: ..."
         + (
             "  # type: ignore[overload-overlap]  "

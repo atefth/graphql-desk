@@ -1132,12 +1132,15 @@ def _generate_factory_artifacts(
         companion_sources = _companion_sources - {
             owner.module.module for owner in rejected
         }
+        local_prefixes = False
         if companion_sources:
             reserved_prefixes = {
                 name.partition("_")[0]
                 for name in reserved_exports | set(context.schema.type_map)
                 if re.match(r"D[0-9]+_", name)
             }
+            # At most two documents share a packed source module.
+            local_prefixes = reserved_prefixes.isdisjoint({"D0", "D1"})
             companion_sources = companion_sources - {
                 document.call.module.module
                 for number, document in enumerate(documents)
@@ -1154,6 +1157,7 @@ def _generate_factory_artifacts(
             module = f"{generated_package}._documents.{context.schema_name}.d{number}"
             name = "GraphqlDesk"
             companion_block = None
+            companion_ordinal = None
             if (
                 shared_schema
                 and call.source_format == "python"
@@ -1164,6 +1168,8 @@ def _generate_factory_artifacts(
                 companion_block = companions.get(path)
                 if companion_block is None:
                     companion_block = companions[path] = _CompanionBlocks()
+                if local_prefixes:
+                    companion_ordinal = len(companion_block.runtime)
                 name = f"D{number}_"
             suffixes: tuple[str, ...] = (
                 "Result",
@@ -1237,6 +1243,7 @@ def _generate_factory_artifacts(
                         _shared_schema=shared_schema,
                         _share_result_shapes=editor_asts is not None,
                         _editor_types=typed_dicts,
+                        _companion_ordinal=companion_ordinal,
                         _companion_headers=companion_block.headers
                         if companion_block is not None
                         else None,
@@ -1298,6 +1305,7 @@ def _generate_factory_artifacts(
                         _shared_schema=shared_schema,
                         _share_result_shapes=editor_asts is not None,
                         _editor_types=typed_dicts,
+                        _companion_ordinal=companion_ordinal,
                         _companion_headers=companion_block.headers
                         if companion_block is not None
                         else None,
@@ -1317,12 +1325,29 @@ def _generate_factory_artifacts(
                     )
                 if primary is not None:
                     key = fragment_identity_key(document, primary)
+                    if companion_block is not None:
+                        identity_type, ref_type = "__FI", "__Ref"
+                        companion_block.headers[
+                            "from graphql_desk.fragment_refs import "
+                            "FragmentIdentity as __FI\n"
+                        ] = None
+                        companion_block.headers[
+                            "from graphql_desk.fragment_refs import "
+                            "FragmentRef as __Ref\n"
+                        ] = None
+                    else:
+                        identity_type, ref_type = (
+                            "__graphql_desk_Identity",
+                            "__graphql_desk_Ref",
+                        )
+                        text += (
+                            "\nfrom graphql_desk.fragment_refs import "
+                            "FragmentIdentity as __graphql_desk_Identity, "
+                            "FragmentRef as __graphql_desk_Ref\n"
+                        )
                     text += (
-                        "\nfrom graphql_desk.fragment_refs import "
-                        "FragmentIdentity as __graphql_desk_Identity, "
-                        "FragmentRef as __graphql_desk_Ref\n"
-                        f"{name}Identity = __graphql_desk_Identity[Literal[{key!r}]]\n"
-                        f"{name}FragmentRef = __graphql_desk_Ref[{name}Identity]\n"
+                        f"{name}Identity = {identity_type}[Literal[{key!r}]]\n"
+                        f"{name}FragmentRef = {ref_type}[{name}Identity]\n"
                     )
                 runtime = carrier(document)
                 if editor_asts is None:

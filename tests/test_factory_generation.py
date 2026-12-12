@@ -36,6 +36,70 @@ from graphql_desk.validation import validate_document
 
 
 class FactoryGenerationTests(unittest.TestCase):
+    def test_packed_children_do_not_shadow_schema_or_rewrite_response_keys(
+        self,
+    ) -> None:
+        config, contexts, _, _ = self.multi_schema()
+        config = replace(config, schemas=(config.schemas[0],))
+        context = replace(
+            contexts[0],
+            schema=extend_schema(
+                contexts[0].schema,
+                parse(
+                    "enum D0_C0 { GOLD } extend type Item { rank: D0_C0! } "
+                    "extend type Query { items: [Item!]! }"
+                ),
+            ),
+        )
+        modules = tuple(
+            ModuleSnapshot(
+                "p",
+                name,
+                f"file:///{name}.py",
+                1,
+                "from generated.alpha import graphql\n"
+                f"doc = graphql('query {name} {{ items {{ __R: rank id value }} }}')",
+            )
+            for name in ("first", "second", "third", "zlast")
+        )
+        index = index_fragments(
+            resolve_project(
+                modules, bindings=(project_bindings(config, project_id="p"),)
+            ),
+            schemas={("p", "alpha"): context},
+        )
+        actual = generate_project_factory_artifacts(
+            config,
+            (context,),
+            index,
+            modules=modules,
+            project_id="p",
+            editor_stub_bytes=1024**2,
+            editor_ast_module_bytes=1024**2,
+            _editor_companion_file_limit=1,
+        )
+        self.assertEqual(actual.diagnostics, ())
+        paths = {item.declaration_path for item in actual.provenance}
+        self.assertIn("generated/_documents/alpha/d0.pyi", paths)
+        self.assertIn("generated/sources/zlast.pyi", paths)
+        check = """from typing import Literal, get_args, get_type_hints
+from typing_extensions import assert_type
+from generated.sources.zlast import DocFixtureInput, DocResult
+
+def read(result: DocResult) -> None:
+    assert_type(result["items"][0]["__R"], Literal["GOLD"])
+
+fixture: DocFixtureInput = {"items": [{"__R": "GOLD", "id": "i", "value": 1}]}
+item, = get_args(get_type_hints(DocResult)["items"])
+assert get_type_hints(item)["__R"] == Literal["GOLD"]
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write(root, actual, modules)
+            (root / "check.py").write_text(check, encoding="utf8")
+            self.check(root)
+            subprocess.run([sys.executable, "-B", "check.py"], cwd=root, check=True)
+
     def test_packed_editor_only_declares_referenced_masks_and_introspection(
         self,
     ) -> None:
@@ -102,7 +166,11 @@ class FactoryGenerationTests(unittest.TestCase):
             for name, count in (("child", 0), ("parent", 1), ("consumer", 1)):
                 text = files[f"generated/sources/{name}.{suffix}"]
                 self.assertEqual(
-                    text.count(" = __graphql_desk_FragmentIdentity["), count
+                    sum(
+                        line.startswith("__i") and "__FI[" in line
+                        for line in text.splitlines()
+                    ),
+                    count,
                 )
                 self.assertNotIn("__TypeKind = Literal[", text)
             for name in ("inspect_schema", "inspect_variable"):
@@ -120,10 +188,14 @@ class FactoryGenerationTests(unittest.TestCase):
         config, contexts, _, _ = self.multi_schema()
         config = replace(config, schemas=(config.schemas[0],))
         context = contexts[0]
+        # Size the combined companion above both individual declarations.
+        fields = " ".join(f"alias{i}:id @include(if:$show)" for i in range(30))
         source = (
             "from generated.alpha import graphql\n"
             "fragment = graphql('fragment Fields on Item { value }')\n"
-            "doc = graphql('query A { item { id ...Fields } }', (fragment,))\n"
+            "doc = graphql('query A($show:Boolean! = false) { item { id ...Fields "
+            + fields
+            + " } }', (fragment,))\n"
         )
         modules = (
             ModuleSnapshot("p", "consumer", "file:///consumer.py", 1, source),
@@ -162,7 +234,21 @@ class FactoryGenerationTests(unittest.TestCase):
         self.assertEqual(actual.diagnostics, ())
         self.assertEqual(len(actual.files), len(classic.files) - 8)
         # The classic paths still fit when the combined companion does not.
-        self.assertEqual(generate(9, 5000), generate(None, 5000))
+        combined = max(
+            len(file.text.encode())
+            for file in actual.files
+            if file.relative_path.startswith("generated/sources/consumer.")
+        )
+        self.assertEqual(generate(9, combined), actual)
+        self.assertLess(
+            max(
+                len(f.text.encode())
+                for f in classic.files
+                if "_ast." not in f.relative_path
+            ),
+            combined,
+        )
+        self.assertEqual(generate(9, combined - 1), classic)
         owners = {item.operation_name: item for item in actual.provenance}
         operation, fragment = owners["A"], owners["Fields"]
         shared = "generated/sources/consumer.pyi"
@@ -270,7 +356,8 @@ class FactoryGenerationTests(unittest.TestCase):
                 "def read_selected(result: DocResult) -> FragmentResult:\n"
                 "    return read_fragment(result['item'])\n"
                 "masked_item = get_type_hints(DocResult)['item']\n"
-                "assert set(get_type_hints(masked_item)) == {'id', '_graphql_desk_φ'}\n"
+                "assert set(get_type_hints(masked_item)) == (\n"
+                "    {'id', '_graphql_desk_φ'} | {f'alias{i}' for i in range(30)})\n"
                 "sibling_value: SiblingInput = {'item': {'id': 'example'}}\n"
                 "assert_type(unsafe_read_result(sibling, sibling_value), "
                 "SiblingResult)\n"
@@ -345,7 +432,7 @@ class FactoryGenerationTests(unittest.TestCase):
                 "generated/sources/consumer.pyi",
             ):
                 for owner in ("D0", "D1"):
-                    self.assertIn(f"{owner}_V0F", file.text)
+                    self.assertIn(f"{owner}_0F", file.text)
                     self.assertNotIn(f"{owner}_Variant", file.text)
         check = """from typing import get_args, get_type_hints
 from generated.sources.consumer import DocFixtureInput, DocResult, FragmentResult
