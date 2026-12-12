@@ -66,18 +66,48 @@ text. Keep that distinction when migrating callers.
 
 ## Migrate from untyped Python or gql.tada
 
-1. Keep your existing execution client and error policy. Install GraphQL Desk in
-   the selected environment and add a valid project schema/configuration.
-2. Change static authoring calls to the generated per-schema `graphql` import;
-   regenerate saved output or enable the trusted development editor bridge.
-3. Replace handwritten result/variable annotations with generated source aliases.
-   Construct/annotate variables at generic client boundaries; preserve the
-   response's optional data and native errors.
-4. Read masked fields through the exact fragment or bound reader. Use fixed tuples
-   for precise fixture registries. Choose the wider passthrough helper explicitly
-   when an unrelated reference must survive.
-5. For source-free release, move source into dedicated authoring roots, import
-   generated IDs in the app, build the omitted projection and inspect the wheel.
+Keep your existing execution client. For example, a graphql-core caller
+with a configured `schema` might currently pass a plain dictionary.
+
+```python
+from graphql import execute_sync, parse
+
+book_query = parse("query Book($id: ID!) { book(id: $id) { id title tags } }")
+response = execute_sync(schema, book_query, variable_values={"id": "1"})
+```
+
+In the [worked project](../../examples/typed_client/pyproject.toml),
+`authoring/operations.py` uses the generated factory and the
+[typed adapter](../../scripts/client_bindings.py) for that same executor.
+The query selects the same fields. Moving `title` and `tags` into a fragment
+makes the fragment reader responsible for exposing them.
+
+```python
+from client_bindings import execute_core_sync
+from demo_generated.default import graphql
+from demo_generated.sources.authoring.operations import BookQueryVariables
+from graphql_desk import read_fragment
+
+book_fields = graphql("fragment BookFields on Book { title tags }")
+book_query = graphql(
+    "query Book($id: ID!) { book(id: $id) { id ...BookFields } }", (book_fields,)
+)
+response = execute_core_sync(schema, book_query, BookQueryVariables(id="1"))
+if response.data is not None:
+    card = read_fragment(book_fields, response.data["book"])
+    title = card["title"]
+```
+
+Run `uv run python examples/typed_client/verify.py` from the repository root.
+It generates the bindings, runs the [complete module](../../examples/typed_client/authoring/operations.py)
+with local resolvers and checks that both type checkers reject a missing
+or integer `id` and direct access to the masked title. Keep handling
+`response.errors` even when data is present.
+
+For source-free deployment, move queries into dedicated authoring roots
+and import the generated IDs in your [application](../../examples/typed_client/app.py).
+Check the [manifest differences and omitted build](persisted-and-releases.md)
+before switching transports.
 
 Python has no tagged templates, declaration merging or JavaScript `undefined`.
 Use calls, declarative configuration, generated aliases and omitted dictionary
@@ -95,27 +125,24 @@ abstract/nullable/absence cases and raw structural-input limits.
 
 ## Maturity and platform boundaries
 
-Package metadata requires Python >=3.10; the planned initial test matrix is
-CPython 3.10–3.14. Pinned editor acceptance targets VS Code desktop 1.141.0 and
-1.142.0 with the specified Python/Pylance pair. The planned OS matrix is Windows
-11 x64, Ubuntu 24.04 x64 and macOS 15 Arm64. CI Windows Server smoke coverage is
-not Windows 11 editor acceptance. A local example passing is not proof of every
-minor, host platform, wheel install or Marketplace distribution.
+GraphQL Desk requires Python 3.10 or later. CI exercises CPython 3.10–3.14.
+The [installed package checks](../release/installable-artifacts.md#windows-11-offline-verification)
+cover VS Code desktop 1.141.0 and 1.142.0 on Windows 11 x64, Ubuntu 24.04 x64
+and macOS 15 Arm64 with pinned Python and Pylance extensions. Those checks
+verify installation and startup. They do not test every Python minor on
+every host or establish Marketplace availability.
 
 Remote SSH/WSL/container hosts need their own path/URI and interpreter evidence;
 other editors and browser-only VS Code are not initial support promises. Keep
 Pylance user-installed under its normal terms. See the exact pins and budgets in
 the [support contract](../contracts/support-performance-and-evidence.md).
 
-All broad parity gates remain open. A scoped live-typing milestone passed, but
-later lifecycle/recovery and reader-retention work remains required. Doctor can
-accurately report degraded health even with an active Pylance extension; no
-active-extension version or surviving generation folder acknowledges fresh type
-consumption. Performance and full pinned upstream conformance are still release
-requirements, not results established by these guides.
+Doctor can report degraded health with an active Pylance extension when it
+cannot confirm that Pylance consumed fresh types. See the [Doctor replay](../implementation/doctor.md#reproduce-the-custom-stub-path-check)
+and [reader lifetime tracking](https://github.com/atefth/graphql-desk/issues/355).
 
-Standalone `.graphql` discovery, persistent turbo caching, extra editors and saved
-model/client generation are optional or separate work, not available features
-promised here. The Ariadne/Turms evaluation does not install or adopt either as a
-core backend. The owner selected the [MIT license](../../LICENSE) on 2026-11-06;
-third-party dependencies keep their own license terms.
+To opt into standalone `.graphql` files, [list them in the project configuration](configuration-and-cli.md#optional-standalone-graphql-documents).
+Persistent turbo caching remains unsupported. The
+[saved model evaluation](../../examples/saved-generator-evaluation/evidence.json)
+is separate from core generation. Neither Ariadne Codegen nor Turms is a
+required backend.

@@ -41,6 +41,7 @@ editor/test/factoryPrecision.host.cjs
 editor/test/installedArtifacts.host.cjs
 editor/test/installedPylance.host.cjs
 editor/test/languageFeatures.test.cjs
+editor/test/upstreamEditor.test.cjs
 editor/test/lifecycle.host.cjs
 editor/test/managedStubPath.test.cjs
 editor/test/operationProvenance.test.cjs
@@ -57,3 +58,4 @@ editor/test/typingMatrix.host.cjs
 scripts/replay_upstream_runtime.cjs
 scripts/replay_upstream_scan.cjs
 scripts/replay_upstream_schema_cli.cjs
+scripts/replay_upstream_editor.cjs

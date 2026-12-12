@@ -73,7 +73,7 @@ Other implemented settings:
 
 | Setting | Behavior |
 | --- | --- |
-| `disable_masking` | Defaults false; controls fragment type exposure. |
+| `disable_masking` | Preview. Defaults to false. Set true to expose fragment fields across the schema. |
 | `track_field_usage`, `reserved_keys` | Enable the same-file usage heuristic (default true) and additional exemptions. |
 | `check_colocated_fragments` | Defaults true; diagnoses imported colocated fragments that are not supplied. |
 | `client_directives` | Extra directive names without `@`; does not implement their server behavior. |
@@ -172,7 +172,7 @@ on the applicable subcommand; `init` instead takes an existing directory.
 | `generate-persisted` | Writes configured server manifests and ID-only typed bindings; see the release guide. |
 | `check` | Source/schema diagnostics. `--level` filters display only; errors still fail. `--fail-on-warn` also fails warnings. |
 | `scan` | Experimental project insights. Terminal defaults to text; a pipe/file defaults to JSON. `--graph` selects graph JSON. Findings alone do not fail; `--fail-on-warn` applies to discovery/parse warnings. |
-| `doctor` | Saved setup diagnostics. Remains degraded/nonzero without authoritative live editor/ownership/bridge evidence. |
+| `doctor` | WIP setup diagnostics. The terminal command reports degraded health and exits nonzero when it cannot verify a live editor. |
 
 Without explicit `--output`, redirected `generate-output` writes one selected
 schema stub to stdout rather than the whole package. Use an explicit configured
