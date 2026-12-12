@@ -479,6 +479,24 @@ test("manifest tampering and legacy generations cannot be recovered", async t =>
   assert.equal(fs.existsSync(complete), true, "unverified generations are preserved");
 });
 
+test("superseding quarantine while recording staging cancels and cleans up before the next publication", async t => {
+  const f = fixture(t);
+  const record = f.managed.recordStaging.bind(f.managed);
+  f.managed.recordStaging = async (...args) => {
+    const recorded = await record(...args);
+    f.workspaceState.isTrusted = false;
+    return recorded;
+  };
+  assert.equal(await publish(f, files("str"), "quarantine-old", () => f.workspaceState.isTrusted), false);
+  assert.deepEqual(f.managed.stagingEntries(), {});
+  assert.deepEqual(fs.readdirSync(path.join(f.root, "generations")), []);
+  assert.equal(f.managed.selectedSetting, ".graphql-desk/typings");
+  f.managed.recordStaging = record;
+  f.workspaceState.isTrusted = true;
+  assert.equal(await publish(f, files("int"), "repaired"), true);
+  assert.equal(f.publisher.verification(f.managed)?.analysisId, "repaired");
+});
+
 test("serializes overlapping publication so stale output cannot win recovery ordering", async t => {
   const f = fixture(t);
   const record = f.managed.recordGeneration.bind(f.managed);
