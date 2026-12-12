@@ -45,6 +45,5 @@ only illustrates an ID/variables payload for a server protocol you provide.
 
 The verifier exercises saved generation. It does not launch the editor, emulate
 live SDK overlays, verify every fragment/parser edge, or complete release/parity
-acceptance. Read the [user guide](../../docs/guide/getting-started.md) and
-[coverage/gaps](../../docs/guide/evidence.md) for those boundaries. The repository
-and example do not add a license choice.
+acceptance. See the [migration example](../../docs/guide/api-and-compatibility.md#migrate-from-untyped-python-or-gqltada),
+[coverage and limits](../../docs/guide/evidence.md) and [MIT license](../../LICENSE).

@@ -1,14 +1,15 @@
 # Getting started from source
 
-GraphQL Desk is an unreleased development project. The source tree contains a
-Python package and a private VS Code development extension. There is no published
-wheel, Marketplace install, complete support-matrix result, or full-parity claim
-implied by these instructions. The owner selected the [MIT license](../../LICENSE)
-on 2026-11-06; release acceptance remains separate.
+GraphQL Desk is an unreleased [MIT-licensed](../../LICENSE) Python package
+and VS Code extension. These steps use a source checkout. The
+[package checks](../release/installable-artifacts.md#windows-11-offline-verification)
+cover local wheel and VSIX installation. Public distribution is separate.
 
 ## Install the locked development environment
 
-Use CPython 3.10–3.14 and the repository's pinned uv version, 0.13.2:
+Use CPython 3.10–3.14 and uv 0.13.2. Put Node.js 22 on `PATH` for the
+example verifier and editor development. The verifier runs the bundled
+Pyright checker with that binary. The Python CLI alone needs no Node.js.
 
 ```console
 git clone https://github.com/atefth/graphql-desk.git
@@ -17,11 +18,6 @@ uv sync --locked
 uv run python -m graphql_desk --help
 uv run python examples/typed_client/verify.py
 ```
-
-Provide an existing Node.js 22 development installation on `PATH` for the verifier
-and editor development. The verifier invokes the installed Pyright bundle with
-that Node binary and refuses to provision a missing runtime. Node is not a new
-Python package runtime dependency.
 
 The last command requires the existing locked development dependencies, including
 the example-only gql client, checkers and wheel builder. It installs nothing. It
@@ -39,7 +35,14 @@ view when choosing dependencies. No automatic Ariadne/Turms backend is involved.
 
 ## Configure your project
 
-Start with a local SDL file and this table in the project's `pyproject.toml`:
+In a new project directory, use an environment with `graphql-desk` on
+`PATH`. Save this schema in `schema.graphql`.
+
+```graphql
+type Query { greeting: String! }
+```
+
+Add the project configuration to `pyproject.toml`.
 
 ```toml
 [tool.graphql-desk]
@@ -47,22 +50,8 @@ schema = "schema.graphql"
 schema_output = "graphql_desk_generated/default.pyi"
 ```
 
-From that directory, explicitly generate the package even when stdout is piped:
-
-```console
-graphql-desk generate-output --output graphql_desk_generated/default.pyi
-graphql-desk check
-graphql-desk doctor
-```
-
-`doctor` intentionally exits nonzero when it cannot establish editor, checker,
-generated ownership or bridge health. Its terminal report is not evidence of an
-attached editor. [Configuration and CLI](configuration-and-cli.md) explains schema
-selection, remote access, outputs and degraded reports. Interactive
-`graphql-desk init [directory]` is labelled **work in progress**; it previews a
-configuration change and asks before writing. It installs no dependencies.
-
-Author operations with the generated binding:
+Save the operation in `main.py`. The generator reads this file without
+importing it, so the generated module can be absent on the first run.
 
 ```python
 from graphql_desk_generated.default import graphql
@@ -70,11 +59,24 @@ from graphql_desk_generated.default import graphql
 greeting = graphql("query Greeting { greeting }")
 ```
 
-Generate again after a saved source edit, or use the development editor bridge
-for unsaved edits. The corresponding aliases are in
-`graphql_desk_generated.sources.<source_module>`. Generated source companions do
-not replace the original application module. See the
-[same-source example](../../examples/typed_client/authoring/operations.py).
+Run these commands from the same directory. The explicit output path
+ensures the whole package is written even when stdout is piped.
+
+```console
+graphql-desk generate-output --output graphql_desk_generated/default.pyi
+graphql-desk check
+python main.py
+```
+
+`main.py` constructs the document silently. Its generated types are
+`GreetingResult` and `GreetingVariables` in `graphql_desk_generated.sources.main`.
+Regenerate after saved edits. To execute the operation against a schema,
+see the [typed client example](../../examples/typed_client/authoring/operations.py).
+
+For setup help, `graphql-desk init [directory]` previews a configuration
+change and asks before writing. For diagnostics, `graphql-desk doctor`
+returns a nonzero exit code when it cannot verify an attached editor.
+Both commands are **work in progress**. See [configuration and CLI](configuration-and-cli.md).
 
 ## Verify a clean wheel install
 

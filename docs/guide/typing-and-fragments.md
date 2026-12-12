@@ -90,6 +90,8 @@ book_query = graphql(
 The query exposes `id` directly; fragment-owned fields require a reader:
 
 ```python
+from graphql_desk import read_fragment
+
 card = read_fragment(book_fields, book)
 title = card["title"]  # str | None
 ```
@@ -107,11 +109,16 @@ wider generic context; checker contextual inference can otherwise be conservativ
 This split is the explicit Python equivalent of an identity-exclusion constraint
 Python's type system cannot express. Mutable aliases stay mutable.
 
-For fixture helpers, precise registry typing requires a fixed tuple:
+Use a fixed tuple of fragments for precise fixture typing.
 
 ```python
-masked = mask_fragments((book_fields,), fixture)
-expanded = read_result(book_query, data, (book_fields,))
+from graphql_desk import mask_fragments
+from graphql_desk.testing import read_result
+
+masked = mask_fragments((book_fields,), {"title": None, "tags": ["example"]})
+expanded = read_result(
+    book_query, {"book": {"id": "1", "title": None, "tags": ["example"]}}, (book_fields,)
+)
 ```
 
 `mask_fragments` checks combined fragment inputs; `read_result` exposes exactly

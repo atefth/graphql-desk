@@ -38,6 +38,13 @@ to normalized manifest bytes. Read the
 before computing IDs outside the tool. Do not let a client silently transform a
 document after registration, for example by injecting `__typename`.
 
+When migrating from gql.tada 1.11.4, compare the manifest before deploying.
+GraphQL Desk rejects two different documents with the same ID and preserves
+the previous file. A dynamic ID also blocks the write. A successful scan
+with no persisted operations writes an empty manifest. See the
+[side-by-side CLI cases](../../tests/fixtures/upstream_schema_cli/README.md)
+for the upstream behavior and the effect of `--fail-on-warn`.
+
 If an earlier GraphQL Desk build generated your `sha256:` IDs, operations with
 input objects, wide lists, or Unicode arguments can receive a new ID. Refresh
 any IDs the editor flags as stale, then regenerate and register the manifest
