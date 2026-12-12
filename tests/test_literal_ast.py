@@ -144,6 +144,54 @@ class LiteralAstTests(unittest.TestCase):
             fresh.add(number, parse(print_ast(document.ast)))
         self.assertEqual(stubs.finish(), fresh.finish())
 
+    def test_ast_replay_checks_each_symbol_and_current_module_ownership(self) -> None:
+        for before, after, consumer, reusable in (
+            # Only the sibling changed. The field still has the same owner.
+            ("{ old common }", "{ now common }", "{ common }", True),
+            # A matching parent symbol hides a different leaf literal.
+            ("{ old }", "{ now }", "{ old }", False),
+            # A formerly local projection is now supplied by the earlier row.
+            ("{ old }", "{ now }", "{ now }", False),
+        ):
+            with self.subTest(before=before, consumer=consumer):
+                prior = EditorAstStubs(65536)
+                prior.add(0, parse(before))
+                first = prior.last_record
+                prior.add(1, parse(consumer))
+                second = prior.last_record
+                assert first is not None and second is not None
+                changed = parse(after)
+                limit = len(render_document_ast_types(changed, name="Exact").encode())
+                cold = EditorAstStubs(limit)
+                warm = EditorAstStubs(limit)
+                self.assertEqual(
+                    warm.add(0, changed, previous=first), cold.add(0, changed)
+                )
+                hit = warm.replay(1, second)
+                self.assertEqual(hit is not None, reusable)
+                if hit is None:
+                    self.assertIsNone(warm.last_record)
+                    hit = warm.add(1, parse(consumer), previous=second)
+                self.assertEqual(hit, cold.add(1, parse(consumer)))
+                self.assertEqual(warm.finish(), cold.finish())
+                if reusable:
+                    self.assertIn("from .d0_ast import", warm.finish()[1])
+
+    def test_ast_replay_rejects_moved_and_oversized_records(self) -> None:
+        document = parse("{ field }")
+        prior = EditorAstStubs(65536)
+        prior.add(0, document)
+        record = prior.last_record
+        assert record is not None
+        self.assertIsNone(prior.replay(1, record))
+        stubs = EditorAstStubs(1)
+        self.assertIsNone(stubs.replay(0, record))
+        self.assertEqual(stubs.add(0, document, previous=record), (0, "ExactDocument"))
+        self.assertIsNone(stubs.last_record)
+        self.assertEqual(
+            stubs.finish(), {0: render_document_ast_types(document, name="Exact")}
+        )
+
     def test_identical_private_node_projections_share_declarations(self) -> None:
         document = parse("{ left { id name } right { id name } }")
         original = document.definitions

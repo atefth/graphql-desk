@@ -8,6 +8,7 @@ import re
 import symtable
 import unicodedata
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from typing import Any, Literal, cast
 
 import graphql.utilities as graphql_utilities
@@ -48,10 +49,12 @@ from .fragments import (
     IndexedDocument,
     SchemaContext,
 )
-from .literal_ast import EditorAstStubs, render_document_ast_types
+from .literal_ast import EditorAstRecord, EditorAstStubs, render_document_ast_types
 from .operation_types import (
+    EditorLeafUse,
     EditorTypedDicts,
     FactoryDefinitions,
+    FragmentReaderTypes,
     render_indexed_fragment_reader_types,
     render_indexed_operation_types,
 )
@@ -187,10 +190,45 @@ def _source_exports_text(module: str, aliases: list[_SourceExport]) -> str:
     )
 
 
+_OperationDependencies = tuple[
+    tuple[SchemaCoordinateDependency, ...] | Literal["unknown"],
+    tuple[ConfigDependency, ...] | Literal["unknown"],
+    tuple[ModuleDependency, ...] | Literal["unknown"],
+]
+
+
+@dataclass(frozen=True, slots=True)
+class _DocumentRender:
+    declaration: str | FragmentReaderTypes
+    dependencies: _OperationDependencies
+    headers: tuple[str, ...]
+    leaves: tuple[EditorLeafUse, ...]
+    ast: EditorAstRecord | None
+    operation_name: str | None
+    packed: bool
+    ordinal: int | None
+
+
 @dataclass(frozen=True)
 class _SchemaArtifacts:
     artifacts: FactoryArtifacts
     exports: tuple[_SourceExport, ...]
+    renders: tuple[_DocumentRender, ...] = ()
+
+    @cached_property
+    def replay_bytes(self) -> int:
+        size = 0
+        bodies: dict[int, str] = {}
+        for row in self.renders:
+            decl = row.declaration
+            size += len((decl if isinstance(decl, str) else decl.text).encode())
+            size += sum(len(line.encode()) for line in row.headers)
+            if row.ast is not None:
+                size += len(row.ast.root.encode())
+                size += sum(len(body.encode()) for body in row.ast.projections)
+            for leaf in row.leaves:
+                bodies[id(leaf.body)] = leaf.body
+        return size + sum(len(body.encode()) for body in bodies.values())
 
 
 @dataclass(frozen=True)
@@ -218,6 +256,7 @@ class EditorSchemaCache:
 
     parts: _SchemaParts = field(default_factory=_SchemaParts)
     remaining: int = 32 * 1024 * 1024
+    replay_budget: int = 24 * 1024 * 1024
 
     def remember(
         self,
@@ -229,6 +268,10 @@ class EditorSchemaCache:
         size = sum(len(file.text.encode("utf-8")) for file in part.artifacts.files)
         if size <= self.remaining:
             self.remaining -= size
+            if part.replay_bytes > self.replay_budget:
+                part = replace(part, renders=())
+            else:
+                self.replay_budget -= part.replay_bytes
             self.parts[key] = context, inputs, part
 
 
@@ -1102,6 +1145,9 @@ def _generate_factory_artifacts(
                 diagnostics.extend(errors)
         # All source, mapping, precision and validation checks run on the new
         # capture. Only reuse the pure render step, before cross-schema assembly.
+        previous_renders: tuple[_DocumentRender, ...] = ()
+        previous_documents: tuple[IndexedDocument, ...] = ()
+        renders: list[_DocumentRender] = []
         render_inputs = None
         cache_key = project_id, context.schema_name
         if _editor_cache is not None and editor_asts is not None and not diagnostics:
@@ -1127,6 +1173,15 @@ def _generate_factory_artifacts(
             ):
                 _editor_cache[1].remember(cache_key, context, render_inputs, cached[2])
                 return cached[2]
+            if (
+                cached is not None
+                and cached[0] is context
+                and len(cached[2].renders) == len(documents)
+                and replace(cached[1], documents=render_inputs.documents)
+                == render_inputs
+            ):
+                previous_documents = cached[1].documents
+                previous_renders = cached[2].renders
 
         def finish(part: _SchemaArtifacts) -> _SchemaArtifacts:
             if (
@@ -1258,12 +1313,36 @@ def _generate_factory_artifacts(
             call = document.call
             error_call = call
             identity = DocumentIdentity(call.module, call.range)
-            runtime = carrier(document)
-            if (
-                document.selected_operation is not None
-                and runtime.operation_name != document.selected_operation.name
-            ):
-                raise ValueError("Indexed selected operation identity differs")
+            # Private type names and AST symbols are positional. The fragment
+            # index keeps a definitions tuple only for an intact import closure.
+            old = previous_renders[number] if previous_renders else None
+            reuse = (
+                old is not None
+                and previous_documents[number].definitions is document.definitions
+                and previous_documents[number] == document
+            )
+            ast_record = old.ast if old is not None else None
+            ast_result = (
+                editor_asts.replay(number, ast_record)
+                if (reuse and editor_asts is not None and ast_record is not None)
+                else None
+            )
+            runtime = None
+            if ast_result is not None:
+                assert old is not None
+                operation_name = old.operation_name
+            else:
+                runtime = carrier(document)
+                operation_name = runtime.operation_name
+                if (
+                    document.selected_operation is not None
+                    and operation_name != document.selected_operation.name
+                ):
+                    raise ValueError("Indexed selected operation identity differs")
+                if editor_asts is not None and identity not in rejected:
+                    ast_result = editor_asts.add(
+                        number, runtime.ast, previous=ast_record
+                    )
             label = _pascal(call.binding) if call.binding else f"Inline{number}"
             if not _identifier(label):
                 raise ValueError("Document binding has no safe generated alias")
@@ -1342,19 +1421,40 @@ def _generate_factory_artifacts(
                         ),
                     )
             else:
-                dependencies[identity] = _operation_dependencies(
-                    context,
-                    document,
-                    parsed=definitions.parse(document.definitions),
-                    mapping_sources=mapping_sources,
-                    scalars=scalars,
-                    enums=enums,
-                    client_directives=client_directives,
-                    disable_masking=disable_masking,
+                headers: dict[str, None] | None = (
+                    {} if companion_block is not None else None
                 )
-                helpers = None
-                if primary is not None:
-                    reader = render_indexed_fragment_reader_types(
+                if (
+                    reuse
+                    and old is not None
+                    and old.packed == (companion_block is not None)
+                    and old.ordinal == companion_ordinal
+                    and (typed_dicts is None or typed_dicts.replay(old.leaves))
+                ):
+                    dependencies[identity] = old.dependencies
+                    declaration = old.declaration
+                    leaves = old.leaves
+                    if headers is not None:
+                        headers.update(dict.fromkeys(old.headers))
+                else:
+                    dependencies[identity] = _operation_dependencies(
+                        context,
+                        document,
+                        parsed=definitions.parse(document.definitions),
+                        mapping_sources=mapping_sources,
+                        scalars=scalars,
+                        enums=enums,
+                        client_directives=client_directives,
+                        disable_masking=disable_masking,
+                    )
+                    if typed_dicts is not None and render_inputs is not None:
+                        typed_dicts.recording = []
+                    render = (
+                        render_indexed_fragment_reader_types
+                        if primary is not None
+                        else render_indexed_operation_types
+                    )
+                    declaration = render(
                         context,
                         document,
                         name=name,
@@ -1368,13 +1468,34 @@ def _generate_factory_artifacts(
                         _share_result_shapes=editor_asts is not None,
                         _editor_types=typed_dicts,
                         _companion_ordinal=companion_ordinal,
-                        _companion_headers=companion_block.headers
-                        if companion_block is not None
-                        else None,
+                        _companion_headers=headers,
                         _schema_module=schema_module,
                         _validation=validate_originals,
                         _definitions=definitions,
                     )
+
+                    leaves = ()
+                    if typed_dicts is not None and typed_dicts.recording is not None:
+                        leaves = tuple(typed_dicts.recording)
+                        typed_dicts.recording = None
+                if headers is not None and companion_block is not None:
+                    companion_block.headers.update(headers)
+                if render_inputs is not None and editor_asts is not None:
+                    renders.append(
+                        _DocumentRender(
+                            declaration,
+                            dependencies[identity],
+                            tuple(headers or ()),
+                            leaves,
+                            editor_asts.last_record,
+                            operation_name,
+                            companion_block is not None,
+                            companion_ordinal,
+                        )
+                    )
+                helpers = None
+                if isinstance(declaration, FragmentReaderTypes):
+                    reader = declaration
                     helpers = render_fragment_helpers(
                         reader,
                         name=name,
@@ -1417,27 +1538,7 @@ def _generate_factory_artifacts(
                         )
                     text = reader.text
                 else:
-                    text = render_indexed_operation_types(
-                        context,
-                        document,
-                        name=name,
-                        scalars=scalars,
-                        enums=enums,
-                        client_directives=client_directives,
-                        disable_masking=disable_masking,
-                        fragment_index=index,
-                        fixture_input=True,
-                        _shared_schema=shared_schema,
-                        _share_result_shapes=editor_asts is not None,
-                        _editor_types=typed_dicts,
-                        _companion_ordinal=companion_ordinal,
-                        _companion_headers=companion_block.headers
-                        if companion_block is not None
-                        else None,
-                        _schema_module=schema_module,
-                        _validation=validate_originals,
-                        _definitions=definitions,
-                    )
+                    text = declaration
                 fixture_name = name + "ResultFixtureInput"
                 unsafe_helper = render_unsafe_result_helper(
                     name=name,
@@ -1476,6 +1577,7 @@ def _generate_factory_artifacts(
                         f"{name}FragmentRef = {ref_type}[{name}Identity]\n"
                     )
                 if editor_asts is None:
+                    assert runtime is not None
                     ast_number, ast_name = number, "ExactDocument"
                     put(path + "_ast.py", ast_runtime)
                     put(
@@ -1483,7 +1585,8 @@ def _generate_factory_artifacts(
                         render_document_ast_types(runtime.ast, name="Exact"),
                     )
                 else:
-                    ast_number, ast_name = editor_asts.add(number, runtime.ast)
+                    assert ast_result is not None
+                    ast_number, ast_name = ast_result
                 packages(path + ".py")
                 runtime_text = (
                     text + (helpers.runtime if helpers else "") + unsafe_helper.runtime
@@ -1530,7 +1633,7 @@ def _generate_factory_artifacts(
                         f"from {ast_module} import {ast_name} as {ast_alias}\n"
                         f"\nclass {name}Document({base_type}):\n"
                         f"    ast: {ast_alias}\n"
-                        f"    operation_name: Literal[{runtime.operation_name!r}]\n"
+                        f"    operation_name: Literal[{operation_name!r}]\n"
                         f"    schema_name: Literal[{context.schema_name!r}]\n"
                     )
                 )
@@ -1915,6 +2018,7 @@ def _generate_factory_artifacts(
             tuple(provenance),
         ),
         tuple(exports),
+        tuple(renders),
     )
     return finish(part)
 
@@ -1933,13 +2037,6 @@ def _definition_owners(
             reference.target for reference in reversed(owners[current].call.fragments)
         )
     return tuple(found)
-
-
-_OperationDependencies = tuple[
-    tuple[SchemaCoordinateDependency, ...] | Literal["unknown"],
-    tuple[ConfigDependency, ...] | Literal["unknown"],
-    tuple[ModuleDependency, ...] | Literal["unknown"],
-]
 
 
 def _operation_dependencies(
