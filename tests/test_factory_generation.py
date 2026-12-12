@@ -36,6 +36,84 @@ from graphql_desk.validation import validate_document
 
 
 class FactoryGenerationTests(unittest.TestCase):
+    def test_packed_editor_only_declares_referenced_masks_and_introspection(
+        self,
+    ) -> None:
+        config, contexts, _, _ = self.multi_schema()
+        config = replace(config, schemas=(config.schemas[0],))
+        context = replace(
+            contexts[0],
+            schema=extend_schema(
+                contexts[0].schema,
+                parse("directive @kind(value: __TypeKind) on FIELD"),
+            ),
+        )
+        modules = tuple(
+            ModuleSnapshot(
+                "p",
+                name,
+                f"file:///{name}.py",
+                1,
+                "from generated.alpha import graphql\n" + body,
+            )
+            for name, body in (
+                ("child", "child = graphql('fragment Child on Item { value }')\n"),
+                (
+                    "parent",
+                    "from child import child\n"
+                    "parent = graphql('fragment Parent on Item { id ...Child }', "
+                    "(child,))\n",
+                ),
+                (
+                    "consumer",
+                    "from parent import parent\n"
+                    "doc = graphql('query Get { item { ...Parent } }', (parent,))\n",
+                ),
+                (
+                    "inspect_schema",
+                    "info = graphql('query Inspect { __schema { types { kind } } }')\n",
+                ),
+                (
+                    "inspect_variable",
+                    "info = graphql('query WithKind($k: __TypeKind) "
+                    "{ item @kind(value: $k) { id } }')\n",
+                ),
+            )
+        )
+        index = index_fragments(
+            resolve_project(
+                modules, bindings=(project_bindings(config, project_id="p"),)
+            ),
+            schemas={("p", "alpha"): context},
+        )
+        actual = generate_project_factory_artifacts(
+            config,
+            (context,),
+            index,
+            modules=modules,
+            project_id="p",
+            editor_stub_bytes=1024**2,
+            editor_ast_module_bytes=1024**2,
+            _editor_companion_file_limit=1,
+        )
+        self.assertEqual(actual.diagnostics, ())
+        files = {f.relative_path: f.text for f in actual.files}
+        for suffix in ("py", "pyi"):
+            for name, count in (("child", 0), ("parent", 1), ("consumer", 1)):
+                text = files[f"generated/sources/{name}.{suffix}"]
+                self.assertEqual(
+                    text.count(" = __graphql_desk_FragmentIdentity["), count
+                )
+                self.assertNotIn("__TypeKind = Literal[", text)
+            for name in ("inspect_schema", "inspect_variable"):
+                introspection = files[f"generated/sources/{name}.{suffix}"]
+                self.assertEqual(introspection.count("__TypeKind = Literal["), 1)
+                self.assertNotIn("__DirectiveLocation = Literal[", introspection)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write(root, actual, modules)
+            self.check(root)
+
     def test_editor_companion_has_independent_operation_and_fragment_symbols(
         self,
     ) -> None:
@@ -261,6 +339,14 @@ class FactoryGenerationTests(unittest.TestCase):
             {item.declaration_path for item in artifacts.provenance},
             {"generated/sources/consumer.pyi"},
         )
+        for file in artifacts.files:
+            if file.relative_path in (
+                "generated/sources/consumer.py",
+                "generated/sources/consumer.pyi",
+            ):
+                for owner in ("D0", "D1"):
+                    self.assertIn(f"{owner}_V0F", file.text)
+                    self.assertNotIn(f"{owner}_Variant", file.text)
         check = """from typing import get_args, get_type_hints
 from generated.sources.consumer import DocFixtureInput, DocResult, FragmentResult
 
