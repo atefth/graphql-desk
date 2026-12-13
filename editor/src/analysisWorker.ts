@@ -61,6 +61,7 @@ declare const Number: Omit<NumberConstructor, "isSafeInteger"> & {
 const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 const REPLY_PAGE_BYTES = 4 * 1024 * 1024;
 const MAX_REPLY_PAGES = 16;
+const MAX_JSON_DEPTH = 4096;
 const LIVE_STUB_ROOT = ".graphql-desk/live-typings";
 const generationStubPath = (value: unknown) => typeof value === "string" &&
   /^\.graphql-desk\/live-typings\/generations\/g-\d+-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
@@ -69,7 +70,8 @@ class ConfigStageFailure extends Error {}
 const configFailurePhases = new Set(["create-empty", "read-empty-security", "preserve-owner", "copy-dacl",
   "compare-dacl", "recheck-empty", "write-content", "verify-stage"]);
 const object = (value: unknown): value is WireRecord => value !== null && typeof value === "object" && !Array.isArray(value);
-const keys = <K extends string>(value: unknown, expected: readonly K[]): value is Record<K, unknown> => object(value) && Object.keys(value).sort().join(",") === [...expected].sort().join(",");
+const keys = <K extends string>(value: unknown, expected: readonly K[]): value is Record<K, unknown> =>
+  object(value) && Object.keys(value).length === expected.length && expected.every(key => Object.hasOwn(value, key));
 const string = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 const span = (value: unknown): value is Span => keys(value, ["start", "end"]) && Number.isSafeInteger(value.start) && value.start >= 0 &&
   Number.isSafeInteger(value.end) && value.end >= value.start;
@@ -78,19 +80,19 @@ const moduleIdentity = (value: unknown): value is ModuleIdentity => keys(value, 
 
 function parseFrame(buffer: Buffer): unknown {
   const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer);
-  const result: unknown = JSON.parse(text, (_key: string, value: unknown) => {
-    if (typeof value === "number" && !Number.isFinite(value)) throw failure();
-    return value;
-  });
-  // JSON.parse otherwise silently replaces duplicate object keys.
+  const result: unknown = JSON.parse(text);
+  // Check overflow alongside duplicate keys without a reviver visit to every value.
   const stack: (Set<string> | null)[] = [];
-  const structural = /["{}\[\]]/g;
+  const structural = /["{}\[\]]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
   for (let match = structural.exec(text); match; match = structural.exec(text)) {
     const token = match[0];
+    if (stack.length > MAX_JSON_DEPTH) throw failure();
     if (token === "{") stack.push(new Set());
     else if (token === "[") stack.push(null);
     else if (token === "}" || token === "]") stack.pop();
-    else {
+    else if (token !== '"') {
+      if (!Number.isFinite(+token)) throw failure();
+    } else {
       // Scan whole strings without regex recursion on long escaped content.
       let quote = text.indexOf('"', structural.lastIndex);
       while (quote !== -1) {
@@ -105,7 +107,8 @@ function parseFrame(buffer: Buffer): unknown {
       while (separator < text.length && /\s/.test(text[separator])) separator += 1;
       if (text[separator] === ":") {
         const seen = stack.at(-1);
-        const key: string = JSON.parse(text.slice(match.index, quote + 1));
+        let key = text.slice(match.index + 1, quote);
+        if (key.includes("\\")) key = JSON.parse(text.slice(match.index, quote + 1));
         if (!seen || seen.has(key)) throw failure();
         seen.add(key);
       }

@@ -2060,6 +2060,34 @@ def _compact_artifact_provenance(provenance: object) -> dict[str, object]:
     return {"format": 1, "coordinates": coordinates, "modules": modules, "rows": rows}
 
 
+def _legacy_provenance_too_large(projects: object) -> bool:
+    """Prove overflow before encoding and compressing all preceding files."""
+    if not isinstance(projects, list):
+        return False
+    minimum = 0
+    for project in cast(list[object], projects):
+        if not isinstance(project, dict):
+            continue
+        rows = cast(dict[str, object], project).get("provenance")
+        if not isinstance(rows, list):
+            continue
+        for row in cast(list[object], rows):
+            if not isinstance(row, dict):
+                continue
+            items = cast(dict[str, object], row).get("schema_dependencies")
+            if not isinstance(items, (tuple, list)):
+                continue
+            for item in cast(tuple[object, ...] | list[object], items):
+                if isinstance(item, dict):
+                    fingerprint = cast(dict[str, object], item).get("fingerprint")
+                    if isinstance(fingerprint, str):
+                        # Escaping and UTF-8 can only increase this lower bound.
+                        minimum += len('{"fingerprint":""}') + len(fingerprint)
+            if minimum > MAX_LEGACY_ARTIFACT_PROVENANCE_BYTES:
+                return True
+    return False
+
+
 def _artifact_frames(result: dict[str, object]) -> tuple[bytes, ...]:
     encoder = json.JSONEncoder(separators=(",", ":"))
     utf8_encoder = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False)
@@ -2129,9 +2157,10 @@ def _artifact_frames(result: dict[str, object]) -> tuple[bytes, ...]:
                 return None
         return content
 
-    content = encode(result)
+    oversized = _legacy_provenance_too_large(result.get("projects"))
+    content = None if oversized else encode(result)
     if content is None:
-        if provenance_bytes == 0:
+        if not oversized and provenance_bytes == 0:
             return ()
         # New envelopes are needed only where legacy artifact admission would fail.
         try:

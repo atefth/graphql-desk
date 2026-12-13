@@ -16,14 +16,23 @@ its source already contains the entire operation. The compact reply omits
 default worker, standalone documents and multi-definition calls keep the full
 format. Request fields and message framing stay the same.
 
-Standard input/output carry UTF-8 NDJSON, one request/reply per line. Both request
-and each reply frame, including newline, are limited to 8 MiB. Malformed, duplicate
-key, nonfinite, invalid UTF-8 and oversized requests return only
-`{"ok": false, "error": "editor-request-failed"}` and invalidate active state.
-Oversized replies do the same. The reply limit does not bound peak analysis or
-serialization memory; large-project responsiveness remains unmeasured. Standard
-output contains protocol replies only. These errors do not echo source text,
-schema contents or configuration credentials.
+Standard input/output carry UTF-8 NDJSON. Each request and reply frame,
+including its newline, is limited to 8 MiB. Large successful analysis and
+artifact replies can span up to 16 individually compressed 4 MiB pages.
+The editor checks duplicate keys and numeric overflow in a single scan after
+decoding JSON. It rejects replies nested beyond 4,096 containers, including
+in reassembled pages. Frame limits do not bound peak process memory.
+
+If schema dependency fingerprints alone prove that the original provenance
+format exceeds its 16 MiB limit, the worker goes straight to the existing
+compact format. Otherwise it attempts the original format first. Both paths
+still check the actual encoded size before returning a reply.
+
+Malformed, duplicate-key, nonfinite, invalid UTF-8 and oversized requests
+return only `{"ok": false, "error": "editor-request-failed"}` and invalidate
+active state. Oversized replies do the same. Standard output contains
+protocol replies only. These errors do not echo source text, schema contents
+or configuration credentials.
 
 Every request has `op`, `workspace`, `candidates`, `buffers`, `documents` and
 `editor_fallback`. Paths are absolute local paths. Candidates are finite Python
