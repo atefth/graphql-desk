@@ -1034,4 +1034,4 @@ function createAnalysisGenerations(vscode: GenerationHost, workspaceRoot: string
 }
 
 export = { createAnalysisGenerations, generationFiles, validOperationManifest, isGenerationManifestFormat, GENERATIONS_TO_KEEP,
-  MAX_GENERATION_MANIFEST_BYTES, MAX_OPERATION_MANIFEST_BYTES };
+  MAX_GENERATION_MANIFEST_BYTES, MAX_OPERATION_MANIFEST_BYTES, openIdentities, nativeKey };

@@ -5,6 +5,7 @@ import fs = require("node:fs/promises");
 import os = require("node:os");
 import path = require("node:path");
 import workerModule = require("../src/analysisWorker");
+import { createManagedTyping } from "../src/managedTyping";
 import { startManagedPyright } from "../src/managedPyright";
 
 const python = process.env.GRAPHQL_DESK_PYTHON ??
@@ -67,15 +68,18 @@ test("one owned Pyright reader follows unsaved types, rejects stale feedback and
 });
 
 test("real worker overlays reflect an unsaved GraphQL edit without changing the consumer", async t => {
-  const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "desk-query-"));
-  const stubRoot = path.join(workspace, ".graphql-desk", "reader");
+  const workspace = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "desk-query-")));
+  const base = path.join(workspace, ".graphql-desk");
   const source = path.join(workspace, "query.py");
   const reader = path.join(workspace, "reader.py");
   const worker = workerModule.createAnalysisWorker({ python, workspace, isTrusted: () => true });
-  let session: Awaited<ReturnType<typeof startManagedPyright>> | undefined;
+  const host = { workspace: { isTrusted: true, textDocuments: [], getWorkspaceFolder: () => ({ uri: { fsPath: workspace } }) },
+    Uri: { file: (fsPath: string) => ({ fsPath }) } } as unknown as Parameters<typeof createManagedTyping>[0];
+  const typing = createManagedTyping(host, workspace);
+  let roots: string[] | undefined;
   t.after(async () => {
     worker.dispose();
-    await session?.close();
+    await typing.close();
     await fs.rm(workspace, { recursive: true, force: true });
   });
   await fs.writeFile(path.join(workspace, "pyproject.toml"),
@@ -84,6 +88,17 @@ test("real worker overlays reflect an unsaved GraphQL edit without changing the 
   const query = (field: string) => "from graphql_desk_generated.default import graphql\ndoc = graphql('query Profile { label: " + field + " }')\n";
   await fs.writeFile(source, query("name"));
   const consumer = "from graphql_desk_generated.sources.query import DocResult\ndef read(row: DocResult) -> str:\n    selected = row['label']\n    return selected\n";
+  const direct = path.join(workspace, "direct.py");
+  const check = [
+    "from typing import TypeVar",
+    "from graphql_desk import TypedDocument",
+    "from graphql_desk_generated.sources.query import DocVariables",
+    "from query import doc",
+    "R = TypeVar('R')",
+    "def unwrap(value: TypedDocument[R, DocVariables]) -> R: raise NotImplementedError",
+    "selected = unwrap(doc)['label']",
+    "confirmed: str = selected",
+  ].join("\n");
   await fs.writeFile(reader, consumer);
   for (const [i, field] of ["name", "nickname", "name"].entries()) {
     const open = { path: source, version: i + 1, is_dirty: true };
@@ -92,26 +107,30 @@ test("real worker overlays reflect an unsaved GraphQL edit without changing the 
     const { id } = await worker.request(capture) as { id: string };
     const job = { ...capture, id, schema_buffers: [] };
     await worker.request({ ...job, op: "analyze" });
-    const { projects } = await worker.request({ ...job, op: "artifacts" }) as {
+    const { projects, parser_overlay } = await worker.request({ ...job, op: "artifacts" }) as {
+      parser_overlay: { relative_path: string; text: string }[];
       projects: { diagnostics: unknown[]; files: { relative_path: string; text: string }[] }[];
     };
     assert.deepEqual(projects[0].diagnostics, []);
-    const stubs = new Map<string, string>();
-    for (const { relative_path, text } of projects[0].files) {
-      const file = path.join(stubRoot, relative_path);
-      if (!session) {
-        await fs.mkdir(path.dirname(file), { recursive: true });
-        await fs.writeFile(file, "", { flag: "wx" });
-      }
-      if (file.endsWith(".pyi")) stubs.set(file, text);
-    }
-    session ??= await startManagedPyright({ python, workspace, stubRoot, isTrusted: () => true });
-    const version = await session.publish(stubs, new Map([[reader, consumer]]));
-    const diagnostics = await session.diagnostics(reader, version);
+    const session = await typing.publish({
+      python, files: [...projects[0].files, ...parser_overlay], isCurrent: () => true,
+      sources: new Map([[source, query(field)], [reader, consumer], [direct, check]]),
+    });
+    assert.ok(session);
+    roots ??= await fs.readdir(base);
+    assert.equal(roots.length, 1);
+    assert.deepEqual(await fs.readdir(base), roots);
+    const diagnostics = await session.diagnostics(reader);
     assert.deepEqual(diagnostics?.map(d => d.code), field === "name" ? [] : ["reportReturnType"]);
-    const hover = await session.hover(reader, { line: 2, character: 6 }, version);
-    assert.deepEqual(hover?.contents, { kind: "plaintext", value: "(variable) selected: String" + (field === "name" ? "" : " | None") });
+    const directErrors = await session.diagnostics(direct);
+    assert.deepEqual(directErrors?.map(d => d.code), field === "name" ? [] : ["reportAssignmentType"]);
+    for (const [file, line] of [[reader, 2], [direct, 6]] as const) {
+      const hover = await session.hover(file, { line, character: 6 });
+      assert.deepEqual(hover?.contents, { kind: "plaintext", value: "(variable) selected: String" + (field === "name" ? "" : " | None") });
+    }
   }
+  await typing.close();
+  await assert.rejects(fs.stat(base), { code: "ENOENT" });
   assert.equal(await fs.readFile(source, "utf8"), query("name"));
   assert.equal(await fs.readFile(reader, "utf8"), consumer);
 });

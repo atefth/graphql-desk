@@ -521,4 +521,5 @@ function createOwnedAnalysisArtifacts(
   };
 }
 
-export = { replaceWithRetry, analysisPackageAbsent, createOwnedAnalysisArtifacts, renderOwnedAnalysisArtifact, isOwnedAnalysisArtifact };
+export = { replaceWithRetry, analysisPackageAbsent, createOwnedAnalysisArtifacts, renderOwnedAnalysisArtifact, isOwnedAnalysisArtifact,
+  artifactEntries, packageParts };
