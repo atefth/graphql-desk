@@ -528,7 +528,10 @@ def analyze_editor_snapshot_details(
             resolutions = {
                 result.symbol: result
                 for result in resolve_type_symbols(
-                    symbols, modules=type_modules, project_id=project
+                    symbols,
+                    modules=type_modules,
+                    project_id=project,
+                    _resolver=resolver,
                 )
             }
             statuses: list[tuple[str, str, str]] = []

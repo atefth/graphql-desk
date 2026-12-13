@@ -568,6 +568,7 @@ class _Graph:
     ) -> None:
         self.parsers = parsers
         self.generated_parser_package = generated_parser_package
+        self.used_generated_parser = False
         self.type_symbols = type_symbols
         self.reflected_type_projects: set[str] = set()
         self.documents: dict[DocumentIdentity, ResolvedCall] = {}
@@ -597,12 +598,10 @@ class _Graph:
         for snapshot in snapshots:
             key = (snapshot.project, snapshot.module)
             try:
-                parsed = (
-                    _parse(snapshot)
-                    if parses is None
-                    else parses[(snapshot.uri, snapshot.source)]
+                parsed = parses.get((snapshot.uri, snapshot.source)) if parses else None
+                self.modules[key] = _Module(
+                    snapshot, parsed or _parse(snapshot), type_symbols=type_symbols
                 )
-                self.modules[key] = _Module(snapshot, parsed, type_symbols=type_symbols)
             except (SyntaxError, ValueError, UnicodeError, RecursionError) as error:
                 identity = ModuleDependency(
                     snapshot.project, snapshot.module, snapshot.uri, snapshot.version
@@ -1518,6 +1517,7 @@ class _Graph:
             and imported
             == f"{self.generated_parser_package}.parsers.{caller.snapshot.module}"
         ):
+            self.used_generated_parser = True
             return _Value("parser", imported + ".parse")
         if target is None and imported == "graphql_desk" and symbol == "init_graphql":
             return _Value("initializer", "graphql_desk.init_graphql")
@@ -2284,10 +2284,19 @@ def resolve_parse_sources(
     Other recognized calls retain the ordinary parser fallback with a local
     diagnostic. Normal document resolution and its diagnostics are unchanged.
     """
+    return _resolve_parsers(modules, generated_package, None)[0]
+
+
+def _resolve_parsers(
+    modules: tuple[ModuleSnapshot, ...],
+    generated_package: str | None,
+    parses: dict[tuple[str, str], _Parsed] | None,
+) -> tuple[ParseSources, bool]:
     ordered = tuple(sorted(modules, key=lambda item: (item.project, item.module)))
     graph = _Graph(
         ordered,
         (),
+        parses,
         parsers=True,
         generated_parser_package=generated_package,
     )
@@ -2422,7 +2431,7 @@ def resolve_parse_sources(
         for call in calls
         if not graph.failed_modules.intersection(call.dependencies)
     )
-    return ParseSources(current, tuple(graph.diagnostics))
+    return ParseSources(current, tuple(graph.diagnostics)), graph.used_generated_parser
 
 
 def resolve_module_imports(
@@ -3117,6 +3126,24 @@ class IncrementalResolver:
         self._parses.clear()
         self._projects.clear()
 
+    def type_graph(self, modules: tuple[ModuleSnapshot, ...]) -> _Graph:
+        """Rebuild type bindings using only exact syntax matches."""
+        return _Graph(modules, (), self._parses, type_symbols=True)
+
+    def resolve_parsers(
+        self, modules: tuple[ModuleSnapshot, ...], generated_package: str
+    ) -> tuple[ParseSources, set[str]]:
+        """Return companion facts and ordinary parser literals for one project."""
+        companions, used_generated = _resolve_parsers(
+            modules, generated_package, self._parses
+        )
+        # Only a generated parser lookup can change binding or mutation analysis.
+        # Re-resolve in that case, even if the lookup produced no successful call.
+        ordinary = companions
+        if used_generated:
+            ordinary, _ = _resolve_parsers(modules, None, self._parses)
+        return companions, {call.source for call in ordinary.calls}
+
     def validated_tree(self, snapshot: ModuleSnapshot) -> ast.Module | None:
         """Return retained read-only syntax validated for this URI and source."""
         parsed = self._parses.get((snapshot.uri, snapshot.source))
@@ -3242,6 +3269,7 @@ def resolve_type_symbols(
     *,
     modules: tuple[ModuleSnapshot, ...],
     project_id: str,
+    _resolver: IncrementalResolver | None = None,
 ) -> tuple[TypeSymbolResolution, ...]:
     """Resolve captured local class exports; uncaptured symbols stay external.
 
@@ -3260,7 +3288,11 @@ def resolve_type_symbols(
         for symbol in symbols
     ):
         raise ValueError("Type symbols require a project and qualified canonical names")
-    graph = _Graph(modules, (), type_symbols=True)
+    graph = (
+        _resolver.type_graph(modules)
+        if _resolver is not None
+        else _Graph(modules, (), type_symbols=True)
+    )
     dependencies = tuple(
         sorted(
             (

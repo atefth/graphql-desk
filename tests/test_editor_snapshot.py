@@ -1210,6 +1210,32 @@ class EditorSnapshotTests(unittest.TestCase):
                 previous = current
             self.assertEqual((parse.call_count, resolve.call_count), (0, 0))
 
+    def test_warm_capture_serializes_once_after_disk_version_reuse(self) -> None:
+        self.project()
+        disk = self.write("disk.py", _QUERY)
+        edited = self.write("edited.py", _QUERY)
+        candidates = (disk, edited)
+        first = acquire_editor_snapshot(
+            workspace=self.root, candidates=candidates, generation=1
+        )
+        buffers = (OpenBuffer(edited, 8, _QUERY.replace("id", "name")),)
+        fresh = acquire_editor_snapshot(
+            workspace=self.root, candidates=candidates, generation=2, buffers=buffers
+        )
+        with patch.object(editor_snapshot, "json", wraps=json) as codec:
+            warm = acquire_editor_snapshot(
+                workspace=self.root,
+                candidates=candidates,
+                generation=2,
+                buffers=buffers,
+                previous=first,
+            )
+        codec.loads.assert_not_called()
+        codec.dumps.assert_called_once()
+        self.assertEqual(warm, fresh.reuse_disk_sources(first))
+        self.assertIs(warm.disk_modules[0], first.disk_modules[0])
+        self.assertEqual([item.version for item in graph_inputs(warm)[0]], [1, 8])
+
     def test_previous_snapshot_changed_project_leaves_other_project_reusable(
         self,
     ) -> None:

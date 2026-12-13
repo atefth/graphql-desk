@@ -228,29 +228,43 @@ class EditorSnapshot:
         )
         return replace(self, _observations=observations)
 
+    def disk_source_matcher(
+        self,
+    ) -> Callable[[ModuleSnapshot, _Observation | None], ModuleSnapshot]:
+        """Index this capture for exact disk-version reuse only."""
+        old_modules = {
+            (item.project, item.module, item.uri): item for item in self._disk_modules
+        }
+        old_observations = {
+            item for item in self._observations if item.origin == "disk"
+        }
+
+        def match(
+            module: ModuleSnapshot, observation: _Observation | None
+        ) -> ModuleSnapshot:
+            old = old_modules.get((module.project, module.module, module.uri))
+            if (
+                old is not None
+                and observation in old_observations
+                and replace(old, version=module.version) == module
+            ):
+                return old
+            return module
+
+        return match
+
     def reuse_disk_sources(self, previous: "EditorSnapshot") -> "EditorSnapshot":
         """Retain only exactly matching captured disk module versions."""
         _validate_previous(previous, self.workspace, self.generation)
-        old_modules = {
-            (item.project, item.module, item.uri): item
-            for item in previous._disk_modules
-        }
-        old_observations = set(previous._observations)
+        match = previous.disk_source_matcher()
         observations = {
             item.path.as_uri(): item
             for item in self._observations
             if item.origin == "disk"
         }
-        retained: list[ModuleSnapshot] = []
-        for module in self._disk_modules:
-            old = old_modules.get((module.project, module.module, module.uri))
-            if (
-                old is not None
-                and replace(old, version=module.version) == module
-                and observations.get(module.uri) in old_observations
-            ):
-                module = old
-            retained.append(module)
+        retained = tuple(
+            match(module, observations.get(module.uri)) for module in self._disk_modules
+        )
         versions = {
             (item.project, item.module, item.uri): item.version for item in retained
         }
@@ -266,7 +280,7 @@ class EditorSnapshot:
         return replace(
             self,
             _request_json=json.dumps(request, ensure_ascii=True),
-            _disk_modules=tuple(retained),
+            _disk_modules=retained,
         )
 
 
@@ -893,6 +907,7 @@ def acquire_editor_snapshot(
             raise ValueError("Remote schema capture differs from configuration")
     open_files = captured.buffers
     observations = captured.observations
+    match_disk = previous.disk_source_matcher() if previous is not None else None
     disk_modules: list[ModuleSnapshot] = []
     saved_modules: list[ModuleSnapshot] = []
     modules: list[dict[str, object]] = []
@@ -991,12 +1006,13 @@ def acquire_editor_snapshot(
                 None,
                 saved_digest,
             )
+            uri = source.path.as_uri()
             if saved_text is not None:
                 saved_modules.append(
                     ModuleSnapshot(
                         project_id,
                         source.module,
-                        source.path.as_uri(),
+                        uri,
                         generation,
                         saved_text,
                         source.is_package,
@@ -1005,20 +1021,23 @@ def acquire_editor_snapshot(
             module_fact = ModuleSnapshot(
                 project_id,
                 source.module,
-                source.path.as_uri(),
+                uri,
                 version,
                 text,
                 source.is_package,
             )
             project_type_sources.append(module_fact)
             if observation.origin == "disk":
+                # Retain exact versions before freezing the request to JSON.
+                if match_disk is not None:
+                    module_fact = match_disk(module_fact, observation)
                 disk_modules.append(module_fact)
             modules.append(
                 {
                     "project": project_id,
                     "module": source.module,
-                    "uri": source.path.as_uri(),
-                    "version": version,
+                    "uri": uri,
+                    "version": module_fact.version,
                     "source": text,
                     "is_package": source.is_package,
                 }
@@ -1203,7 +1222,9 @@ def acquire_editor_snapshot(
         tuple(external_mapping_modules),
         tuple(standalone_documents),
     )
-    return snapshot.reuse_disk_sources(previous) if previous is not None else snapshot
+    if previous is not None:
+        _validate_previous(previous, base, generation)
+    return snapshot
 
 
 def is_editor_snapshot_current(

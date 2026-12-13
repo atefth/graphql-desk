@@ -37,6 +37,7 @@ from graphql_desk.quarantine import quarantine_generated_stubs
 from graphql_desk.source_graph import (
     DocumentIdentity,
     FactoryBinding,
+    IncrementalResolver,
     ModuleSnapshot,
     ProjectBindings,
     resolve_project,
@@ -975,6 +976,57 @@ if TYPE_CHECKING:
                 config, contexts, index, modules=modules, project_id="p"
             )
         self.assertEqual(actual, revalidated)
+
+    def test_project_resolves_annotations_and_all_mappings_once(self) -> None:
+        config, contexts, modules, index = self.multi_schema()
+        alpha, beta = config.schemas
+        beta = replace(beta, enums=(("Shade", "colors.Shade"),))
+        config = replace(config, schemas=(alpha, beta))
+        contexts = (
+            contexts[0],
+            replace(
+                contexts[1],
+                schema=extend_schema(contexts[1].schema, parse("enum Shade { DARK }")),
+            ),
+        )
+        resolver = IncrementalResolver()
+        resolver.resolve(modules, bindings=(project_bindings(config, project_id="p"),))
+        with patch(
+            "graphql_desk.factory_generation.resolve_type_symbols",
+            wraps=resolve_type_symbols,
+        ) as resolve:
+            result = generate_project_factory_artifacts(
+                config,
+                contexts,
+                index,
+                modules=modules,
+                project_id="p",
+                _resolver=resolver,
+            )
+        self.assertEqual(result.diagnostics, ())
+        resolve.assert_called_once()
+        self.assertIs(resolve.call_args.kwargs["_resolver"], resolver)
+        self.assertEqual(
+            set(resolve.call_args.args[0]),
+            {
+                "typing.Final",
+                "typing.Literal",
+                "typing_extensions.Final",
+                "typing_extensions.Literal",
+                "builtins.str",
+                "builtins.int",
+                "builtins.bytes",
+                "colors.Shade",
+            },
+        )
+        # A bad beta mapping must not produce an alpha diagnostic.
+        local = ModuleSnapshot("p", "colors", "file:///colors.py", 1, "Shade = 42")
+        failed = generate_project_factory_artifacts(
+            config, contexts, index, modules=(*modules, local), project_id="p"
+        )
+        self.assertEqual(failed.files, ())
+        self.assertEqual(len(failed.diagnostics), 1)
+        self.assertIn("colors.Shade", failed.diagnostics[0].message)
 
     def test_project_assembly_merges_source_aliases_and_isolates_schema_files(
         self,

@@ -4318,6 +4318,78 @@ document=gql('{ otherUnknownField }', [operation])
 
 
 class IncrementalResolverTests(unittest.TestCase):
+    def test_artifacts_reuse_syntax_but_resolve_current_parser_bindings(self) -> None:
+        resolver = IncrementalResolver()
+        main = module(
+            "main",
+            "from graphql_desk import parse as root\n"
+            "from constants import TEXT\n"
+            "doc = root(TEXT)\n",
+        )
+        constants = module("constants", 'TEXT = "{ id }"')
+        invalid = module("invalid", "if")
+        modules = (main, constants, invalid)
+        resolver.resolve(modules)
+        expected = resolve_parse_sources(modules, generated_package="generated")
+        with (
+            patch.object(source_graph, "_parse", side_effect=AssertionError("reparse")),
+            patch.object(
+                source_graph, "_Graph", wraps=getattr(source_graph, "_Graph")
+            ) as graph,
+        ):
+            self.assertEqual(
+                resolver.resolve_parsers(modules, "generated"), (expected, {"{ id }"})
+            )
+            self.assertEqual(graph.call_count, 1)
+            resolve_type_symbols(
+                ("typing.Final",), modules=modules, project_id="app", _resolver=resolver
+            )
+
+        # A generated binding adds a companion literal only. Changed source
+        # and modules outside the analyzed set must still be parsed.
+        changed = replace(
+            main,
+            source=main.source + "from generated.parsers.main import parse\n"
+            "other = parse('{ name }')\n",
+        )
+        current = (changed, constants, invalid)
+        facts, ordinary = resolver.resolve_parsers(current, "generated")
+        self.assertEqual(
+            facts, resolve_parse_sources(current, generated_package="generated")
+        )
+        self.assertEqual([call.source for call in facts.calls], ["{ id }", "{ name }"])
+        self.assertEqual(ordinary, {"{ id }"})
+        extended = (*current, module("mapping", "class Custom: pass"))
+        self.assertEqual(
+            resolve_type_symbols(
+                ("mapping.Custom",),
+                modules=extended,
+                project_id="app",
+                _resolver=resolver,
+            ),
+            resolve_type_symbols(
+                ("mapping.Custom",), modules=extended, project_id="app"
+            ),
+        )
+
+    def test_failed_generated_parser_call_can_change_ordinary_alias_safety(
+        self,
+    ) -> None:
+        main = module(
+            "main",
+            "import graphql_desk as d\n"
+            "from generated.parsers.main import parse as helper\n"
+            "helper(d)\n"
+            "doc = d.parse('{ id }')\n",
+        )
+        resolver = IncrementalResolver()
+        resolver.resolve((main,))
+        facts, ordinary = resolver.resolve_parsers((main,), "generated")
+        self.assertEqual([call.source for call in facts.calls], ["{ id }"])
+        # The ordinary graph treats helper as untrusted, so d may have mutated.
+        self.assertEqual(resolve_parse_sources((main,)).calls, ())
+        self.assertEqual(ordinary, set())
+
     def test_parse_and_project_reuse_with_exact_input_identity(self) -> None:
         resolver = IncrementalResolver()
         first = module("main", 'from graphql_desk import gql\ndoc = gql("{ id }")')
