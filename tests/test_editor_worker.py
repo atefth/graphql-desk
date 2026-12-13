@@ -2690,7 +2690,7 @@ if TYPE_CHECKING:
     def test_capture_checks_config_ancestors_only_for_non_sources(self) -> None:
         nested = self.root / "nested"
         nested.mkdir()
-        sources = (self.source, nested / "one.py", nested / "two.py")
+        sources = (self.source, *(nested / f"source{i}.py" for i in range(10)))
         for source in sources[1:]:
             source.write_text("# source\n", encoding="utf8")
         nested_config = nested / "pyproject.toml"
@@ -2707,9 +2707,15 @@ if TYPE_CHECKING:
             "documents": [self.document(nested_config)],
             "buffers": [self.buffer(nested_config, '[project]\nname="nested"\n')],
         }
+        schema_request = {
+            **request,
+            "documents": [self.document(self.schema)],
+            "buffers": [],
+        }
         for capture, source_reads, config_reads in (
             (request, 1, 0),
-            (config_request, 2, len(sources)),
+            (config_request, 2, 2),
+            (schema_request, 2, 2),
         ):
             with patch.object(
                 editor_worker, "_canonical", wraps=getattr(editor_worker, "_canonical")
@@ -2718,7 +2724,9 @@ if TYPE_CHECKING:
             self.assertEqual(
                 resolve.call_args_list.count(call(self.config)), config_reads
             )
-            for source in sources[:2]:
+            if capture is schema_request:
+                self.assertEqual(resolve.call_args_list.count(call(nested_config)), 2)
+            for source in sources[:-1] if capture is request else sources:
                 self.assertEqual(
                     resolve.call_args_list.count(call(source)), source_reads
                 )
@@ -2735,27 +2743,34 @@ if TYPE_CHECKING:
         for changes in invalid:
             self.assertFalse(self.worker.handle({**request, **changes})["ok"])
 
-    def test_retargeted_config_capability_still_requires_open_text(self) -> None:
+    def test_retargeted_config_cannot_authorize_either_buffer(self) -> None:
         second_source = self.root / "second.py"
         second_source.write_text("# source\n", encoding="utf8")
         first, second = self.root / "first.toml", self.root / "second.toml"
-        targets = iter((first, second))
         canonical = cast(Callable[[Path], Path], getattr(editor_worker, "_canonical"))
 
         def retarget(path: Path) -> Path:
             return next(targets) if path == self.config else canonical(path)
 
-        with patch.object(editor_worker, "_canonical", side_effect=retarget) as resolve:
-            result = self.worker.handle(
-                {
-                    "op": "prepare",
-                    **self.capture(),
-                    "candidates": [str(self.source), str(second_source)],
-                    "documents": [self.document(second)],
-                }
-            )
-        self.assertEqual(result, {"ok": False, "error": "editor-request-failed"})
-        self.assertEqual(resolve.call_args_list.count(call(self.config)), 2)
+        for document in (None, first, second):
+            targets = iter((first, second))
+            buffers: list[dict[str, object]] = []
+            if document is not None:
+                buffers.append(self.buffer(document, ""))
+            with patch.object(
+                editor_worker, "_canonical", side_effect=retarget
+            ) as check:
+                result = self.worker.handle(
+                    {
+                        "op": "prepare",
+                        **self.capture(),
+                        "candidates": [str(self.source), str(second_source)],
+                        "documents": [self.document(document or second)],
+                        "buffers": buffers,
+                    }
+                )
+            self.assertEqual(result, {"ok": False, "error": "editor-request-failed"})
+            self.assertEqual(check.call_args_list.count(call(self.config)), 2)
 
     def test_candidate_retarget_during_config_buffer_check_is_rejected(self) -> None:
         second = self.root / "second.py"
