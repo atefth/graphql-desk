@@ -14,7 +14,7 @@ type Options = {
   workspace: string;
   stubRoot: string;
   isTrusted(): boolean;
-  onSpawn?(closed: Promise<void>): void;
+  onSpawn?(closed: Promise<void>, pid?: number): Promise<void> | void;
 };
 
 const key = (file: string) => process.platform === "win32" ? path.resolve(file).toLowerCase() : path.resolve(file);
@@ -29,7 +29,7 @@ async function bounded<T>(work: Promise<T>, ms: number) {
 }
 
 // The caller owns a private, fixed inventory of empty import placeholders.
-// Replace the session before changing the inventory. Only a fulfilled close()
+// Replace the session before changing the inventory. Only a confirmed process exit
 // releases those paths, never a diagnostics event or a shutdown response.
 export async function startManagedPyright({ python, workspace, stubRoot, isTrusted, onSpawn }: Options) {
   function trusted() {
@@ -106,7 +106,9 @@ export async function startManagedPyright({ python, workspace, stubRoot, isTrust
     }
   }
   try {
-    onSpawn?.(closed);
+    // Record the child before sending any request that reveals the private path.
+    await onSpawn?.(closed, child.pid);
+    if (!current()) throw new Error("Managed Pyright startup interrupted");
     connection.listen();
     // Keep workspace stubPath overrides out of this private checker.
     const uri = pathToFileURL(stubRoot).href;

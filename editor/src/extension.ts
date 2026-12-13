@@ -525,7 +525,8 @@ function activate(context: ExtensionContext) {
   // Choose one owner for this window. Switching owners requires a reload so the
   // previous route can drain without handing an active folder to another reader.
   const feedback = vscode.workspace.getConfiguration("graphqlDesk").get<boolean>("managedPyright", false) === true
-    ? createManagedFeedback(vscode, message => output.appendLine(message), file => controller.noteOwnedGenerationRemoval(file)) : undefined;
+    ? createManagedFeedback(vscode, message => output.appendLine(message), file => controller.noteOwnedGenerationRemoval(file),
+      { state: context.workspaceState, machine: vscode.env.remoteName ? "" : vscode.env.machineId }) : undefined;
   const pylanceRestarts = createPylanceRestartBatch(vscode.workspace, roots,
     () => !disposing && !disposed && controller.isTrusted(), () => {
     void (vscode.commands.executeCommand("python.analysis.restartLanguageServer") as Promise<unknown>)

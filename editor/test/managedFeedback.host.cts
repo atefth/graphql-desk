@@ -26,15 +26,18 @@ export async function run() {
   const doc = await vscode.workspace.openTextDocument(source);
   const editor = await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.Beside, preview: false });
   const version = reader.version;
-  async function observe(nullable: boolean) {
+  async function observe(nullable: boolean | null) {
     const until = Date.now() + 45000;
     let last = "";
     do {
       const hover = await vscode.commands.executeCommand<vscode.Hover[]>(
         "vscode.executeHoverProvider", reader.uri, new vscode.Position(2, 6));
       const errors = vscode.languages.getDiagnostics(reader.uri).filter(d => d.source === "GraphQL Desk Pyright");
-      last = JSON.stringify([hover, errors]);
+      const invalid = vscode.languages.getDiagnostics(doc.uri).some(d => d.severity === vscode.DiagnosticSeverity.Error);
+      last = JSON.stringify([hover, errors, invalid]);
       const text = hover.flatMap(h => h.contents).map(item => typeof item === "string" ? item : item.value).join("\n");
+      if (nullable === null && invalid && !text.includes("selected: String") &&
+          !errors.some(error => error.code === "reportReturnType")) return;
       if (text.includes("selected: String") && text.includes("String | None") === nullable &&
           (nullable ? errors.length === 1 && errors[0].range.start.line === 3 : !errors.length)) return;
       await pause(150);
@@ -44,13 +47,16 @@ export async function run() {
   await observe(false);
   const entries = (await fs.readdir(base)).sort();
   assert.equal(entries.length, 2);
-  assert.match(entries[1], /^reader-/);
-  for (const field of ["nickname", "name"]) {
+  assert.equal(entries[1], "reader-managed");
+  for (const field of ["nickname", "missing", "name", "nickname", "name"]) {
     assert.ok(await editor.edit(edit => edit.replace(new vscode.Range(doc.positionAt(0), doc.positionAt(doc.getText().length)), query(field))));
-    await observe(field === "nickname");
+    await observe(field === "missing" ? null : field === "nickname");
     assert.equal(reader.version, version);
     assert.equal(await fs.readFile(source, "utf8"), query("name"));
-    assert.deepEqual((await fs.readdir(base)).sort(), entries);
+    if (field !== "missing") {
+      assert.deepEqual((await fs.readdir(base)).sort(), entries);
+      assert.equal((await fs.readdir(path.join(base, entries[1]))).length, 1);
+    }
     assert.equal(await fs.readFile(configPath, "utf8"), config);
   }
   await fs.writeFile(requiredEnv("GRAPHQL_DESK_RESULT_PATH"), JSON.stringify({ outcome: "managed-feedback-observed" }));

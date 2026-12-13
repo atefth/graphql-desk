@@ -26,12 +26,23 @@ providers can still show their own results. The private checker uses its own
 import paths and does not inherit project-specific Pyright rules or change
 `stubPath`. The Pylance publication check in Doctor cannot verify this mode.
 
-Import placeholders live under `.graphql-desk/reader-<id>`. Declarations go
-to the checker in memory. On normal shutdown GraphQL Desk waits for the checker
-to exit before removing its unchanged files. Open, modified, locked or unknown
-files can prevent removal. Recovery after a crash and cleanup of earlier
-Pylance generations remain separate work. To return to the default Pylance
-route, turn the setting off and reload the window.
+GraphQL Desk reserves one `.graphql-desk/reader-managed/` directory per folder.
+Only one window can own it at a time. Declarations go to the checker in memory.
+On normal shutdown the extension waits for the checker to exit before removing
+its unchanged import placeholders.
+
+For local crash recovery the extension records the machine, process IDs, relative
+file names and a fingerprint of file identities in VS Code workspace storage.
+Before reuse it checks that the original extension host and Pyright process are
+both gone and the entire inventory matches. Remote sessions, an incomplete
+record, a reused process ID, an open file or any unexpected change can block
+recovery. GraphQL Desk preserves the files and refuses to create another copy.
+Close other windows using the folder and retry. If it stays blocked, inspect
+the folder for user changes before any manual cleanup. Older Pylance generations
+are outside this recovery path.
+
+To return to the default Pylance route, turn the setting off and reload the
+window.
 
 ## Schema, types and source selection
 

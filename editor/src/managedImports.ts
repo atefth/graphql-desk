@@ -1,6 +1,6 @@
 import fs = require("node:fs");
 import path = require("node:path");
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import generations = require("./analysisGenerations");
 import artifacts = require("./ownedAnalysisArtifacts");
 
@@ -29,18 +29,55 @@ export function validateManagedImports(files: readonly File[]) {
   for (const [name, group] of groups) artifacts.artifactEntries(group, name, byteLimit);
 }
 
+export type Recovery = { state: Pick<import("vscode").Memento, "get" | "update">; machine: string };
+type Receipt = { machine: string; host: number; child: number; nonce: string; files: string[]; digest: string };
+type Imports = { root: string; cleanup(): void; verify(): void; owns(file: string): boolean;
+  checkpoint(child: number): Promise<void> };
+
+function absent(pid: number) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  // Signal zero tests process existence. PID reuse and permission errors pin the slot.
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+}
+
 // Pyright needs importable paths even when all declarations arrive over LSP.
-// Never adopt another session's files. The caller must await reader exit before cleanup.
+// VS Code gets one exclusive slot. An interrupted or unrecognized inventory
+// blocks allocation unless the previous host and its child are both gone.
 export function createManagedImports(
   vscode: Host, workspace: string, files: readonly File[],
-  retain?: (imports: { root: string; cleanup(): void; verify(): void; owns(file: string): boolean }) => void,
-  removed?: (file: string) => void,
-) {
+  retain?: (imports: Imports) => void, removed?: (file: string) => void, recovery?: Recovery,
+): Imports {
   if (!path.isAbsolute(workspace)) throw new Error("Invalid managed import workspace");
   validateManagedImports(files);
   workspace = path.resolve(workspace);
+  const slot = path.join(workspace, ".graphql-desk", "reader-managed");
+  const key = "graphqlDesk.reader.v1." + createHash("sha256").update(normalized(workspace)).digest("hex");
+  if (recovery && fs.existsSync(slot)) {
+    const previous = recovery.state.get<Receipt>(key);
+    if (!previous || !recovery.machine || previous.machine !== recovery.machine ||
+        !absent(previous.host) || !absent(previous.child) ||
+        typeof previous.nonce !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(previous.nonce) ||
+        !Array.isArray(previous.files) || previous.files.length > 4096) {
+      throw new Error("Managed reader slot still in use or missing proof of ownership");
+    }
+    const names = previous.files.map(relative_path => ({ relative_path, text: relative_path === partial ? "partial\n" : "" }));
+    validateManagedImports(names);
+    const old = inventory(vscode, workspace, names, retain, removed, recovery, key, previous);
+    try { old.cleanup(); }
+    catch (error) { retain?.(old); throw error; }
+  }
+  return inventory(vscode, workspace, files, retain, removed, recovery, key);
+}
+
+function inventory(
+  vscode: Host, workspace: string, files: readonly File[], retain: ((imports: Imports) => void) | undefined,
+  removed: ((file: string) => void) | undefined, recovery: Recovery | undefined, key: string, previous?: Receipt,
+): Imports {
   const base = path.join(workspace, ".graphql-desk");
-  const root = path.join(base, "reader-" + randomUUID());
+  const slot = path.join(base, "reader-managed");
+  const nonce = previous?.nonce ?? randomUUID();
+  const root = recovery ? path.join(slot, nonce) : path.join(base, "reader-" + nonce);
   const marker = path.join(root, partial);
   const directories = new Map<string, string>();
   const entries = new Map<string, fs.BigIntStats>();
@@ -49,7 +86,7 @@ export function createManagedImports(
   function directoryKey(folder: string) {
     const info = stat(folder);
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Unsafe import directory");
-    return nativeKey(info);
+    return nativeKey(info) + "/" + info.birthtimeNs;
   }
   function checkParents(folder: string) {
     const parents = [];
@@ -90,7 +127,7 @@ export function createManagedImports(
     checkParents(base);
     const open = checkOpen();
     for (const [folder, original] of directories) {
-      if (folder !== root && !folder.startsWith(root + path.sep)) continue;
+      if (folder !== slot && folder !== root && !folder.startsWith(root + path.sep)) continue;
       if (directoryKey(folder) !== original) throw new Error("Managed import directory changed");
       for (const child of fs.readdirSync(folder)) {
         const name = path.join(folder, child);
@@ -132,12 +169,29 @@ export function createManagedImports(
     if (folder === path.dirname(folder)) break;
   }
   checkParents(workspace);
-  if (!fs.existsSync(base)) { fs.mkdirSync(base); createdBase = true; }
+  if (!previous && !fs.existsSync(base)) { fs.mkdirSync(base); createdBase = true; }
   directories.set(base, directoryKey(base));
   // Match exact placeholders, never a directory prefix. A changed or unknown
   // file must still invalidate the current snapshot.
   const paths = new Map<string, string>();
+  function digest(machine: string, host: number, child: number) {
+    return createHash("sha256").update(JSON.stringify([
+      machine, host, child, nonce,
+      [...directories], [...entries].map(([file, info]) =>
+        [file, nativeKey(info), String(info.birthtimeNs), String(info.ctimeNs), String(info.size)]),
+    ])).digest("hex");
+  }
   const imports = {
+    async checkpoint(child: number) {
+      if (!recovery) return;
+      if (!Number.isSafeInteger(child) || child <= 0) throw new Error("Managed reader PID unavailable");
+      checkInventory();
+      await recovery.state.update(key, {
+        machine: recovery.machine, host: process.pid, child, nonce,
+        files: files.map(file => file.relative_path), digest: digest(recovery.machine, process.pid, child),
+      } satisfies Receipt);
+      checkInventory();
+    },
     owns(filename: string) {
       if (closed) return false;
       const file = paths.get(normalized(filename));
@@ -159,7 +213,12 @@ export function createManagedImports(
   };
   try {
     checkParents(base);
-    fs.mkdirSync(root);
+    if (recovery) {
+      if (!previous) fs.mkdirSync(slot);
+      directories.set(slot, directoryKey(slot));
+      checkParents(slot);
+    }
+    if (!previous) fs.mkdirSync(root);
     directories.set(root, directoryKey(root));
     for (const { relative_path } of files) {
       const parts = relative_path.split("/");
@@ -168,13 +227,14 @@ export function createManagedImports(
         const next = path.join(folder, part);
         if (!directories.has(next)) {
           checkParents(folder);
-          fs.mkdirSync(next);
+          if (!previous) fs.mkdirSync(next);
           directories.set(next, directoryKey(next));
         }
         folder = next;
       }
       checkParents(folder);
       const file = path.join(folder, parts.at(-1)!);
+      if (previous) { entries.set(file, stat(file)); continue; }
       const fd = fs.openSync(file, "wx");
       try {
         if (relative_path === partial) fs.writeFileSync(fd, "partial\n");
@@ -184,12 +244,14 @@ export function createManagedImports(
       }
     }
     checkInventory();
+    if (previous && digest(previous.machine, previous.host, previous.child) !== previous.digest) throw new Error("Managed reader inventory changed");
     initialized = true;
     for (const file of entries.keys()) paths.set(normalized(file), file);
     for (const folder of directories.keys()) {
-      if (folder === root || folder.startsWith(root + path.sep) || folder === base && createdBase) paths.set(normalized(folder), folder);
+      if (folder === slot || folder === root || folder.startsWith(root + path.sep) || folder === base && createdBase) paths.set(normalized(folder), folder);
     }
   } catch (error) {
+    if (previous) throw error; // Never roll back an unverified inventory.
     // Let the session retry a blocked rollback before allocating another root.
     if (retain) retain(imports);
     else cleanup();

@@ -7,7 +7,7 @@ type Snapshot = NonNullable<Awaited<ReturnType<Reader["publish"]>>>;
 type Session = { reader: Reader; retiring: boolean; closing?: Promise<void> };
 type Feedback = { documents: Map<TextDocument, number>; current(): boolean; snapshot?: Snapshot };
 
-export function createManagedFeedback(vscode: typeof import("vscode"), log: (message: string) => void, removed?: (file: string) => void) {
+export function createManagedFeedback(vscode: typeof import("vscode"), log: (message: string) => void, removed?: (file: string) => void, recovery?: import("./managedImports").Recovery) {
   const owner = "GraphQL Desk Pyright";
   const diagnostics = vscode.languages.createDiagnosticCollection(owner);
   const sessions = new Map<string, Session>();
@@ -96,7 +96,7 @@ export function createManagedFeedback(vscode: typeof import("vscode"), log: (mes
         session = undefined;
       }
       if (!session) {
-        session = { reader: createManagedTyping(vscode, workspace, removed), retiring: false };
+        session = { reader: createManagedTyping(vscode, workspace, removed, recovery), retiring: false };
         sessions.set(workspace, session);
       }
       const sources = new Map([...documents.keys()].map(doc => [doc.uri.fsPath, doc.getText()]));
