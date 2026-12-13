@@ -332,7 +332,29 @@ function wordRange(text: string, offset: number): Span {
   return { start, end };
 }
 
-function selectedSiblingFields(source: string, span: Span): ReadonlySet<string> | undefined {
+function argumentCompletions(source: string, span: Span) {
+  const suffix = source.slice(span.end);
+  const colon = /^(?:[\s,]|#[^\r\n]*[\r\n])*:/.test(suffix);
+  // Fill the unfinished argument for parsing only. The mapped edit stays on its name.
+  const text = source.slice(0, span.start) + (colon ? "_ " : "_: null ") + suffix;
+  const used = new Set<string>();
+  function collect(node: gql.FieldNode | gql.DirectiveNode) {
+    if (node.arguments?.some(arg => arg.name.loc?.start === span.start)) {
+      for (const arg of node.arguments) if (arg.name.loc?.start !== span.start) used.add(arg.name.value);
+    }
+  }
+  try {
+    gql.visit(gql.parse(text), { Field: collect, Directive: collect });
+  } catch { /* Keep GLS suggestions when the surrounding document is incomplete. */ }
+  return { used, addColon: !colon && span.start !== span.end };
+}
+
+function selectionScope(source: string, span: Span) {
+  // A blank selection set or trailing ellipsis needs a name for the parser.
+  if (span.start === span.end) {
+    source = source.slice(0, span.start) + "_ " + source.slice(span.end);
+    span = { start: span.start, end: span.end + 1 };
+  }
   let ast: gql.DocumentNode;
   try { ast = gql.parse(source); }
   catch { return undefined; }
@@ -345,12 +367,19 @@ function selectedSiblingFields(source: string, span: Span): ReadonlySet<string> 
   });
   if (!selections) return undefined;
   const active = selections.find(node => node.loc && node.loc.start <= span.start && span.end <= node.loc.end);
-  if (active && (active.kind !== gql.Kind.FIELD || active.alias ||
+  if (active && (active.kind === gql.Kind.INLINE_FRAGMENT ||
+      (active.kind === gql.Kind.FIELD && active.alias) ||
       active.name.loc?.start !== span.start || active.name.loc.end !== span.end)) return undefined;
-  // Only an unconditional leaf owns the plain response key in this selection set.
-  return new Set(selections.flatMap(node => node !== active && node.kind === gql.Kind.FIELD &&
-    !node.alias && !node.selectionSet && !node.directives?.length && !node.arguments?.length
-    ? [node.name.value] : []));
+  const fields = new Set<string>(), spreads = new Set<string>();
+  for (const node of selections) {
+    if (node === active || node.directives?.length) continue;
+    if (node.kind === gql.Kind.FRAGMENT_SPREAD) spreads.add(node.name.value);
+    if (node.kind === gql.Kind.FIELD && !node.alias && !node.selectionSet && !node.arguments?.length)
+      fields.add(node.name.value);
+  }
+  const plain = active?.kind === gql.Kind.FIELD && !active.arguments?.length &&
+    !active.directives?.length && !active.selectionSet;
+  return { fields, spreads, plain };
 }
 
 function editableRange(bundle: Bundle, call: Call, span: Span, snapshot: Snapshot): Span | null {
@@ -816,10 +845,12 @@ function createLanguageFeatures({ analyze, isCurrent, isTrusted, clientDirective
         const span = wordRange(call.source, decoded);
         const range = editableRange(bundle, call, span, snapshot);
         if (!range) return [];
-        const position = gls.offsetToPosition(call.source, decoded);
-        const suggestions = gls.getAutocompleteSuggestions(schema, call.source,
-          position, undefined, fragmentRegistry(bundle, call));
-        if (gls.getContextAtPosition(call.source, position, schema)?.token.state.kind === "Directive") {
+        // GraphQLSP asks for the whole token's choices, then the editor filters as the user types.
+        const position = gls.offsetToPosition(call.source, span.start);
+        const fragments = fragmentRegistry(bundle, call);
+        const suggestions = gls.getAutocompleteSuggestions(schema, call.source, position, undefined, fragments);
+        const context = gls.getContextAtPosition(call.source, position, schema, undefined, {}, 1);
+        if (context?.token.state.kind === "Directive") {
           const prefix = call.source.slice(span.start, decoded);
           const existing = new Set(suggestions.map((item) => item.label));
           for (const name of clientDirectives(bundle, call)) {
@@ -830,15 +861,33 @@ function createLanguageFeatures({ analyze, isCurrent, isTrusted, clientDirective
             }
           }
         }
-        const selected = suggestions.some(item => item.kind === gls.CompletionItemKind.Field)
-          ? selectedSiblingFields(call.source, span) : undefined;
-        return suggestions
+        const state = context?.state;
+        const argument = state?.kind === "Arguments" || (state?.kind === "Argument" && state.step === 0)
+          ? argumentCompletions(call.source, span) : undefined;
+        const spread = state?.kind === "FragmentSpread" && state.step === 1;
+        const scope = state?.kind === "FragmentSpread" || state?.kind === "Field" || state?.kind === "SelectionSet"
+          ? selectionScope(call.source, span) : undefined;
+        const selected = spread ? scope?.spreads : scope?.fields;
+        const items = suggestions
           .filter((item) => /^[$@]?[_A-Za-z][_0-9A-Za-z]*$/.test(item.label))
           .filter((item) => item.kind !== gls.CompletionItemKind.Field || !selected?.has(item.label))
+          .filter((item) => !argument?.used.has(item.label))
           .map((item) => ({ label: item.label, detail: item.detail, documentation: item.documentation,
             deprecated: Boolean(item.isDeprecated), kind: item.kind,
-            insertText: /[$@]/.test(call.source[span.start - 1] ?? "") ? item.label.replace(/^[$@]/, "") : item.label,
+            insertText: /[$@]/.test(call.source[span.start - 1] ?? "") ? item.label.replace(/^[$@]/, "")
+              : item.label + (argument?.addColon ? ": " : ""),
             range }));
+        if (scope?.plain && !spread && (fragments.length || call.source.includes("fragment"))) {
+          // Reuse GLS's overlap and self-spread checks, even before the user types "...".
+          const query = call.source.slice(0, span.start) + "..." + call.source.slice(span.start);
+          const cursor = gls.offsetToPosition(query, span.start + 3);
+          for (const item of gls.getAutocompleteSuggestions(schema, query, cursor, undefined, fragments)) {
+            if (item.kind !== gls.CompletionItemKind.Field || scope.spreads.has(item.label)) continue;
+            items.push({ label: item.label, detail: item.detail, documentation: item.documentation,
+              deprecated: false, kind: item.kind, insertText: "..." + item.label, range });
+          }
+        }
+        return items;
       }, []);
     },
     async hover(snapshot: Snapshot, offset: number, token?: CancellationToken) {

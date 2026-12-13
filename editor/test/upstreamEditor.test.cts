@@ -9,6 +9,7 @@ const { createLanguageFeatures } = languageFeatures;
 
 type Fix = { code: number; token: string; edits: { title: string; replacement: string }[] };
 type Reference = {
+  completions: { query: string; entries: string[] }[];
   sourceCommit: string; schema: string; queries: string[]; quickFixes: Fix[];
   fragments: { name: string; schema: string; modules: string[][]; targets: number[][] };
 };
@@ -19,6 +20,27 @@ const header = "from graphql_desk import gql\n";
 function features(value: ReturnType<typeof bundle>) {
   return createLanguageFeatures(options(value) as Parameters<typeof createLanguageFeatures>[0]);
 }
+
+test("pinned GraphQLSP field, argument and spread completions replace exactly the Python token", async () => {
+  for (const { query, entries } of fixture.completions) {
+    const marked = header + 'q = gql("' + query + '")\n';
+    const offset = marked.indexOf("|");
+    const text = marked.replace("|", "");
+    const start = offset - text.slice(0, offset).match(/\w*$/)![0].length;
+    const end = offset + text.slice(offset).match(/^\w*/)![0].length;
+    const value = bundle(text, { schema: fixture.schema });
+    const suggestions = await features(value).complete(document(value), offset);
+    for (const item of suggestions) assert.deepEqual(item.range, { start, end }, query);
+    // Upstream sometimes offers both Card and ...Card after an existing ellipsis.
+    // Python inserts a single name there, and keeps any existing argument colon.
+    const expected = entries.map(entry => {
+      if (text.slice(0, start).endsWith("...")) return entry.replace(/^\.\.\./, "");
+      if (text[end] === ":") return entry.replace(/: $/, "");
+      return entry;
+    });
+    assert.deepEqual(suggestions.map(item => item.insertText), [...new Set(expected)], query);
+  }
+});
 
 test("pinned GraphQLSP validation and deprecation fixes preserve the target token", async () => {
   assert.equal(fixture.sourceCommit, "5f277f3fd444af4e7175c3e9afefd73cad465b5d");

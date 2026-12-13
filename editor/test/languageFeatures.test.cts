@@ -388,6 +388,42 @@ test("field completion hides only plain sibling fields already selected", async 
   assert.deepEqual(alternatives.find(item => item.label === "id")?.range, { start, end: start + 2 });
 });
 
+test("argument completion keeps existing punctuation and checks only the enclosing field or directive", async () => {
+  for (const [query, label, expected] of [
+    ["{ user(id: 1 |) { id } }", "id", undefined],
+    ["{ user(i|d # keep\r: 1) { id } }", "id", "id"],
+    ["{ user(i|d " + "# ignored: comment\r\n".repeat(32) + ") { id } }", "id", "id: "],
+    ["{ user(id: 1) { id } other: user(i|d) { id } }", "id", "id: "],
+    ["{ user { name @include(if:true i|f:true) } }", "if", undefined],
+  ] as const) {
+    const marked = "from graphql_desk import gql\nq=gql(" + JSON.stringify(query) + ")";
+    const value = bundle(marked.replace("|", ""));
+    const suggestions = await createLanguageFeatures(options(value)).complete(document(value), marked.indexOf("|"));
+    assert.equal(suggestions.find(item => item.label === label)?.insertText, expected, query);
+    assert.ok(suggestions.length || label === "if", query);
+  }
+});
+
+test("fragment suggestions use a single spread and stay within the active selection", async () => {
+  for (const [query, insert] of [
+    ["{user { | }}", "...Card"],
+    ["{user { ...| }}", "Card"],
+    ["{user { ...Card | }}", undefined],
+    ["{user { ...Card ...| }}", undefined],
+    ["{user { na|me @fieldOnly }}", undefined],
+    ["{user { alias: na|me }}", undefined],
+    ["{user { ...Card } other:user { | }}", "...Card"],
+  ] as const) {
+    const marked = "from graphql_desk import gql\nq=gql('" + query +
+      " fragment Card on User { id } fragment Wrong on Query { __typename }')";
+    const value = bundle(marked.replace("|", ""));
+    const suggestions = await createLanguageFeatures(options(value)).complete(document(value), marked.indexOf("|"));
+    assert.deepEqual(suggestions.filter(item => item.label === "Card").map(item => item.insertText),
+      insert ? [insert] : [], query);
+    assert.ok(!suggestions.some(item => item.label === "Wrong"), query);
+  }
+});
+
 test("blank GraphQL completion preserves exact zero-width escape and CRLF endpoints", async () => {
   const cases = [
     ["'|'", "query"], ["r'|'", "query"], ["' |'", "query"],
