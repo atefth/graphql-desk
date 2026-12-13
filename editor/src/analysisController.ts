@@ -66,6 +66,7 @@ declare const clearTimeout: (timer: NodeJS.Timeout | null) => void;
 type ControllerHost = Pick<typeof import("vscode"), "workspace" | "window" | "Uri" | "RelativePattern" | "ProgressLocation" | "extensions">;
 type ControllerOptions = { workerFactory?: (options: WorkerOptions) => Worker; environment?: () => NodeJS.ProcessEnv;
   changed?: (uri?: string | null, ranges?: Span[] | null) => void; report?: (message: string) => void;
+  isReaderOutput?: (filename: string) => boolean;
   showPending?: (visible: boolean) => void;
   status?: (message: string | null) => void; configurationDiagnostics?: (uri: string, diagnostics: unknown[]) => void; trace?: (message: string) => void };
 
@@ -166,7 +167,7 @@ function artifactRootFor(filename: string, selectedStubRoot: string) {
 }
 
 /** Captures are finite capabilities; watchers only request earlier invalidation. */
-function createAnalysisController(vscode: ControllerHost, { workerFactory = createAnalysisWorker, environment = () => process.env, changed = () => {}, report = () => {}, status = () => {}, showPending, configurationDiagnostics = () => {}, trace = () => {} }: ControllerOptions = {}) {
+function createAnalysisController(vscode: ControllerHost, { workerFactory = createAnalysisWorker, environment = () => process.env, changed = () => {}, report = () => {}, status = () => {}, isReaderOutput, showPending, configurationDiagnostics = () => {}, trace = () => {} }: ControllerOptions = {}) {
   let disposed = false;
   let epoch = 0;
   const states = new Map<string, State>();
@@ -527,7 +528,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
       generatedRoot = path.resolve(generatedRoot, "..", "..");
     }
     const isGeneratedRuntime = (filename: string) => {
-      if (ownedAnalysisPaths.has(filename)) return true;
+      if (isReaderOutput?.(filename) || ownedAnalysisPaths.has(filename)) return true;
       if (!generatedRoot || !inside(generatedRoot, filename)) return false;
       const artifactRoot = artifactRootFor(filename, generatedRoot);
       if (artifactRoot === null || !isVerifiedArtifact(filename, artifactRoot)) return false;
@@ -909,7 +910,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
           skip("analysis-snapshot-stale"); return null;
         }
         if (operation === "doctor") return { ...reply, isCurrent: () => isCurrent(cached.bundle, value, token) };
-        return { ...reply, isCurrent: () => trusted() && !token?.isCancellationRequested &&
+        return { ...reply, python: state.python, isCurrent: () => trusted() && !token?.isCancellationRequested &&
           epoch === cached.ticket && states.get(state.root) === state && state.cached === cached };
       }, operation).finally(() => {
         finish();
@@ -1090,6 +1091,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
       const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, "**/*"));
       const sourceChanged = (resource: Uri) => {
         if (isStandaloneGraphqlUri(resource) && ![...states.values()].some(state => watchesInput(state, canonical(resource.fsPath)))) return;
+        if (resource?.scheme === "file" && isReaderOutput?.(resource.fsPath)) return;
         if (resource?.scheme === "file" && pendingGenerationRemovals.size) {
           const filename = generationRemovalKey(resource.fsPath);
           if (pendingGenerationRemovals.delete(filename)) {

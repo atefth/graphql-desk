@@ -11,6 +11,28 @@ fail instead of falling back. `graphqlDesk.project` is a whole-object fallback
 when no active project table exists, not a source of individual credentials to
 merge with another configuration. Nested projects have independent ownership.
 
+## Managed Pyright preview
+
+To try Python hovers and diagnostics without changing Pylance settings, install
+`pyright==1.1.414` alongside GraphQL Desk in the selected Python environment.
+Enable `graphqlDesk.managedPyright` in VS Code and reload the window. This
+setting applies to the whole window and defaults to off. Use a trusted workspace.
+The extension does not install Pyright for you.
+
+GraphQL Desk starts its own Pyright process per active workspace folder. It
+provides basic type checking for open Python files, including unsaved edits.
+Look for **GraphQL Desk Pyright** in Problems. Pylance and other installed
+providers can still show their own results. The private checker uses its own
+import paths and does not inherit project-specific Pyright rules or change
+`stubPath`. The Pylance publication check in Doctor cannot verify this mode.
+
+Import placeholders live under `.graphql-desk/reader-<id>`. Declarations go
+to the checker in memory. On normal shutdown GraphQL Desk waits for the checker
+to exit before removing its unchanged files. Open, modified, locked or unknown
+files can prevent removal. Recovery after a crash and cleanup of earlier
+Pylance generations remain separate work. To return to the default Pylance
+route, turn the setting off and reload the window.
+
 ## Schema, types and source selection
 
 ```toml

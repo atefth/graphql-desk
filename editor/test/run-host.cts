@@ -189,7 +189,7 @@ async function main() {
   const version = process.argv[2];
   assert.ok(["1.141.0", "1.142.0"].includes(version), "Choose a pinned host version");
   const suite = process.argv[3] || "features";
-  assert.ok(["features", "standaloneDocuments", "renameProtocol", "discovery", "activation", "symbols", "ownedAnalysis", "factoryArtifacts", "typingMatrix", "mixedLists", "fragmentTyping", "factoryPrecision", "externalMappings", "parserOverlay", "malformedRecovery", "workspaceRemoval", "restartRecovery", "restartRecoveryChangedInputs", "lifecycle", "projectConfig", "projectConfigEnvironment", "projectConfigToml"].includes(suite), "Choose a known isolated suite");
+  assert.ok(["features", "standaloneDocuments", "renameProtocol", "managedFeedback", "discovery", "activation", "symbols", "ownedAnalysis", "factoryArtifacts", "typingMatrix", "mixedLists", "fragmentTyping", "factoryPrecision", "externalMappings", "parserOverlay", "malformedRecovery", "workspaceRemoval", "restartRecovery", "restartRecoveryChangedInputs", "lifecycle", "projectConfig", "projectConfigEnvironment", "projectConfigToml"].includes(suite), "Choose a known isolated suite");
   const factorySuite = ["factoryArtifacts", "typingMatrix", "mixedLists", "fragmentTyping", "factoryPrecision", "externalMappings", "parserOverlay", "malformedRecovery", "workspaceRemoval", "restartRecovery", "restartRecoveryChangedInputs", "lifecycle", "projectConfig", "projectConfigEnvironment", "projectConfigToml"].includes(suite);
   // Keep host fixtures under the project directory instead of the system temp folder.
   const temporaryRoot = path.resolve(__dirname, "../../.tmp/host");
@@ -241,7 +241,8 @@ async function runHost(version: string, suite: string, factorySuite: boolean, te
   await fs.writeFile(path.join(workspace, ".vscode", "settings.json"), JSON.stringify({
     "files.autoSave": "off",
     "python.defaultInterpreterPath": python,
-    "graphqlDesk.pythonPath": factorySuite || suite === "standaloneDocuments" ? python : "",
+    "graphqlDesk.pythonPath": factorySuite || suite === "standaloneDocuments" || suite === "managedFeedback" ? python : "",
+    ...(suite === "managedFeedback" ? { "graphqlDesk.managedPyright": true, "python.analysis.stubPath": "custom" } : {}),
     "python.experiments.enabled": false,
     "python.analysis.aiHoverSummaries": false,
     ...(suite === "ownedAnalysis" ? { "python.analysis.typeCheckingMode": "strict", "python.analysis.stubPath": stubRoot } : {}),
@@ -513,7 +514,7 @@ async function runHost(version: string, suite: string, factorySuite: boolean, te
       settings: JSON.parse(await fs.readFile(path.join(workspace, ".vscode", "settings.json"), "utf8")),
     }));
   }
-  if (!["discovery", "renameProtocol"].includes(suite)) {
+  if (!["discovery", "renameProtocol", "managedFeedback"].includes(suite)) {
     if (process.env.GRAPHQL_DESK_VSCODE_EXTENSION_CACHE) {
       await preparePinnedPythonExtensions(process.env.GRAPHQL_DESK_VSCODE_EXTENSION_CACHE, extensions);
     } else {
@@ -661,6 +662,13 @@ async function runHost(version: string, suite: string, factorySuite: boolean, te
     }
   }
   const observed = JSON.parse(await fs.readFile(result, "utf8")) as HostObservation;
+  if (suite === "managedFeedback") {
+    assert.equal(observed.outcome, "managed-feedback-observed");
+    assert.deepEqual(await fs.readdir(path.join(workspace, ".graphql-desk")), ["keep.txt"]);
+    assert.equal(await fs.readFile(path.join(workspace, ".graphql-desk", "keep.txt"), "utf8"), "mine");
+    assert.equal(JSON.parse(await fs.readFile(path.join(workspace, ".vscode/settings.json"), "utf8"))["python.analysis.stubPath"], "custom");
+    return;
+  }
   if (observed.lifecycle) observed.lifecycle.freshWorkspaceUserDataAndExtensions = true;
   else observed.isolatedHostDirectoriesFresh = true;
   if (suite === "restartRecovery") {

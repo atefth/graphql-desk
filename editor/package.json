@@ -31,6 +31,12 @@
     "configuration": {
       "title": "GraphQL Desk",
       "properties": {
+        "graphqlDesk.managedPyright": {
+          "type": "boolean",
+          "default": false,
+          "scope": "window",
+          "description": "Use a GraphQL Desk Pyright process for live Python hovers and diagnostics. Requires pyright 1.1.414 in the selected Python environment. Reload the window after changing this setting."
+        },
         "graphqlDesk.pythonPath": {
           "type": "string",
           "default": "",
@@ -52,7 +58,7 @@
   "scripts": {
     "build": "tsc",
     "pretest": "npm run build",
-    "test": "node --test test/languageFeatures.test.cjs test/upstreamEditor.test.cjs test/highlighting.test.cjs test/analysisWorker.test.cjs test/analysisController.test.cjs test/ownedAnalysisStub.test.cjs test/ownedAnalysisArtifacts.test.cjs test/analysisGenerations.test.cjs test/operationProvenance.test.cjs test/managedStubPath.test.cjs test/managedPyright.test.cjs test/projectPyrightConfig.test.cjs test/extensionLifecycle.test.cjs test/renameLanguageClient.test.cjs test/minimatchCompatibility.test.cjs test/doctor.test.cjs",
+    "test": "node --test test/languageFeatures.test.cjs test/upstreamEditor.test.cjs test/highlighting.test.cjs test/analysisWorker.test.cjs test/analysisController.test.cjs test/ownedAnalysisStub.test.cjs test/ownedAnalysisArtifacts.test.cjs test/analysisGenerations.test.cjs test/operationProvenance.test.cjs test/managedStubPath.test.cjs test/managedPyright.test.cjs test/managedImports.test.cjs test/managedTyping.test.cjs test/managedFeedback.test.cjs test/projectPyrightConfig.test.cjs test/extensionLifecycle.test.cjs test/renameLanguageClient.test.cjs test/minimatchCompatibility.test.cjs test/doctor.test.cjs",
     "pretest:host": "npm run build",
     "test:host": "node test/run-host.cjs"
   },

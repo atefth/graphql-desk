@@ -14,6 +14,7 @@ type Options = {
   workspace: string;
   stubRoot: string;
   isTrusted(): boolean;
+  onSpawn?(closed: Promise<void>): void;
 };
 
 const key = (file: string) => process.platform === "win32" ? path.resolve(file).toLowerCase() : path.resolve(file);
@@ -30,7 +31,7 @@ async function bounded<T>(work: Promise<T>, ms: number) {
 // The caller owns a private, fixed inventory of empty import placeholders.
 // Replace the session before changing the inventory. Only a fulfilled close()
 // releases those paths, never a diagnostics event or a shutdown response.
-export async function startManagedPyright({ python, workspace, stubRoot, isTrusted }: Options) {
+export async function startManagedPyright({ python, workspace, stubRoot, isTrusted, onSpawn }: Options) {
   function trusted() {
     try { return isTrusted() === true; } catch { return false; }
   }
@@ -42,6 +43,7 @@ export async function startManagedPyright({ python, workspace, stubRoot, isTrust
   });
   const result = JSON.parse(stdout);
   if (result?.version !== "1.1.414" || typeof result.server !== "string" ||
+      typeof result.sdk !== "string" || !path.isAbsolute(result.sdk) || path.basename(result.sdk) !== "graphql_desk" ||
       !path.isAbsolute(result.server) || path.basename(result.server) !== "langserver.index.js" || !trusted()) {
     throw new Error("Managed Pyright is unavailable");
   }
@@ -75,7 +77,7 @@ export async function startManagedPyright({ python, workspace, stubRoot, isTrust
   const current = () => !failed && !closing && trusted();
   connection.onRequest(ConfigurationRequest.type, ({ items }) => items.map(({ section }) =>
     section === "python" && current() ? { pythonPath: python, analysis: {
-      stubPath: stubRoot, extraPaths: [stubRoot, workspace], diagnosticMode: "openFilesOnly", typeCheckingMode: "basic",
+      stubPath: stubRoot, extraPaths: [stubRoot, workspace, path.dirname(result.sdk)], diagnosticMode: "openFilesOnly", typeCheckingMode: "basic",
     } } : {}));
   // Push diagnostics can describe the previous stub even with a current source
   // version. Pull only after all overlays in the snapshot have reached the server.
@@ -103,8 +105,9 @@ export async function startManagedPyright({ python, workspace, stubRoot, isTrust
       throw error;
     }
   }
-  connection.listen();
   try {
+    onSpawn?.(closed);
+    connection.listen();
     // Keep workspace stubPath overrides out of this private checker.
     const uri = pathToFileURL(stubRoot).href;
     await bounded(connection.sendRequest(InitializeRequest.type, {
@@ -128,8 +131,16 @@ export async function startManagedPyright({ python, workspace, stubRoot, isTrust
             next.has(name) || version && snapshot.get(name)?.stub !== stub) {
           throw new Error("Managed Pyright requires a fixed document set");
         }
-        next.set(name, { file, text, stub });
+        // Pyright maps partial stub packages onto the installed package.
+        // Match that URI for didOpen/didChange without writing to site-packages.
+        const relative = path.relative(stubRoot, file).split(path.sep).join("/");
+        const overlay = stub && /^graphql_desk-stubs\/(?:__init__|typed_document|fragment_refs|testing)\.pyi$/.test(relative)
+          ? path.join(result.sdk, path.basename(file)) : file;
+        next.set(name, { file: overlay, text, stub });
       }
+    }
+    if (new Set([...next.values()].map(item => key(item.file))).size !== next.size) {
+      throw new Error("Overlapping Pyright document URIs");
     }
     if (version && next.size !== snapshot.size) throw new Error("Managed Pyright requires a fixed document set");
     updating = true;

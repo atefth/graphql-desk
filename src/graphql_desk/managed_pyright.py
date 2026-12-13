@@ -75,7 +75,15 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    print(json.dumps({"version": _VERSION, "server": str(server)}))
+    print(
+        json.dumps(
+            {
+                "version": _VERSION,
+                "server": str(server),
+                "sdk": str(Path(__file__).resolve().parent),
+            }
+        )
+    )
     return 0
 
 

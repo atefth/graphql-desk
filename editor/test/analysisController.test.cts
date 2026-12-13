@@ -1,3 +1,5 @@
+import { createManagedTyping } from "../src/managedTyping";
+import * as managedPyright from "../src/managedPyright";
 import test = require("node:test");
 import assert = require("node:assert/strict");
 import fs = require("node:fs/promises");
@@ -1542,6 +1544,43 @@ test("valid large generation control files and their typed marker do not invalid
   await fs.truncate(manifest, 18 * 1024 * 1024 + 1);
   watcher.fire(Uri.file(manifest));
   assert.equal(invalidations, 2, "the verifier rejects a file beyond the writer's limit");
+});
+
+test("failed Pyright startup never triggers a retry from its own file events", async t => {
+  const fixture = await setup(t);
+  const root = await fs.realpath(fixture.root);
+  const host = fixture.vscode as unknown as Parameters<typeof createManagedTyping>[0];
+  const removed: string[] = [];
+  let invalidations = 0;
+  const typing = createManagedTyping({ ...host, workspace: { ...host.workspace,
+    getWorkspaceFolder: () => ({ uri: Uri.file(root) } as unknown as import("vscode").WorkspaceFolder) } }, root, file => {
+    removed.push(file);
+    controller.noteOwnedGenerationRemoval(file);
+  });
+  const controller = createAnalysisController(fixture.vscode, {
+    isReaderOutput: filename => typing.owns(filename), changed() { ++invalidations; },
+  });
+  t.after(() => controller.dispose());
+  const watcher = required(fixture.watchers.find(item => item.pattern.pattern === "**/*"));
+  t.mock.method(managedPyright, "startManagedPyright", async ({ stubRoot }: { stubRoot: string }) => {
+    for (const file of [path.dirname(stubRoot), stubRoot, path.join(stubRoot, "pkg"), path.join(stubRoot, "pkg/query.pyi")]) {
+      watcher.fire(Uri.file(file));
+    }
+    throw new Error("unavailable");
+  });
+  await assert.rejects(typing.publish({ python, files: [{ relative_path: "pkg/query.pyi", text: "value: str" }],
+    sources: new Map(), isCurrent: () => true }), /unavailable/);
+  assert.equal(removed.length, 4);
+  for (const file of removed) {
+    watcher.fire(Uri.file(file));
+    watcher.fire(Uri.file(file));
+  }
+  assert.equal(invalidations, 0);
+  await fs.mkdir(path.dirname(removed[0]), { recursive: true });
+  await fs.writeFile(removed[0], "user edit");
+  watcher.fire(Uri.file(removed[0]));
+  assert.equal(invalidations, 1);
+  await typing.close();
 });
 
 test("a verified generation removal can be the first watcher notification", async t => {

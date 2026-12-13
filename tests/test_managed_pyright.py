@@ -29,6 +29,7 @@ class ManagedPyrightTests(unittest.TestCase):
             json.loads(result.stdout),
             {
                 "version": "1.1.414",
+                "sdk": str(Path(managed_pyright.__file__).resolve().parent),
                 "server": str(server.resolve() / "langserver.index.js"),
             },
         )
