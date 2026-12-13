@@ -94,7 +94,7 @@ if (profile) test("PERF-01 worker latency", async t => {
       phase = "artifacts";
       const result = await worker.request({ ...job, op: "artifacts" }) as {
         input_fingerprint: string; projects: { diagnostics: unknown[]; files: { relative_path: string; text: string }[];
-          provenance: { owner: { module: ModuleIdentity }; operation_name: string; status: string }[] }[];
+          provenance: { owner: { module: ModuleIdentity }; operation_name: string; status: string; declaration_path: string | null }[] }[];
       };
       const finished = phaseStart = performance.now();
       phase = "verification";
@@ -106,11 +106,16 @@ if (profile) test("PERF-01 worker latency", async t => {
       const rows = result.projects.flatMap(project => project.provenance);
       assert.equal(rows.length, profile === "large" ? 3000 : 150);
       assert.ok(rows.every(row => row.status === "precise"));
-      const fragment = rows.find(row => row.operation_name === "FAlpha0009");
+      const owner = result.projects.find(project => project.provenance.some(row => row.owner.module.project === edited.project));
+      assert.ok(owner);
+      const fragment = owner.provenance.find(row => row.operation_name === "FAlpha0009");
       assert.deepEqual(fragment?.owner.module, { project: edited.project, module: moduleName, uri: edited.uri, version });
-      assert.ok(result.projects.some(project => project.files.some(file =>
-        file.relative_path.includes("/_documents/alpha/") && file.relative_path.endsWith(".pyi") &&
-        file.text.includes("'" + alias + "':"))));
+      // Both consumers import the fragment, even when local declarations share a file.
+      for (const name of [profile === "large" ? "QAlpha0509" : "QAlpha0059", "QAlpha0000"]) {
+        const operation = owner.provenance.find(row => row.operation_name === name);
+        const declaration = owner.files.find(file => file.relative_path === operation?.declaration_path);
+        assert.ok(declaration?.text.includes("'" + alias + "':"), name);
+      }
       assert.deepEqual(await worker.request({ ...job, op: "current" }), { ok: true, current: true });
       const ms = { prepare: prepared - start, analyze: analyzed - prepared, artifacts: finished - analyzed, total: finished - start };
       t.diagnostic(JSON.stringify({ version, fixture, schemas: analysis.request.schemas.map(({ token, version }) => ({ token, version })),
@@ -331,6 +336,26 @@ test("analysis pages accept a large escaped string without treating string conte
   const fake = fakeSpawn(child => child.stdout.write(frames.join("")));
   const { worker, workspace } = setup(t, fake);
   assert.deepEqual(await worker.request({ ...message(workspace), ...analyze }), complete);
+});
+
+test("worker JSON checks nested numbers and escaped keys without scanning strings as numbers", async t => {
+  const { complete, indexed } = indexedAnalysisFixture();
+  for (const paged of [false, true]) {
+    const line = jsonLine(paged ? indexed : complete);
+    const send = (json: string) => {
+      const body = line.replace('"diagnostics":[]', () => '"diagnostics":[' + json + ']');
+      assert.notEqual(body, line);
+      const fake = fakeSpawn(child => child.stdout.write(paged ? analysisPage(0, 1, body) : body));
+      const { worker, workspace } = setup(t, fake);
+      return worker.request({ ...message(workspace), ...analyze });
+    };
+    for (const bad of ["-1.25E+309", "9".repeat(309), "1e999", '{"a":1,"\\u0061":2}',
+      "[".repeat(4097) + "]".repeat(4097)]) {
+      await assert.rejects(send(bad), generic);
+    }
+    const good = '{"overflow":"1e999","\\u0061":[1.7976931348623157E308,-1.2e-42,0]}';
+    assert.deepEqual(await send(good), { ...complete, response: { ...complete.response, diagnostics: [JSON.parse(good)] } });
+  }
 });
 
 test("single-frame analysis rejects an expired reply even before the timeout callback runs", async t => {

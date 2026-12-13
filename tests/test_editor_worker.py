@@ -3201,6 +3201,28 @@ if TYPE_CHECKING:
         row.clear()
         self.assertEqual(self.worker.handle(request), expected)
 
+    def test_provenance_preflight_counts_only_known_fingerprint_bytes(self) -> None:
+        oversized = cast(
+            Callable[[object], bool],
+            getattr(editor_worker, "_legacy_provenance_too_large"),
+        )
+        item = {"coordinate": "field:Query.disk", "fingerprint": '😀"'}
+        projects = [
+            {"provenance": [{"schema_dependencies": "unknown"}]},
+            {"provenance": [{"schema_dependencies": (item,)}]},
+            {"provenance": [{"schema_dependencies": [item]}]},
+        ]
+        minimum = 2 * len('{"fingerprint":""}') + 2 * len(item["fingerprint"])
+        with patch.object(
+            editor_worker, "MAX_LEGACY_ARTIFACT_PROVENANCE_BYTES", minimum
+        ):
+            self.assertFalse(oversized(projects))
+        with patch.object(
+            editor_worker, "MAX_LEGACY_ARTIFACT_PROVENANCE_BYTES", minimum - 1
+        ):
+            self.assertTrue(oversized(projects))
+            self.assertFalse(oversized([{"provenance": {"rows": [item]}}]))
+
     def test_large_artifact_provenance_replays_in_the_original_wire_shape(self) -> None:
         fragment = self.root / "fragment.py"
         fragment.write_text(
@@ -3224,6 +3246,10 @@ if TYPE_CHECKING:
         )
         self.assertTrue(result["ok"], result)
         projects = cast(list[dict[str, object]], result["projects"])
+        self.assertEqual(
+            list(projects[0]),
+            ["project", "generated_package", "files", "diagnostics", "provenance"],
+        )
         files = cast(list[dict[str, str]], projects[0]["files"])
         files.append(
             {
@@ -3259,7 +3285,17 @@ if TYPE_CHECKING:
             MAX_LINE_BYTES=8192,
             REPLY_PAGE_BYTES=4096,
         ):
-            compact = reply()
+            with patch.object(
+                editor_worker,
+                "_ReplyBuffer",
+                wraps=getattr(editor_worker, "_ReplyBuffer"),
+            ) as buffers:
+                compact = reply()
+            buffers.assert_called_once_with()
+            with patch.object(
+                editor_worker, "_legacy_provenance_too_large", return_value=False
+            ):
+                self.assertEqual(reply(), compact)
         frames = compact.splitlines(keepends=True)
         self.assertGreater(len(frames), 1)
         restored = bytearray()
