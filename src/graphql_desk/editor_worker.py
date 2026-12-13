@@ -828,15 +828,21 @@ def _capture(item: dict[str, object]) -> _Capture:
         raise ValueError("Candidate escapes workspace")
     # Config ancestors can only authorize text for a non-source open document.
     if any(doc.canonical not in allowed for doc in documents):
+        configs: dict[Path, Path] = {}
         for path, canonical in zip(candidates, canonical_candidates, strict=True):
             if _canonical(path) != canonical:
                 raise ValueError("Candidate changed while checking open buffers")
             parent = canonical.parent
-            while True:
-                allowed.add(_canonical(parent / "pyproject.toml"))
+            while parent not in configs:
+                configs[parent] = _canonical(parent / "pyproject.toml")
                 if parent == base:
                     break
                 parent = parent.parent
+        # Recheck each distinct ancestor before granting its buffer capability.
+        for directory, target in configs.items():
+            if _canonical(directory / "pyproject.toml") != target:
+                raise ValueError("Config changed while checking open buffers")
+            allowed.add(target)
     allowed.update(
         doc.canonical
         for doc in documents

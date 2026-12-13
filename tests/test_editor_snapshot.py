@@ -14,6 +14,7 @@ from graphql import build_schema, introspection_from_schema
 
 import graphql_desk.editor_snapshot as editor_snapshot
 import graphql_desk.source_graph as source_graph
+import graphql_desk.source_selection as source_selection
 from graphql_desk.config import parse_project_config
 from graphql_desk.editor_analysis import (
     analyze_editor_snapshot,
@@ -905,6 +906,55 @@ class EditorSnapshotTests(unittest.TestCase):
         self.assertTrue(second.is_set())
         self.assertEqual(calls[paths[-1]], 1)
 
+    def test_selection_rechecks_each_candidate_and_shares_captured_owners(self) -> None:
+        self.project()
+        paths = tuple(self.write(f"q{i}.py", _QUERY) for i in range(8))
+        nested = self.write("pkg/extra.py", _QUERY)
+        candidates = (*paths, nested)
+        with (
+            patch.object(
+                source_selection,
+                "find_project",
+                wraps=getattr(source_selection, "find_project"),
+            ) as lookup,
+            patch.object(
+                source_selection,
+                "_resolved",
+                wraps=getattr(source_selection, "_resolved"),
+            ) as resolved,
+        ):
+            snapshot = acquire_editor_snapshot(
+                workspace=self.root, candidates=candidates, generation=1
+            )
+        self.assertEqual(len(snapshot.disk_modules), len(candidates))
+        self.assertEqual(lookup.call_count, 2)
+        for candidate in candidates:
+            self.assertEqual(resolved.call_args_list.count(call(candidate)), 1)
+
+    def test_retarget_between_config_capture_and_selection_rejects_before_read(
+        self,
+    ) -> None:
+        self.project()
+        first = self.write("before.py", _QUERY)
+        second = self.write("after.py", _QUERY)
+        original = cast(Callable[[Path], Path], getattr(source_selection, "_resolved"))
+
+        def moved(path: Path) -> Path:
+            return second if path == first else original(path)
+
+        with (
+            patch.object(source_selection, "_resolved", side_effect=moved),
+            patch.object(
+                editor_snapshot, "_read", wraps=getattr(editor_snapshot, "_read")
+            ) as read,
+            self.assertRaisesRegex(ValueError, "candidate changed during selection"),
+        ):
+            acquire_editor_snapshot(
+                workspace=self.root, candidates=(first,), generation=1
+            )
+        self.assertNotIn(call(first), read.call_args_list)
+        self.assertNotIn(call(second), read.call_args_list)
+
     def test_parallel_paths_recheck_in_order_after_config_capture(self) -> None:
         self.project()
         paths = tuple(self.write(f"q{i:03}.py", _QUERY) for i in range(65))
@@ -1566,6 +1616,7 @@ class EditorSnapshotTests(unittest.TestCase):
 
         with (
             patch.object(editor_snapshot, "_path", side_effect=resolve_source),
+            patch.object(source_selection, "_resolved", side_effect=resolve_source),
             patch.object(editor_snapshot, "_read", side_effect=read_config),
         ):
             with self.assertRaisesRegex(ValueError, "changed during configuration"):

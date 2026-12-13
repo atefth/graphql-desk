@@ -650,11 +650,19 @@ def _capture_projects(
                             config.path.as_uri(), schema.name, path, _identity(path)
                         )
                     )
+    captured_paths = {
+        str(path): str(resolved)
+        for path, resolved in zip(paths, resolved_paths, strict=True)
+    }
     projects = tuple(
         (
             config,
             select_project_sources(
-                config, paths, workspace=base, config_texts=config_texts
+                config,
+                paths,
+                workspace=base,
+                config_texts=config_texts,
+                _captured_paths=captured_paths,
             ),
         )
         for config in sorted(configs.values(), key=lambda item: str(item.path))

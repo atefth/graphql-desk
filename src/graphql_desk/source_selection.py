@@ -62,7 +62,13 @@ def _matches(path: str, pattern: str) -> bool:
     patterns = pattern.split("/")
     positions = {0}
     for component in patterns:
-        if component == "**":
+        if "*" not in component and "?" not in component:
+            positions = {
+                start + 1
+                for start in positions
+                if start < len(parts) and parts[start] == component
+            }
+        elif component == "**":
             positions = {
                 end for start in positions for end in range(start, len(parts) + 1)
             }
@@ -118,6 +124,7 @@ def select_project_sources(
     config_texts: Mapping[Path, str | None] | None = None,
     include_stubs: bool = False,
     validate_entrypoints: bool = True,
+    _captured_paths: Mapping[str, str] | None = None,
 ) -> tuple[SourceFile, ...]:
     """Select supplied paths; never enumerate directories or read Python text.
 
@@ -166,6 +173,7 @@ def select_project_sources(
     }
     selected: dict[Path, SourceFile] = {}
     names: dict[str, Path] = {}
+    owned: dict[str, bool] = {}
     entry_matches: dict[str, set[Path]] = {
         entry: set() for entry in config.entrypoints or ()
     }
@@ -176,6 +184,13 @@ def select_project_sources(
     for candidate in ordered_candidates:
         supplied = root / candidate
         path = _resolved(supplied)
+        # Editor discovery already checked these paths around config capture.
+        # Compare exact spellings, including case on Windows. Never authorize a
+        # new target using the previous target's configuration.
+        if _captured_paths is not None and _captured_paths.get(str(supplied)) != str(
+            path
+        ):
+            raise ValueError("Source candidate changed during selection")
         lexical_roots = [
             base for base in roots if supplied.absolute().is_relative_to(base)
         ]
@@ -186,13 +201,15 @@ def select_project_sources(
             raise ValueError("Source symlink escapes its configured root")
         if not matches:
             continue
-        if supplied.is_symlink() and not supplied.exists():
-            raise ValueError("Source symlink is broken")
-        if path.exists() and not path.is_file():
-            raise ValueError("Source candidate must be a file")
+        direct = _captured_paths is not None and str(supplied) == str(path)
+        if not direct or not path.is_file():
+            if supplied.is_symlink() and not supplied.exists():
+                raise ValueError("Source symlink is broken")
+            if path.exists() and not path.is_file():
+                raise ValueError("Source candidate must be a file")
         if path.suffix != ".py" and not (include_stubs and path.suffix == ".pyi"):
             continue
-        identity = _identity(path)
+        identity = Path(os.path.normcase(str(path))) if direct else _identity(path)
         if (
             path.is_relative_to(package)
             or path.is_relative_to(root / "build" / "graphql-desk")
@@ -218,15 +235,26 @@ def select_project_sources(
                 eligible.append(base)
         if not eligible:
             continue
-        owner = find_project(
-            path.parent,
-            workspace=root if path.is_relative_to(root) else None,
-            selected_config=config if config.source_scope == "explicit_cli" else None,
-            config_texts=captured,
-        )
-        if owner is not None and owner_identity(owner.path) != owner_identity(
-            config.path
-        ):
+        # A closed editor capture shares the same nearest owner for siblings.
+        # Keep the spelling as the key even on case-insensitive hosts.
+        directory = str(path.parent)
+        if directory in owned:
+            is_owner = owned[directory]
+        else:
+            owner = find_project(
+                path.parent,
+                workspace=root if path.is_relative_to(root) else None,
+                selected_config=config
+                if config.source_scope == "explicit_cli"
+                else None,
+                config_texts=captured,
+            )
+            is_owner = owner is None or owner_identity(owner.path) == owner_identity(
+                config.path
+            )
+            if _captured_paths is not None and captured is not None:
+                owned[directory] = is_owner
+        if not is_owner:
             continue
         base = eligible[0]
         name, is_package = _module(path.relative_to(base))
