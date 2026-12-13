@@ -225,11 +225,13 @@ separate status bar item so it cannot hide a typing error. A pending
 notice grants no permission to publish. The worker deadline stays at
 ten seconds per request.
 
-On Windows the worker reads selected Python sources in batches of 64
-when a project has at least that many files. Up to six reads overlap.
-The caller assembles observations in selection order and still checks
-saved files and editor buffers before publication. Smaller projects and
-other platforms use sequential reads.
+On Windows the worker overlaps up to six independent path resolutions,
+selected Python reads or saved-file rechecks at a time. It processes each
+group of at least 64 inputs in batches of 64. Errors surface in input order
+and a failed batch stops the next one. Configuration and schema checks
+stay sequential. Smaller groups and other platforms use sequential I/O.
+The worker resolves paths again at each freshness boundary and still
+checks saved bytes separately from unsaved buffers.
 
 ### Measuring worker latency (#77)
 

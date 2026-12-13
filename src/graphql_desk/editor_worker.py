@@ -38,6 +38,7 @@ from .editor_snapshot import (
     RemoteSchemaSnapshot,
     acquire_editor_snapshot,
     is_editor_snapshot_current,
+    map_source_io,
     prepare_editor_snapshot,
 )
 from .factory_generation import (
@@ -787,7 +788,7 @@ def _capture(item: dict[str, object]) -> _Capture:
     ) != len(documents):
         raise ValueError("Conflicting document identities")
     buffers = tuple(_buffer(value) for value in _array(item["buffers"]))
-    canonical_candidates = tuple(_canonical(path) for path in candidates)
+    canonical_candidates = tuple(map_source_io(_canonical, candidates))
     allowed = set(canonical_candidates)
     base = _canonical(workspace)
     excluded_roots = tuple(

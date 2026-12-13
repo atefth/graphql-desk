@@ -5,11 +5,12 @@ import json
 import os
 import re
 import sys
-from collections.abc import Iterable, Mapping, MutableMapping
+from collections.abc import Callable, Iterable, Mapping, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import astuple, dataclass, field, replace
+from itertools import groupby
 from pathlib import Path
-from typing import cast
+from typing import TypeVar, cast
 
 import tomlkit
 
@@ -35,9 +36,26 @@ from .standalone import (
     read_standalone_document,
 )
 
-# Overlap first-open latency on Windows without queuing a whole workspace.
+_Input = TypeVar("_Input")
+_Result = TypeVar("_Result")
+
+# Overlap independent Windows I/O without queuing a whole workspace.
 _SOURCE_READ_WORKERS: int = 6 if sys.platform == "win32" else 1
 _SOURCE_READ_BATCH = 64
+
+
+def map_source_io(
+    read: Callable[[_Input], _Result], items: tuple[_Input, ...]
+) -> Iterable[_Result]:
+    """Finish each bounded batch in input order before admitting the next."""
+    workers = _SOURCE_READ_WORKERS
+    if workers == 1 or len(items) < _SOURCE_READ_BATCH:
+        return map(read, items)
+    rows: list[_Result] = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for start in range(0, len(items), _SOURCE_READ_BATCH):
+            rows.extend(pool.map(read, items[start : start + _SOURCE_READ_BATCH]))
+    return rows
 
 
 @dataclass(frozen=True)
@@ -446,7 +464,7 @@ def _capture_projects(
             raise ValueError("Conflicting open buffers for one canonical file")
         open_files[key] = normalized
     paths = tuple(dict.fromkeys(base / candidate for candidate in candidates))
-    resolved_paths = tuple(map(_path, paths))
+    resolved_paths = tuple(map_source_io(_path, paths))
     if any(not path.is_relative_to(base) for path in resolved_paths):
         raise ValueError("Editor source candidate escapes its workspace")
     directories = dict.fromkeys(path.parent for path in resolved_paths)
@@ -542,11 +560,15 @@ def _capture_projects(
             if current == base:
                 break
             current = current.parent
-    if any(
-        _path(path) != resolved
-        for path, resolved in zip(paths, resolved_paths, strict=True)
-    ):
-        raise ValueError("Editor source candidate changed during configuration capture")
+
+    def recheck(pair: tuple[Path, Path]) -> None:
+        path, resolved = pair
+        if _path(path) != resolved:
+            raise ValueError(
+                "Editor source candidate changed during configuration capture"
+            )
+
+    tuple(map_source_io(recheck, tuple(zip(paths, resolved_paths, strict=True))))
     for directory in discovery:
         try:
             selected = effective_project(
@@ -668,14 +690,8 @@ def _check_observations(observations: Iterable[_Observation]) -> None:
         for fact in facts
         if fact.origin == "saved-disk"
     }
-    for observation in facts:
-        # The matching saved view already rechecks identity, file kind and bytes.
-        if (
-            observation.origin == "disk"
-            and (observation.path, observation.canonical, observation.digest)
-            in saved_disk
-        ):
-            continue
+
+    def check(observation: _Observation) -> None:
         if _identity(observation.path) != observation.canonical:
             raise ValueError("Inputs changed during snapshot acquisition")
         if observation.origin == "config-disk":
@@ -705,6 +721,20 @@ def _check_observations(observations: Iterable[_Observation]) -> None:
             and _read(observation.path)[1] != observation.digest
         ):
             raise ValueError("Inputs changed during snapshot acquisition")
+
+    # The matching saved view already rechecks identity, file kind and bytes.
+    checks = (
+        fact
+        for fact in facts
+        if fact.origin != "disk"
+        or (fact.path, fact.canonical, fact.digest) not in saved_disk
+    )
+    for saved, group in groupby(checks, key=lambda fact: fact.origin == "saved-disk"):
+        if saved:
+            tuple(map_source_io(check, tuple(group)))
+        else:
+            for fact in group:
+                check(fact)
 
 
 def _preparation(captured: _CapturedProjects) -> EditorPreparation:
@@ -887,19 +917,6 @@ def acquire_editor_snapshot(
         observation = _Observation(path, key, "disk", None, digest)
         return text, generation, observation
 
-    def read_sources(
-        selected: tuple[SourceFile, ...],
-    ) -> Iterable[tuple[str, int, _Observation]]:
-        workers = _SOURCE_READ_WORKERS
-        if workers == 1 or len(selected) < _SOURCE_READ_BATCH:
-            return (contents(source.path) for source in selected)
-        rows: list[tuple[str, int, _Observation]] = []
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for start in range(0, len(selected), _SOURCE_READ_BATCH):
-                batch = selected[start : start + _SOURCE_READ_BATCH]
-                rows.extend(pool.map(contents, (source.path for source in batch)))
-        return rows
-
     for config, selected_files in captured.projects:
         project_id = config.path.as_uri()
         project_type_sources: list[ModuleSnapshot] = []
@@ -950,7 +967,9 @@ def acquire_editor_snapshot(
             }
         )
         for source, (text, version, observation) in zip(
-            selected_files, read_sources(selected_files), strict=True
+            selected_files,
+            map_source_io(contents, tuple(source.path for source in selected_files)),
+            strict=True,
         ):
             observations[(source.path, "text")] = observation
             saved_key = (source.path, "saved-source")
@@ -1169,7 +1188,7 @@ def acquire_editor_snapshot(
         tuple(unavailable),
         base,
         generation,
-        tuple(sorted({_path(path) for path in paths}, key=str)),
+        tuple(sorted(set(map_source_io(_path, paths)), key=str)),
         json.dumps(request, ensure_ascii=True),
         tuple(
             sorted(

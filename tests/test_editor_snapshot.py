@@ -878,6 +878,57 @@ class EditorSnapshotTests(unittest.TestCase):
                 is_editor_snapshot_current(serial, candidates=paths, buffers=(overlay,))
             )
 
+    def test_parallel_rechecks_overlap_and_reject_a_changed_saved_file(self) -> None:
+        self.project()
+        paths = tuple(self.write(f"q{i:03}.py", _QUERY) for i in range(65))
+        original = Path.read_bytes
+        calls = dict.fromkeys(paths, 0)
+        second = threading.Event()
+
+        def recheck(path: Path) -> bytes:
+            if path in calls:
+                calls[path] += 1
+                if calls[path] == 2:
+                    if path == paths[1]:
+                        second.set()
+                    if path == paths[0]:
+                        self.assertTrue(second.wait(5))
+                        path.write_text("# changed", encoding="utf-8")
+            return original(path)
+
+        with (
+            patch.object(editor_snapshot, "_SOURCE_READ_WORKERS", 2),
+            patch.object(Path, "read_bytes", recheck),
+            self.assertRaisesRegex(ValueError, "changed during snapshot"),
+        ):
+            acquire_editor_snapshot(workspace=self.root, candidates=paths, generation=1)
+        self.assertTrue(second.is_set())
+        self.assertEqual(calls[paths[-1]], 1)
+
+    def test_parallel_paths_recheck_in_order_after_config_capture(self) -> None:
+        self.project()
+        paths = tuple(self.write(f"q{i:03}.py", _QUERY) for i in range(65))
+        original = Path.resolve
+        calls = dict.fromkeys(paths, 0)
+
+        def changed(path: Path, strict: bool = False) -> Path:
+            if path in calls:
+                calls[path] += 1
+                if calls[path] == 2:
+                    if path == paths[0]:
+                        return paths[-1]
+                    if path == paths[1]:
+                        raise OSError("later failure")
+            return original(path, strict=strict)
+
+        with (
+            patch.object(editor_snapshot, "_SOURCE_READ_WORKERS", 2),
+            patch.object(Path, "resolve", changed),
+            self.assertRaisesRegex(ValueError, "candidate changed"),
+        ):
+            prepare_editor_snapshot(workspace=self.root, candidates=paths)
+        self.assertEqual(calls[paths[-1]], 1)
+
     def test_parallel_source_reads_reject_changes_and_stop_on_failure(self) -> None:
         self.project()
         paths = tuple(self.write(f"q{i:03}.py", _QUERY) for i in range(65))
