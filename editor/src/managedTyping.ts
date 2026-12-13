@@ -1,6 +1,6 @@
 import path = require("node:path");
 import type { Position } from "vscode-languageserver/node";
-import { createManagedImports, validateManagedImports } from "./managedImports";
+import { createManagedImports, validateManagedImports, type Recovery } from "./managedImports";
 import { startManagedPyright } from "./managedPyright";
 
 type Host = Parameters<typeof createManagedImports>[0];
@@ -22,7 +22,7 @@ type Session = {
 
 // A folder owns at most one checker. No reader of a Pylance generation
 // participates in this protocol, so those directories are never reclaimed here.
-export function createManagedTyping(vscode: Host, workspace: string, removed?: (file: string) => void) {
+export function createManagedTyping(vscode: Host, workspace: string, removed?: (file: string) => void, recovery?: Recovery) {
   let active: Session | undefined;
   let epoch = 0;
   let disposed = false;
@@ -52,14 +52,15 @@ export function createManagedTyping(vscode: Host, workspace: string, removed?: (
       if (!active) {
         const imports = createManagedImports(vscode, workspace, files, partial => {
           active = { imports: partial, inventory, released: true };
-        }, removed);
+        }, removed, recovery);
         const session: Session = { imports, inventory, released: true };
         active = session;
         session.reader = await startManagedPyright({
           python, workspace, stubRoot: session.imports.root, isTrusted: trusted,
-          onSpawn(closed) {
+          async onSpawn(closed, pid) {
             session.released = false;
             void closed.then(() => { session.released = true; });
+            if (recovery) await imports.checkpoint(pid ?? 0);
           },
         });
       }
