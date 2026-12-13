@@ -247,6 +247,42 @@ class _RenderInputs:
     stub_bytes: int | None
     ast_bytes: int
     companions: frozenset[str]
+    # Share the worker's immutable capture across schema parts. Source checks
+    # have stricter inputs than rendering (e.g. changes outside a literal).
+    preflight: tuple[tuple[ModuleSnapshot, ...], frozenset[str]] | None = field(
+        compare=False, repr=False
+    )
+
+    def unchanged_preflights(
+        self,
+        snapshots: dict[tuple[str, str], ModuleSnapshot],
+        annotation_symbols: set[str],
+    ) -> dict[int, IndexedDocument]:
+        if self.preflight is None or self.preflight[1] != frozenset(annotation_symbols):
+            return {}
+        # SourceMapBuilder also rejects duplicate URIs, even on unrelated
+        # snapshots. Leave that diagnostic to the ordinary path.
+        if len({(s.project, s.uri) for s in snapshots.values()}) != len(snapshots):
+            return {}
+        unchanged = {
+            (s.project, s.module)
+            for s in self.preflight[0]
+            if snapshots.get((s.project, s.module)) == s
+        }
+        return {
+            id(doc.definitions): doc
+            for doc in self.documents
+            if doc.call.source_format == "python"
+            and all(
+                (owner.project, owner.module) in unchanged
+                for owner in (
+                    doc.call.module,
+                    *doc.dependencies,
+                    *doc.call.dependencies,
+                    *(piece.module for piece in doc.call.contributions),
+                )
+            )
+        }
 
 
 _SchemaParts = dict[
@@ -1127,6 +1163,16 @@ def _generate_factory_artifacts(
             _editor_validations=_editor_validations,
         )
         rejected: set[DocumentIdentity] = set()
+        cache_key = project_id, context.schema_name
+        cached = _editor_cache[0].parts.get(cache_key) if _editor_cache else None
+        preflights = (
+            cached[1].unchanged_preflights(snapshots, annotation_symbols)
+            if cached is not None
+            and cached[0] is context
+            and _editor_validations is not None
+            and editor_asts is not None
+            else {}
+        )
         for document in documents:
             call = document.call
             error_call = call
@@ -1156,11 +1202,16 @@ def _generate_factory_artifacts(
                     dependency_source.version,
                 ) != (dependency.uri, dependency.version):
                     raise ValueError("Indexed dependency source snapshot differs")
-            source_maps.build(call)
-            if call.source_format == "python":
-                diagnostics.extend(
-                    _precision_diagnostics(document, snapshot, annotation_symbols)
-                )
+            if not (
+                _editor_validations is not None
+                and preflights.get(id(document.definitions)) == document
+                and _editor_validations.covers(document, context, client_directives)
+            ):
+                source_maps.build(call)
+                if call.source_format == "python":
+                    diagnostics.extend(
+                        _precision_diagnostics(document, snapshot, annotation_symbols)
+                    )
             identity = DocumentIdentity(call.module, call.range)
             selected = document.selected_operation
             primary = document.primary_fragment
@@ -1185,13 +1236,11 @@ def _generate_factory_artifacts(
             if errors:
                 rejected.add(identity)
                 diagnostics.extend(errors)
-        # All source, mapping, precision and validation checks run on the new
-        # capture. Only reuse the pure render step, before cross-schema assembly.
+        # Only reuse rendering after checking the new capture, before assembly.
         previous_renders: tuple[_DocumentRender, ...] = ()
         previous_documents: tuple[IndexedDocument, ...] = ()
         renders: list[_DocumentRender] = []
         render_inputs = None
-        cache_key = project_id, context.schema_name
         if _editor_cache is not None and editor_asts is not None and not diagnostics:
             render_inputs = _RenderInputs(
                 tuple(documents),
@@ -1206,8 +1255,10 @@ def _generate_factory_artifacts(
                 _companion_sources.intersection(
                     d.call.module.module for d in documents
                 ),
+                (modules, frozenset(annotation_symbols))
+                if _editor_validations is not None
+                else None,
             )
-            cached = _editor_cache[0].parts.get(cache_key)
             if (
                 cached is not None
                 and cached[0] is context
@@ -1299,6 +1350,7 @@ def _generate_factory_artifacts(
             )
         definitions = FactoryDefinitions()
         dependencies: dict[DocumentIdentity, _OperationDependencies] = {}
+        schema_facts: dict[str, SchemaCoordinateDependency] = {}
         shared_schema = False
         shared_path = f"{base}/_documents/{context.schema_name}/__init__"
         schema_module = f"{generated_package}._documents.{context.schema_name}"
@@ -1500,6 +1552,7 @@ def _generate_factory_artifacts(
                     dependencies[identity] = _operation_dependencies(
                         context,
                         document,
+                        schema_facts=schema_facts,
                         parsed=definitions.parse(
                             document.definitions,
                             (identity, runtime.ast) if runtime is not None else None,
@@ -2112,6 +2165,7 @@ def _operation_dependencies(
     context: SchemaContext,
     document: IndexedDocument,
     *,
+    schema_facts: dict[str, SchemaCoordinateDependency],
     parsed: DocumentNode,
     mapping_sources: dict[str, tuple[ModuleDependency, ...]],
     scalars: tuple[ScalarMapping, ...],
@@ -2154,7 +2208,7 @@ def _operation_dependencies(
             return "unknown", "unknown", "unknown"
 
         schema = context.schema
-        coordinates: dict[str, str] = {}
+        coordinates: set[str] = set()
         used_scalar_inputs: set[str] = set()
         used_scalar_outputs: set[str] = set()
         used_enums: set[str] = set()
@@ -2163,10 +2217,17 @@ def _operation_dependencies(
         visited_fragments: set[str] = set()
 
         def add(coordinate: str, fact: object) -> None:
+            # Only membership varies by operation. Each coordinate describes
+            # one immutable fact within this schema build.
+            coordinates.add(coordinate)
+            if coordinate in schema_facts:
+                return
             encoded = json.dumps(
                 fact, sort_keys=True, separators=(",", ":"), ensure_ascii=True
             ).encode("utf-8")
-            coordinates[coordinate] = hashlib.sha256(encoded).hexdigest()
+            schema_facts[coordinate] = SchemaCoordinateDependency(
+                coordinate, hashlib.sha256(encoded).hexdigest()
+            )
 
         def type_signature(type_: Any) -> str:
             return str(type_)
@@ -2432,10 +2493,7 @@ def _operation_dependencies(
         for symbol in mapping_symbols:
             source_dependencies.update(mapping_sources[symbol])
         return (
-            tuple(
-                SchemaCoordinateDependency(key, value)
-                for key, value in sorted(coordinates.items())
-            ),
+            tuple(schema_facts[key] for key in sorted(coordinates)),
             config_dependencies,
             tuple(
                 sorted(

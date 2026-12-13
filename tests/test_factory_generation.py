@@ -14,10 +14,12 @@ from graphql import DocumentNode, build_schema, extend_schema, parse
 
 from graphql_desk.cli import OutputGenerationError, generate_output
 from graphql_desk.config import ProjectConfig, ScalarMapping, parse_project_config
+from graphql_desk.document_validation import EditorValidations
 from graphql_desk.factory_generation import (
     ConfigDependency,
     EditorSchemaCache,
     FactoryArtifacts,
+    OperationProvenance,
     SchemaCoordinateDependency,
     generate_factory_artifacts,
     generate_project_factory_artifacts,
@@ -40,6 +42,7 @@ from graphql_desk.source_graph import (
     resolve_project,
     resolve_type_symbols,
 )
+from graphql_desk.source_maps import SourceMapBuilder
 from graphql_desk.testing_helpers import render_testing_helper_artifacts
 from graphql_desk.validation import validate_document
 
@@ -685,6 +688,112 @@ if TYPE_CHECKING:
         )
         self.assertEqual(index.diagnostics, ())
         return config, contexts, modules, index
+
+    def test_editor_reuses_preflight_only_for_unchanged_sources(self) -> None:
+        config, contexts, modules, index = self.multi_schema()
+        validations = EditorValidations()
+        validations.retain(index)
+        saved = EditorSchemaCache()
+
+        def generate(
+            sources: tuple[ModuleSnapshot, ...],
+            previous: EditorSchemaCache,
+            current: EditorSchemaCache,
+            checks: EditorValidations | None,
+        ) -> FactoryArtifacts:
+            return generate_project_factory_artifacts(
+                config,
+                contexts,
+                index,
+                modules=sources,
+                project_id="p",
+                editor_stub_bytes=1024**2,
+                editor_ast_module_bytes=1024**2,
+                _editor_cache=(previous, current),
+                _editor_validations=checks,
+            )
+
+        initial = generate(modules, EditorSchemaCache(), saved, validations)
+        self.assertEqual(initial.diagnostics, ())
+        # A same-version edit outside the literal still needs a fresh Python
+        # syntax check. Reordering the capture alone should not matter.
+        changed = replace(modules[-1], source=modules[-1].source + "\n# edit")
+        reordered = (changed, *reversed(modules[:-1]))
+        with (
+            patch.object(
+                SourceMapBuilder,
+                "build",
+                autospec=True,
+                side_effect=SourceMapBuilder.build,
+            ) as build,
+            patch(
+                "graphql_desk.factory_generation._precision_diagnostics",
+                return_value=[],
+            ) as precision,
+        ):
+            warm = generate(reordered, saved, EditorSchemaCache(), validations)
+            self.assertEqual(build.call_count, 1)
+            self.assertEqual(precision.call_count, 1)
+            self.assertIs(precision.call_args.args[1], changed)
+            precision.reset_mock()
+            generate(modules, saved, EditorSchemaCache(), None)
+            self.assertEqual(precision.call_count, len(index.documents))
+        self.assertEqual(
+            warm, generate(reordered, EditorSchemaCache(), EditorSchemaCache(), None)
+        )
+
+    def test_editor_preflight_rechecks_stale_and_shadowed_literals(self) -> None:
+        config, contexts, _, _ = self.multi_schema()
+        text = (
+            "from typing import Final\nfrom generated.alpha import graphql\n"
+            "Q: Final = '{item{id}}'\nquery = graphql(Q)"
+        )
+        host = ModuleSnapshot("p", "host", "file:///host.py", 1, text)
+        index = index_fragments(
+            resolve_project(
+                (host,), bindings=(project_bindings(config, project_id="p"),)
+            ),
+            schemas={("p", item.schema_name): item for item in contexts},
+        )
+        validations = EditorValidations()
+        validations.retain(index)
+        saved = EditorSchemaCache()
+
+        def generate(
+            modules: tuple[ModuleSnapshot, ...],
+            previous: EditorSchemaCache,
+            current: EditorSchemaCache,
+        ) -> FactoryArtifacts:
+            return generate_project_factory_artifacts(
+                config,
+                contexts,
+                index,
+                modules=modules,
+                project_id="p",
+                editor_stub_bytes=1024**2,
+                editor_ast_module_bytes=1024**2,
+                _editor_cache=(previous, current),
+                _editor_validations=validations,
+            )
+
+        self.assertEqual(generate((host,), EditorSchemaCache(), saved).diagnostics, ())
+        for modules in (
+            (replace(host, source=text.replace("item", "ITEM")),),
+            (replace(host, source=text.replace("Final =", "str   =")),),
+            (host, ModuleSnapshot("p", "typing", "file:///typing.py", 1, "")),
+            (
+                host,
+                ModuleSnapshot("p", "other", host.uri, 1, "", source_format="graphql"),
+            ),
+        ):
+            with self.subTest(modules=modules):
+                current = EditorSchemaCache()
+                warm = generate(modules, saved, current)
+                self.assertTrue(warm.diagnostics)
+                self.assertEqual(
+                    warm, generate(modules, EditorSchemaCache(), EditorSchemaCache())
+                )
+                self.assertNotIn(("p", "alpha"), current.parts)
 
     def test_editor_rechecks_packing_when_a_reserved_position_moves(self) -> None:
         config, _, _, _ = self.multi_schema()
@@ -3829,6 +3938,16 @@ search=graphql('query Search($filter:Filter!){search(filter:$filter)}')
         )
         old = {record.binding: record for record in result.provenance}
         new = {record.binding: record for record in changed.provenance}
+
+        # A field reached through a spread shares the same immutable fact as
+        # a direct selection, without leaking into an unrelated operation.
+        def first_field(record: OperationProvenance) -> SchemaCoordinateDependency:
+            facts = record.schema_dependencies
+            assert facts != "unknown"
+            return next(f for f in facts if f.coordinate == "field:Query.first")
+
+        self.assertIs(first_field(old["first"]), first_field(old["with_fragment"]))
+        self.assertIsNot(first_field(old["first"]), first_field(new["first"]))
         old_facts = {
             item.coordinate: item.fingerprint
             for item in cast(
@@ -3861,6 +3980,7 @@ search=graphql('query Search($filter:Filter!){search(filter:$filter)}')
             )
         }
         self.assertEqual(old_sibling, new_sibling)
+        self.assertNotIn("field:Query.first", old_sibling)
 
     def test_failed_generation_and_assembly_never_return_provenance(self) -> None:
         source = (
