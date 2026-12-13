@@ -33,7 +33,8 @@ export function validateManagedImports(files: readonly File[]) {
 // Never adopt another session's files. The caller must await reader exit before cleanup.
 export function createManagedImports(
   vscode: Host, workspace: string, files: readonly File[],
-  retain?: (imports: { root: string; cleanup(): void; verify(): void }) => void,
+  retain?: (imports: { root: string; cleanup(): void; verify(): void; owns(file: string): boolean }) => void,
+  removed?: (file: string) => void,
 ) {
   if (!path.isAbsolute(workspace)) throw new Error("Invalid managed import workspace");
   validateManagedImports(files);
@@ -110,15 +111,17 @@ export function createManagedImports(
       checkFile(file, original);
       fs.unlinkSync(file);
       entries.delete(file);
+      removed?.(file);
     }
     for (const folder of [...directories.keys()].reverse()) {
       if (folder === base) break;
       checkParents(folder);
       fs.rmdirSync(folder);
       directories.delete(folder);
+      removed?.(folder);
     }
     checkParents(base);
-    if (createdBase && !fs.readdirSync(base).length) fs.rmdirSync(base);
+    if (createdBase && !fs.readdirSync(base).length) { fs.rmdirSync(base); removed?.(base); }
     closed = true;
   }
 
@@ -131,7 +134,22 @@ export function createManagedImports(
   checkParents(workspace);
   if (!fs.existsSync(base)) { fs.mkdirSync(base); createdBase = true; }
   directories.set(base, directoryKey(base));
+  // Match exact placeholders, never a directory prefix. A changed or unknown
+  // file must still invalidate the current snapshot.
+  const paths = new Map<string, string>();
   const imports = {
+    owns(filename: string) {
+      if (closed) return false;
+      const file = paths.get(normalized(filename));
+      if (!file) return false;
+      try {
+        const original = entries.get(file);
+        if (!original) return directories.get(file) === directoryKey(file);
+        checkParents(path.dirname(file));
+        checkFile(file, original);
+        return true;
+      } catch { return false; }
+    },
     root,
     verify() {
       if (closing) throw new Error("Managed imports retired");
@@ -167,6 +185,10 @@ export function createManagedImports(
     }
     checkInventory();
     initialized = true;
+    for (const file of entries.keys()) paths.set(normalized(file), file);
+    for (const folder of directories.keys()) {
+      if (folder === root || folder.startsWith(root + path.sep) || folder === base && createdBase) paths.set(normalized(folder), folder);
+    }
   } catch (error) {
     // Let the session retry a blocked rollback before allocating another root.
     if (retain) retain(imports);

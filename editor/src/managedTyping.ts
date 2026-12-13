@@ -22,7 +22,7 @@ type Session = {
 
 // A folder owns at most one checker. No reader of a Pylance generation
 // participates in this protocol, so those directories are never reclaimed here.
-export function createManagedTyping(vscode: Host, workspace: string) {
+export function createManagedTyping(vscode: Host, workspace: string, removed?: (file: string) => void) {
   let active: Session | undefined;
   let epoch = 0;
   let disposed = false;
@@ -52,7 +52,7 @@ export function createManagedTyping(vscode: Host, workspace: string) {
       if (!active) {
         const imports = createManagedImports(vscode, workspace, files, partial => {
           active = { imports: partial, inventory, released: true };
-        });
+        }, removed);
         const session: Session = { imports, inventory, released: true };
         active = session;
         session.reader = await startManagedPyright({
@@ -106,6 +106,7 @@ export function createManagedTyping(vscode: Host, workspace: string) {
   }
   return {
     invalidate,
+    owns(file: string) { return active?.imports.owns(file) ?? false; },
     publish(capture: Capture) {
       if (disposed) return Promise.resolve(null);
       const ticket = ++epoch;

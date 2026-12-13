@@ -13,7 +13,7 @@ type Owner = Operation["owner"];
 type Packages = Map<string, ArtifactFile[]>;
 type OwnedArtifacts = ReturnType<typeof createOwnedAnalysisArtifacts>;
 type Project = { project: string; generated_package: string; provenance: Operation[]; files: ArtifactFile[]; diagnostics: FactoryDiagnostic[] };
-type ArtifactResult = { id: string; projects: Project[]; parser_overlay: ArtifactFile[]; input_fingerprint: string; saved_source_fingerprint: string; isCurrent: Current };
+type ArtifactResult = { id: string; python: string; projects: Project[]; parser_overlay: ArtifactFile[]; input_fingerprint: string; saved_source_fingerprint: string; isCurrent: Current };
 type Snapshot = { uri: string; version: number; text: string };
 type RealController = ReturnType<typeof import("./analysisController").createAnalysisController>;
 // The worker validates these replies before the controller exposes their fields.
@@ -40,6 +40,7 @@ type QuarantineResult = { folderRoot: string; previous: Publication };
 type Lifecycle = { dispose(): Promise<void> };
 
 import path = require("node:path");
+import { createManagedFeedback } from "./managedFeedback";
 import fs = require("node:fs");
 const { createHash }: typeof import("node:crypto") = require("node:crypto");
 const { fileURLToPath }: typeof import("node:url") = require("node:url");
@@ -521,6 +522,10 @@ function activate(context: ExtensionContext) {
     for (const folderRoot of factoryDiagnosticsByWorkspace.keys()) clearFactoryDiagnostics(folderRoot);
   }
   const output = vscode.window.createOutputChannel("GraphQL Desk");
+  // Choose one owner for this window. Switching owners requires a reload so the
+  // previous route can drain without handing an active folder to another reader.
+  const feedback = vscode.workspace.getConfiguration("graphqlDesk").get<boolean>("managedPyright", false) === true
+    ? createManagedFeedback(vscode, message => output.appendLine(message), file => controller.noteOwnedGenerationRemoval(file)) : undefined;
   const pylanceRestarts = createPylanceRestartBatch(vscode.workspace, roots,
     () => !disposing && !disposed && controller.isTrusted(), () => {
     void (vscode.commands.executeCommand("python.analysis.restartLanguageServer") as Promise<unknown>)
@@ -817,7 +822,7 @@ function activate(context: ExtensionContext) {
     // Establish ownership before asking the worker to recheck its snapshot. On
     // restart, an existing project stubPath is already in the config and must be
     // distinguished from an external edit by the persisted owner record.
-    try { await managedRoot(folder, folderRoot); }
+    try { if (!feedback) await managedRoot(folder, folderRoot); }
     catch (error) {
       output.appendLine(`Managed stub root unavailable: ${String(error)}`);
       traceSkip("managed-stub-root-unavailable");
@@ -835,6 +840,25 @@ function activate(context: ExtensionContext) {
     if (disposed || ticket !== generation || !analysisCurrent) {
       if (ticket === generation && !disposed && !analysisCurrent) retryStaleAnalysis(ticket, token, recoveryAttempt, "analysis-snapshot-stale-before-managed-root");
       else traceSkip("analysis-snapshot-stale-before-managed-root");
+      return;
+    }
+    if (feedback) {
+      updateFactoryDiagnostics(folderRoot, result.projects.flatMap(project => project.diagnostics));
+      const unavailable = result.projects.flatMap(project => project.provenance).filter(item => item.status !== "precise");
+      if (unavailable.length) setInvalidatedDiagnostics(folderRoot, unavailable);
+      else clearInvalidatedDiagnostics(folderRoot);
+      const files = result.projects.flatMap(project => project.files);
+      files.push(...result.parser_overlay);
+      try {
+        if (files.length) await feedback.publish(folderRoot, result.python, files, isCurrent);
+        else await feedback.remove(folderRoot);
+      } catch (error) {
+        if (isCurrent()) {
+          output.appendLine('Managed Pyright unavailable: ' + String(error));
+          status.text = "GraphQL Desk: managed Pyright unavailable";
+          status.show();
+        }
+      }
       return;
     }
     if (quarantineContext?.previousByFolder.has(folderRoot) && !quarantineContext.refined.has(folderRoot)) {
@@ -954,7 +978,8 @@ function activate(context: ExtensionContext) {
     const targetedSource = parsed?.scheme === "file" &&
       (path.extname(parsed.fsPath).toLowerCase() === ".py" || controller.isDeclaredStandalone(parsed));
     const quarantineContext: QuarantineContext = { previousByFolder: new Map(), refined: new Set() };
-    const quarantine = trackPublication(publications, (invalidateTypes ? quarantinePublishedTyping(sourceUri, ticket, !targetedSource,
+    feedback?.invalidate();
+    const quarantine = trackPublication(publications, (invalidateTypes && !feedback ? quarantinePublishedTyping(sourceUri, ticket, !targetedSource,
       sourceRanges, null, null, !sourceUri) : Promise.resolve([]))
       .then(results => { for (const item of results ?? []) quarantineContext.previousByFolder.set(item.folderRoot, item.previous); })
       .catch(error => { output.appendLine(`Typing quarantine failed: ${String(error)}`); traceSkip("typing-quarantine-failed"); }));
@@ -998,6 +1023,7 @@ function activate(context: ExtensionContext) {
       output.appendLine(`GraphQL Desk trace: input invalidated ${sourceUri ?? "configuration"}`);
       return refreshVisible(sourceUri, true, ranges);
     },
+    isReaderOutput: feedback?.isReaderOutput,
     trace: message => output.appendLine(`GraphQL Desk trace: ${message}`),
     configurationDiagnostics: updateConfigDiagnostics as (workspace: string, items: unknown[]) => void,
     showPending: visible => {
@@ -1021,6 +1047,7 @@ function activate(context: ExtensionContext) {
   highlighting = registerHighlighting(vscode, controller);
   const visible = vscode.window.onDidChangeVisibleTextEditors(() => refreshVisible());
   const configChanged = vscode.workspace.onDidChangeConfiguration(event => {
+    if (feedback) return;
     void dispatchConfigurationChange(roots, event, async () => {
       const settingsCurrent = await managedStubPathsAreCurrent();
       if (disposed) return true;
@@ -1032,7 +1059,7 @@ function activate(context: ExtensionContext) {
       return true;
     }, () => refreshVisible(null, true));
   });
-  const foldersChanged = vscode.workspace.onDidChangeWorkspaceFolders(() => {
+  const foldersChanged = vscode.workspace.onDidChangeWorkspaceFolders(event => {
     generation += 1;
     const activeWorkspaces = new Set((vscode.workspace.workspaceFolders ?? []).map(folder => folder.uri.toString()));
     const activeRoots = new Set((vscode.workspace.workspaceFolders ?? []).map(folder => path.resolve(folder.uri.fsPath)));
@@ -1041,6 +1068,15 @@ function activate(context: ExtensionContext) {
     }
     for (const workspace of configDiagnosticsByWorkspace.keys()) {
       if (!activeWorkspaces.has(workspace)) updateConfigDiagnostics(workspace, []);
+    }
+    if (feedback) {
+      for (const folder of event.removed) {
+        const root = path.resolve(folder.uri.fsPath);
+        clearInvalidatedDiagnostics(root);
+        void feedback.remove(root).catch(error => output.appendLine("Reader cleanup deferred: " + String(error)));
+      }
+      refreshVisible(null, true);
+      return;
     }
     void reconfigureRoots().then(refreshVisible as () => void, () => {
       status.text = "GraphQL Desk: managed typing unavailable";
@@ -1106,6 +1142,7 @@ function activate(context: ExtensionContext) {
     if (disposePromise) return disposePromise;
     if (disposed) return Promise.resolve();
     disposing = true;
+    feedback?.invalidate();
     disposePromise = (async () => {
       clearTimeout(timer); pylanceRestarts.cancel(); command.dispose(); doctor.dispose(); recoverConfig.dispose(); extractFragment.dispose(); pendingAnalysis.dispose(); status.dispose(); visible.dispose(); foldersChanged.dispose(); configChanged.dispose();
       await renameStarted;
@@ -1114,6 +1151,7 @@ function activate(context: ExtensionContext) {
         refreshCancellation?.cancel(); refreshCancellation?.dispose();
         disposed = true; generation += 1;
       });
+      await feedback?.close().catch(error => output.appendLine("Reader cleanup deferred: " + String(error)));
       language.dispose(); highlighting.dispose(); factoryDiagnosticCollection.dispose(); invalidatedDiagnostics.dispose(); configDiagnosticCollection.dispose();
       factoryDiagnosticsByWorkspace.clear();
       await waitForRootReconfigurations(roots);
@@ -1129,6 +1167,7 @@ function activate(context: ExtensionContext) {
       output.dispose();
       roots.clear();
       latestArtifacts.clear();
+      if (feedback) return;
       try { await vscode.commands.executeCommand("python.analysis.restartLanguageServer"); } catch { /* Pylance may already be deactivating. */ }
     })();
     return disposePromise;
