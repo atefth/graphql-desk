@@ -311,7 +311,16 @@ generation preserves the previous selection, even when it has an older sequence
 number. If no prior selection is verified, the newest verified predecessor is
 kept. Retirement rechecks the selection, analysis and ownership before each
 removal. Incomplete, dirty, open, changed, extra-file or symlink-containing
-generations are preserved. These ownership checks do not establish that
+generations are preserved. Open files also pin a generation when the editor
+reaches them through a junction or hard link. The extension compares the
+native file identities of open documents with the verified inventory. If a
+file lookup fails with an access error, fresh publication can continue while
+receipt replacement and retirement wait for a later successful check.
+A brief lock on the receipt can trigger up to three retries. Each retry
+checks the selection, ownership, file identities, bytes and current request
+again. A persistent lock leaves the receipt intact.
+
+These ownership checks do not establish that
 Pylance has finished reading the old
 directory. Hosted evidence of Pylance indexing a deleted generation is tracked
 by [#355](https://github.com/atefth/graphql-desk/issues/355); safe reader lifetime

@@ -11,10 +11,10 @@ const { createHash, randomUUID }: typeof import("node:crypto") = require("node:c
 const MAX_FILE_BYTES = 1024 * 1024;
 const MAX_FILES = 4096;
 const CLASSIC_PACKAGE_BYTES = 8 * MAX_FILE_BYTES;
-async function replaceWithRetry(source: string, destination: string, validate: () => void) {
+async function replaceWithRetry(source: string, destination: string, validate: () => void | false) {
   for (let attempt = 0; ; attempt += 1) {
-    validate();
-    try { fs.renameSync(source, destination); return; }
+    if (validate() === false) return false;
+    try { fs.renameSync(source, destination); return true; }
     catch (error) {
       if (attempt === 3 || !["EPERM", "EACCES", "EBUSY"].includes((error as NodeJS.ErrnoException).code!)) throw error;
       await new Promise(resolve => setTimeout(resolve, 50 * (attempt + 1)));
@@ -125,7 +125,7 @@ function createOwnedAnalysisArtifacts(
   const dirty = (target: string) => vscode.workspace.textDocuments.some(document => {
     if (!document.isDirty || !["file", "untitled"].includes(document.uri.scheme)) return false;
     if (document.uri.toString() === vscode.Uri.file(target).toString()) return true;
-    if (!document.uri.fsPath) return false;
+    if (!document.uri.fsPath || !path.isAbsolute(document.uri.fsPath)) return false;
     if (normalized(document.uri.fsPath) === normalized(target)) return true;
     try { return same(fs.statSync(document.uri.fsPath, { bigint: true }), fs.statSync(target, { bigint: true })); } catch { return false; }
   });
@@ -521,4 +521,4 @@ function createOwnedAnalysisArtifacts(
   };
 }
 
-export = { analysisPackageAbsent, createOwnedAnalysisArtifacts, renderOwnedAnalysisArtifact, isOwnedAnalysisArtifact };
+export = { replaceWithRetry, analysisPackageAbsent, createOwnedAnalysisArtifacts, renderOwnedAnalysisArtifact, isOwnedAnalysisArtifact };
