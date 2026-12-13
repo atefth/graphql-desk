@@ -1017,7 +1017,10 @@ class EditorWorker:
     Failed refresh retains matching last-good only as visible, unavailable state.
     """
 
-    def __init__(self, *, config_workspace: Path | None = None) -> None:
+    def __init__(
+        self, *, config_workspace: Path | None = None, compact_operations: bool = False
+    ) -> None:
+        self._compact_operations = compact_operations
         self._workspace: Path | None = None
         self._generation = 0
         self._identity: str | None = None
@@ -1688,6 +1691,7 @@ class EditorWorker:
         analysis = analyze_editor_snapshot_details(
             request,
             resolver=self._resolver,
+            _compact_operations=self._compact_operations,
             previous_fragments=self._previous_fragments,
             external_mapping_modules=snapshot.external_mapping_modules,
             standalone_documents=snapshot.standalone_documents,
@@ -2178,10 +2182,16 @@ def _worker_frames(op: object, result: dict[str, object]) -> tuple[bytes, ...]:
 
 
 def serve(
-    reader: BinaryIO, writer: BinaryIO, *, config_workspace: Path | None = None
+    reader: BinaryIO,
+    writer: BinaryIO,
+    *,
+    config_workspace: Path | None = None,
+    compact_operations: bool = False,
 ) -> None:
     """Read bounded UTF-8 lines; synchronous cancellation requires caller shutdown."""
-    worker = EditorWorker(config_workspace=config_workspace)
+    worker = EditorWorker(
+        config_workspace=config_workspace, compact_operations=compact_operations
+    )
     while line := reader.readline(MAX_LINE_BYTES + 1):
         value: object = None
         result: dict[str, object]
@@ -2226,4 +2236,9 @@ if __name__ == "__main__":
         if len(arguments) != 2 or arguments[0] != "--config-workspace":
             raise SystemExit("Invalid editor worker startup arguments")
         config_workspace = _path(arguments[1])
-    serve(sys.stdin.buffer, sys.stdout.buffer, config_workspace=config_workspace)
+    serve(
+        sys.stdin.buffer,
+        sys.stdout.buffer,
+        config_workspace=config_workspace,
+        compact_operations=os.environ.get("GRAPHQL_DESK_COMPACT_OPERATIONS") == "1",
+    )

@@ -124,6 +124,18 @@ class SourceMapTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Duplicate module"):
             SourceMapBuilder((module, replace(other, uri=module.uri))).build(call)
 
+    def test_factory_reuses_only_the_last_identical_call_per_builder(self) -> None:
+        _, call, module = mapped("'a\\n\\x62'")
+        builder = SourceMapBuilder((module,), reuse_last=True)
+        previous = builder.build(call)
+        self.assertIs(builder.build(call), previous)
+        self.assertIsNot(builder.build(replace(call)), previous)
+        self.assertIsNot(builder.build(call), previous)
+        with self.assertRaisesRegex(ValueError, "Decoded text"):
+            builder.build(replace(call, source="other"))
+        with self.assertRaisesRegex(ValueError, "stale"):
+            SourceMapBuilder((replace(module, version=2),), reuse_last=True).build(call)
+
     def test_parser_facts_use_the_same_versioned_literal_map(self) -> None:
         module = snapshot(
             "main", "from graphql_desk import parse\nq=parse('a' + '\\x62')"

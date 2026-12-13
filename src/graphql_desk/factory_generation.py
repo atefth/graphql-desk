@@ -1116,7 +1116,9 @@ def _generate_factory_artifacts(
                 mapping_sources[resolution.symbol] = resolution.dependencies
         if "graphql" in context.schema.type_map:
             raise ValueError("Schema aliases collide with generated factory exports")
-        source_maps = SourceMapBuilder(modules)
+        source_maps = SourceMapBuilder(
+            modules, reuse_last=_editor_validations is not None
+        )
         validate_originals = registered_document_validator(
             context,
             owners=owners,

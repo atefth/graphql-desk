@@ -6,6 +6,16 @@ workspace authorization, interpreter selection, process lifetime and cancellatio
 The worker performs finite acquisition and pure analysis. Only an explicit refresh
 fetches a prepared remote schema; it does not execute project Python or write files.
 
+The extension sets `GRAPHQL_DESK_COMPACT_OPERATIONS=1` only in the worker's
+environment. Older workers ignore it. The reply format stays fixed for the
+lifetime of the process.
+When a Python call defines exactly one operation and no other local definitions,
+its source already contains the entire operation. The compact reply omits
+`printed` from both `index.selected_operation` and the matching entry in
+`index.definitions`. Imported fragments retain their canonical text. The
+default worker, standalone documents and multi-definition calls keep the full
+format. Request fields and message framing stay the same.
+
 Standard input/output carry UTF-8 NDJSON, one request/reply per line. Both request
 and each reply frame, including newline, are limited to 8 MiB. Malformed, duplicate
 key, nonfinite, invalid UTF-8 and oversized requests return only
@@ -76,7 +86,10 @@ same schema context, client directives and complete imported definitions.
 An edit to a fragment invalidates its dependent operations. Diagnostics are
 recomputed on errors. Source maps, job freshness and publication checks still
 run. For the exact document objects in its current index, the worker reuses
-the canonical definition text when reparsing original sources for locations.
+the indexed definition text when reparsing original sources for locations.
+For compact operations the complete call source also supplies fallback parsing.
+Preflight and validation can share the most recent source map for the identical
+immutable call within one editor factory build.
 Imported definitions use their own source and index entry. Replaced owners
 and independent callers still print and compare their definitions. This
 in-memory reuse requires no persistent cache.

@@ -172,6 +172,7 @@ class FragmentReuse:
 
     documents: tuple[IndexedDocument, ...]
     schemas: dict[tuple[str, str], _SchemaReuse]
+    compact_operations: bool = False
 
 
 @dataclass(frozen=True)
@@ -212,6 +213,7 @@ def analyze_editor_snapshot_details(
     field_usage_options: Mapping[str, FieldUsageOptions] | None = None,
     previous_fragments: FragmentReuse | None = None,
     standalone_documents: tuple[StandaloneCapture, ...] = (),
+    _compact_operations: bool = False,
 ) -> EditorAnalysis:
     payload = _object(
         request, {"request_id", "modules", "bindings", "schemas"}, "request"
@@ -439,8 +441,12 @@ def analyze_editor_snapshot_details(
     index = index_fragments(
         sources,
         schemas=schemas,
-        previous_documents=previous_fragments.documents if previous_fragments else (),
+        previous_documents=previous_fragments.documents
+        if previous_fragments
+        and previous_fragments.compact_operations == _compact_operations
+        else (),
         unchanged_schemas=frozenset(unchanged_schemas),
+        _compact_operations=_compact_operations,
     )
     unused_selections: list[UnusedSelection] = []
     field_diagnostics = field_usage_diagnostics(
@@ -654,13 +660,19 @@ def analyze_editor_snapshot_details(
     def definition_(fact: DefinitionFact | None) -> dict[str, object] | None:
         if fact is None:
             return None
-        return {
+        record: dict[str, object] = {
             "document": document_(fact.document),
             "kind": fact.kind,
             "name": fact.name,
             "type_condition": fact.type_condition,
-            "printed": fact.printed,
         }
+        # Both selected_operation and definitions already share the call's source.
+        if _compact_operations and fact.kind != "fragment":
+            owner = indexed[fact.document].call
+            if owner.source_format == "python" and fact.printed == owner.source:
+                return record
+        record["printed"] = fact.printed
+        return record
 
     calls: list[dict[str, object]] = []
     for call, source_map in mappings:
@@ -800,5 +812,7 @@ def analyze_editor_snapshot_details(
         python_modules,
         schemas,
         index,
-        FragmentReuse(index.documents, schema_reuse) if schema_reuse else None,
+        FragmentReuse(index.documents, schema_reuse, _compact_operations)
+        if schema_reuse
+        else None,
     )

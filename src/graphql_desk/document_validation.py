@@ -234,8 +234,8 @@ def _parse_original_owner(
     source = Source(owner.call.source, name=owner.call.module.uri)
     originals = parse(source)
     local: dict[DefinitionFact, _Executable] = {}
-    # The worker just printed these exact immutable owners while indexing.
-    # Parse again for locations, but reuse only the owner's local text in order.
+    # Reuse the worker's exact immutable local facts, including compact operations.
+    # Parse again for locations and verify the owner's local definitions in order.
     facts = (
         tuple(f for f in owner.definitions if f.document == identity) if indexed else ()
     )
