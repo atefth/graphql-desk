@@ -27,6 +27,7 @@ function replay(task: string) {
   assert.equal(ts.version, "5.9.3");
   unpack("graphqlsp.tar.gz", "4eee76753ac4d59966a6db0c6becdc219507cec679dc36f14c55056f6d809c38", task);
   for (const [name, version, digest] of [
+    ["@gql.tada/internal", "1.2.2", "f41055fae3513574d4438a64e4e99565253446c7226729a624ac76d5ae6a781b"],
     ["gql.tada", "1.11.4", "daf61fcf419905a9057c7f2d7e308673682c163b962aa642fd73f2c007919583"],
     ["@0no-co/graphql.web", "1.3.4", "36d35942baceb6842fac14295c18af66dba397c5bde0d446384d74bcc5bd0748"],
     ["@sindresorhus/fnv1a", "3.1.0", "11dd98608bd2295757327110fee4b5c393a9c38c9b0b5724c07abf8ef8fc7f45"],
@@ -38,7 +39,9 @@ function replay(task: string) {
   const src = path.join(task, "packages/graphqlsp/src");
   for (const file of ["ts/index.js", "ast/checks.ts", "ast/index.ts", "ast/resolve.ts",
     "ast/declaration.ts", "ast/templates.ts", "codeFixes.ts", "references.ts",
-    "persisted.ts", "diagnostics.ts", "fieldUsage.ts", "checkImports.ts"]) {
+    "persisted.ts", "diagnostics.ts", "fieldUsage.ts", "checkImports.ts",
+    "autoComplete.ts", "ast/cursor.ts", "ast/token.ts",
+    "graphql/getFragmentSpreadSuggestions.ts", "graphql/getSchema.ts"]) {
     const js = ts.transpileModule(fs.readFileSync(path.join(src, file), "utf8"), {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
     });
@@ -124,8 +127,37 @@ function replay(task: string) {
     assert.deepEqual(positions(plugin.getGraphQLFragmentRenameLocations(...args)), found);
     return found;
   });
+  // Exercise the plugin entry point so cursor normalization is part of the comparison.
+  const prompts = [
+    "{ pokemons { id n|am } }",
+    "{ pokemons { id |nam } }",
+    "{ pokemons(l|im: 1) { id } }",
+    "{ pokemons(l|im) { id } }",
+    "{ pokemons(limit: 1 l|im: 2) { id } }",
+    "{ pokemons(limit: 1 l|im) { id } }",
+    "{ pokemons { ...C|a } } fragment Card on Pokemon { id }",
+    "{ pokemons { ...Card ...C|a } } fragment Card on Pokemon { id } fragment Cost on Pokemon { power }",
+    "{ pokemons { |nam } } fragment Card on Pokemon { id }",
+    "{ pokemons { ...Card |nam } } fragment Card on Pokemon { id } fragment Cost on Pokemon { power }"
+  ];
+  let source = "import { graphql } from './graphql';\n";
+  const positionsInFile = prompts.map(query => {
+    source += "graphql(`";
+    const position = source.length + query.indexOf("|");
+    source += query.replace("|", "") + "`);\n";
+    return position;
+  });
+  fs.writeFileSync(path.join(fixtures, "fixture-project-code-fixes/fixtures/completions.ts"), source);
+  const completionProject = project("code-fixes", ["completions"]);
+  const complete = require(path.join(src, "autoComplete")).getGraphQLCompletions;
+  const completions = prompts.map((query, i) => {
+    const items: ts.CompletionInfo | undefined = complete(
+      completionProject.files[0], positionsInFile[i], schema, completionProject.info);
+    assert.ok(items, query);
+    return { query, entries: items.entries.map(item => item.insertText ?? item.name) };
+  });
   return {
-    sourceCommit: pin,
+    sourceCommit: pin, completions,
     schema: stripIgnoredCharacters(codes.schema),
     queries: codes.files.flatMap(documents), quickFixes,
     fragments: { name, schema: stripIgnoredCharacters(refs.schema), modules: refs.files.map(documents), targets },
