@@ -2165,6 +2165,9 @@ if TYPE_CHECKING:
         self.assertIn(
             "Literal['query Root { root }']", overlay["graphql_desk-stubs/__init__.pyi"]
         )
+        self.assertNotIn(
+            "Literal['query Q { disk }']", overlay["graphql_desk-stubs/__init__.pyi"]
+        )
         self.assertIn(
             "class TypedDocument(_Generic[_Result, _Variables]):",
             overlay["graphql_desk-stubs/typed_document.pyi"],

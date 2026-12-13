@@ -50,8 +50,8 @@ from .factory_generation import (
 from .field_usage import FieldUsageOptions
 from .fragments import FragmentIndex
 from .parse_generation import (
-    render_captured_parse_companions,
-    render_captured_parse_overlay,
+    render_parse_overlay,
+    render_resolved_parse_companions,
 )
 from .quarantine import quarantine_generated_stubs
 from .schema_url import load_from_url
@@ -1398,6 +1398,7 @@ class EditorWorker:
             rendered = EditorSchemaCache()
             testing_result_overloads: list[str] = []
             masking_overloads: list[str] = []
+            overlay_sources: set[str] = set()
             facts = self._analysis
             standalone_modules = tuple(
                 item.module for item in self._snapshot.standalone_documents
@@ -1478,6 +1479,7 @@ class EditorWorker:
                         _editor_companion_file_limit=MAX_GENERATION_FILES,
                         _editor_validations=self._validations,
                         _editor_cache=(self._rendered, rendered),
+                        _resolver=self._resolver,
                     )
                 )
                 generated_files = {
@@ -1511,10 +1513,12 @@ class EditorWorker:
                     editor_diagnostic(item, snapshots)
                     for item in testing_artifacts.diagnostics
                 )
-                for companion in render_captured_parse_companions(
-                    project_modules,
-                    project_id=project,
-                    generated_package=config.generated_package,
+                parser_facts, ordinary_sources = self._resolver.resolve_parsers(
+                    project_modules, config.generated_package
+                )
+                overlay_sources.update(ordinary_sources)
+                for companion in render_resolved_parse_companions(
+                    project_modules, parser_facts, project
                 ):
                     module = next(
                         item
@@ -1561,7 +1565,7 @@ class EditorWorker:
                     }
                 )
             self._rendered = rendered
-            overlay = render_captured_parse_overlay(facts.modules)
+            overlay = render_parse_overlay(overlay_sources)
             overload_imports = (
                 "from typing import overload as _graphql_desk_overload\n"
                 "from collections.abc import Sequence as _graphql_desk_Sequence\n"

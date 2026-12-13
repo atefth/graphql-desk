@@ -45,9 +45,13 @@ def render_captured_parse_overlay(
 ) -> ParseCompanion:
     """Render workspace overloads for normal ``graphql_desk.parse`` imports."""
     facts = resolve_parse_sources(modules)
-    sources = sorted({call.source for call in facts.calls})
+    return render_parse_overlay({call.source for call in facts.calls})
+
+
+def render_parse_overlay(sources: set[str]) -> ParseCompanion:
+    """Combine the ordinary parser literals from all captured projects."""
     parsed: list[tuple[str, DocumentNode]] = []
-    for source in sources:
+    for source in sorted(sources):
         try:
             document = parse(source)
         except (GraphQLError, RecursionError, ValueError):
@@ -120,6 +124,13 @@ def render_captured_parse_companions(
 ) -> tuple[CapturedParseCompanion, ...]:
     """Render recognized parser owners after resolving the project graph once."""
     facts = resolve_parse_sources(modules, generated_package=generated_package)
+    return render_resolved_parse_companions(modules, facts, project_id)
+
+
+def render_resolved_parse_companions(
+    modules: tuple[ModuleSnapshot, ...], facts: ParseSources, project_id: str
+) -> tuple[CapturedParseCompanion, ...]:
+    """Render companions from this project's already resolved parser calls."""
     calls = {item.module for item in facts.calls}
     diagnostics = {
         item.module

@@ -71,8 +71,10 @@ from .source import Span
 from .source_graph import (
     DocumentIdentity,
     GraphDiagnostic,
+    IncrementalResolver,
     ModuleDependency,
     ModuleSnapshot,
+    TypeSymbolResolution,
     resolve_type_symbols,
 )
 from .source_maps import (
@@ -1008,6 +1010,37 @@ def _named_graphql_exports(
     return header + "".join(runtime) + exports, "".join(stubs) + exports
 
 
+_ANNOTATIONS = {
+    "typing.Final",
+    "typing.Literal",
+    "typing_extensions.Final",
+    "typing_extensions.Literal",
+}
+
+
+def _mapping_symbols(
+    scalars: tuple[ScalarMapping, ...], enums: tuple[tuple[str, str], ...]
+) -> set[str]:
+    return {
+        *(symbol for mapping in scalars for symbol in (mapping.input, mapping.output)),
+        *(symbol for _, symbol in enums),
+    }
+
+
+def _factory_symbols(
+    modules: tuple[ModuleSnapshot, ...],
+    project_id: str,
+    mappings: set[str],
+    resolver: IncrementalResolver | None = None,
+) -> tuple[TypeSymbolResolution, ...]:
+    return resolve_type_symbols(
+        tuple(sorted(_ANNOTATIONS | mappings)),
+        modules=tuple(item for item in modules if item.source_format == "python"),
+        project_id=project_id,
+        _resolver=resolver,
+    )
+
+
 def _generate_factory_artifacts(
     context: SchemaContext,
     index: FragmentIndex,
@@ -1025,6 +1058,7 @@ def _generate_factory_artifacts(
     _companion_sources: frozenset[str] = frozenset(),
     _editor_validations: EditorValidations | None = None,
     _editor_cache: tuple[EditorSchemaCache, EditorSchemaCache] | None = None,
+    _symbols: tuple[TypeSymbolResolution, ...] | None = None,
 ) -> _SchemaArtifacts:
     """Generate one schema's retained runtime/stub files without writing them.
 
@@ -1111,45 +1145,26 @@ def _generate_factory_artifacts(
         return value
 
     try:
-        python_modules = tuple(
-            snapshot for snapshot in modules if snapshot.source_format == "python"
-        )
+        schema_text = render_schema_types(context.schema, scalars=scalars, enums=enums)
+        mappings = _mapping_symbols(scalars, enums)
+        if _symbols is None:
+            _symbols = _factory_symbols(modules, project_id, mappings)
         annotation_symbols = {
             item.symbol
-            for item in resolve_type_symbols(
-                (
-                    "typing.Final",
-                    "typing.Literal",
-                    "typing_extensions.Final",
-                    "typing_extensions.Literal",
-                ),
-                modules=python_modules,
-                project_id=project_id,
-            )
-            if item.status == "external" and item.target == item.symbol
+            for item in _symbols
+            if item.symbol in _ANNOTATIONS
+            and item.status == "external"
+            and item.target == item.symbol
         }
         mapping_sources: dict[str, tuple[ModuleDependency, ...]] = {}
-        schema_text = render_schema_types(context.schema, scalars=scalars, enums=enums)
-        symbols = tuple(
-            {
-                *(
-                    symbol
-                    for mapping in scalars
-                    for symbol in (mapping.input, mapping.output)
-                ),
-                *(symbol for _, symbol in enums),
-            }
-        )
-        if symbols:
-            for resolution in resolve_type_symbols(
-                symbols, modules=python_modules, project_id=project_id
-            ):
-                if resolution.status not in {"resolved", "external"}:
-                    raise ValueError(
-                        f"Configured mapping {resolution.symbol!r}: "
-                        f"{resolution.message}"
-                    )
-                mapping_sources[resolution.symbol] = resolution.dependencies
+        for resolution in _symbols:
+            if resolution.symbol not in mappings:
+                continue
+            if resolution.status not in {"resolved", "external"}:
+                raise ValueError(
+                    f"Configured mapping {resolution.symbol!r}: {resolution.message}"
+                )
+            mapping_sources[resolution.symbol] = resolution.dependencies
         if "graphql" in context.schema.type_map:
             raise ValueError("Schema aliases collide with generated factory exports")
         source_maps = SourceMapBuilder(
@@ -1309,6 +1324,7 @@ def _generate_factory_artifacts(
                     _share_editor_leaves=share_leaves,
                     _companion_sources=packed,
                     _editor_validations=_editor_validations,
+                    _symbols=_symbols,
                 )
             )
 
@@ -2743,6 +2759,7 @@ def generate_project_factory_artifacts(
     _editor_companion_file_limit: int | None = None,
     _editor_validations: EditorValidations | None = None,
     _editor_cache: tuple[EditorSchemaCache, EditorSchemaCache] | None = None,
+    _resolver: IncrementalResolver | None = None,
 ) -> FactoryArtifacts:
     """Assemble all configured schemas atomically from trusted captured facts.
 
@@ -2827,6 +2844,16 @@ def generate_project_factory_artifacts(
                 and sum(doc.primary_fragment is not None for doc in docs) <= 1
                 and len({doc.schema_identity for doc in docs}) == 1
             )
+    mappings = {
+        symbol
+        for setting in config.schemas
+        for symbol in _mapping_symbols(setting.scalars, setting.enums)
+    }
+    try:
+        symbols = _factory_symbols(modules, project_id, mappings, _resolver)
+    except (ValueError, RecursionError, KeyError):
+        # Malformed inputs still need the original schema-local diagnostics.
+        symbols = None
     parts = tuple(
         _generate_factory_artifacts(
             schemas[name],
@@ -2848,6 +2875,7 @@ def generate_project_factory_artifacts(
             _companion_sources=companion_sources,
             _editor_validations=_editor_validations,
             _editor_cache=_editor_cache,
+            _symbols=symbols,
         )
         for name in sorted(settings)
     )
