@@ -597,7 +597,9 @@ async function runHost(version: string, suite: string, factorySuite: boolean, te
             else if (entry.isFile() && /\.log$/i.test(entry.name)) {
               const text = await fs.readFile(file, "utf8").catch(() => "");
               const pythonServerLog = /python language server/i.test(entry.name);
-              for (const line of text.split(/\r?\n/)) if (pythonServerLog || /stub.?path|graphql_desk|pyrightconfig|pyproject\.toml/i.test(line)) {
+              for (const line of text.split(/\r?\n/)) if (pythonServerLog ||
+                  (suite === "managedFeedback" && /GraphQL Desk trace|Live typing skipped|Managed Pyright/i.test(line)) ||
+                  /stub.?path|graphql_desk|pyrightconfig|pyproject\.toml/i.test(line)) {
                 pylanceLogLines.push(`${entry.name}: ${line}`);
               }
             }

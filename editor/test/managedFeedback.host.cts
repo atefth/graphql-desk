@@ -42,6 +42,9 @@ export async function run() {
           (nullable ? errors.length === 1 && errors[0].range.start.line === 3 : !errors.length)) return;
       await pause(150);
     } while (Date.now() < until);
+    await fs.writeFile(requiredEnv("GRAPHQL_DESK_RESULT_PATH"), JSON.stringify({
+      outcome: "managed-feedback-timeout", progress: { queryVersion: doc.version, readerVersion: reader.version, nullable },
+    }));
     assert.fail("Expected current managed reader feedback, last response " + last);
   }
   await observe(false);
