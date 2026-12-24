@@ -54,6 +54,22 @@ for (const id of ["graphql-desk.graphql-desk-editor", "ms-python.python", "ms-py
   });
 }
 
+test("managed Doctor needs current reader proof and the pinned package, independently of Pylance", async () => {
+  const f = fixture();
+  f.options.managedPyright = true;
+  f.extensions.delete("ms-python.vscode-pylance");
+  const ready = await f.run();
+  assert.equal(ready.exitCode, 0);
+  assert.match(ready.checks.find(item => item.name === "active-checker")!.message, /GraphQL Desk Pyright/);
+  f.health.runtime.pyright_version = "1.1.413";
+  assert.equal((await f.run()).exitCode, 1);
+  f.health.runtime.pyright_version = "1.1.414";
+  f.options.verifyPublication = async () => ({ ownership: false, current: false });
+  const result = await f.run();
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.checks.find(item => item.name === "active-checker")?.status, "unavailable");
+});
+
 test("untrusted or removed workspaces perform no provider work", async () => {
   for (const untrusted of [true, false]) {
     const f = fixture();

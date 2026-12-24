@@ -41,6 +41,12 @@ worker check, it rechecks successful ownership, then checks trust, workspace
 membership and active versions before returning. No result is cached or written
 to disk.
 
+With managed Pyright enabled (the default), editor Doctor verifies the current
+reader, its open document versions and private import files. It requires the
+selected environment to report Pyright 1.1.414. An active Pylance extension
+cannot substitute for that check. The legacy Pylance path below applies when
+`graphqlDesk.managedPyright` is explicitly disabled.
+
 Only the live host supplies VS Code and active GraphQL Desk, Python, and Pylance
 extension versions, through their public metadata. An installed Pyright or mypy
 distribution is reported separately from the active checker. Pylance activation

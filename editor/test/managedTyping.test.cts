@@ -35,7 +35,8 @@ test("change of import inventory waits for child exit and coalesces pending edit
   const { typing, input, source } = fixture(t);
   const started = signal(), resume = signal(), leaving = signal(), release = signal();
   const roots: string[] = [], published: string[] = [];
-  t.mock.method(pyright, "startManagedPyright", async ({ stubRoot, onSpawn }: Start) => {
+  t.mock.method(pyright, "startManagedPyright", async ({ acquireRoot, onSpawn }: Start) => {
+    const stubRoot = acquireRoot();
     const first = roots.length === 0;
     roots.push(stubRoot);
     const exit = signal();
@@ -81,11 +82,27 @@ test("change of import inventory waits for child exit and coalesces pending edit
   assert.equal(await typing.publish(input), null);
 });
 
+test("a missing checker does not touch an existing reader slot or legacy files", async t => {
+  const { typing, input, source } = fixture(t);
+  const base = path.join(path.dirname(source), ".graphql-desk");
+  for (const dir of ["reader-managed", "live-typings"]) {
+    fs.mkdirSync(path.join(base, dir), { recursive: true });
+    fs.writeFileSync(path.join(base, dir, "keep"), "original");
+  }
+  await assert.rejects(typing.publish(input), pyright.ManagedPyrightSetupError);
+  await typing.close();
+  for (const dir of ["reader-managed", "live-typings"]) {
+    assert.deepEqual(fs.readdirSync(path.join(base, dir)), ["keep"]);
+    assert.equal(fs.readFileSync(path.join(base, dir, "keep"), "utf8"), "original");
+  }
+});
+
 test("a failed launch cannot release imports without proof the child closed", async t => {
   const { typing, input } = fixture(t);
   const exit = signal();
   let folder = "";
-  t.mock.method(pyright, "startManagedPyright", async ({ stubRoot, onSpawn }: Start) => {
+  t.mock.method(pyright, "startManagedPyright", async ({ acquireRoot, onSpawn }: Start) => {
+    const stubRoot = acquireRoot();
     folder = stubRoot;
     onSpawn!(exit.promise);
     throw new Error("failed handshake");
@@ -102,7 +119,8 @@ test("a delayed child exit releases a root even when close cached its timeout", 
   const { typing, input } = fixture(t);
   const exit = signal();
   let folder = "";
-  t.mock.method(pyright, "startManagedPyright", async ({ stubRoot, onSpawn }: Start) => {
+  t.mock.method(pyright, "startManagedPyright", async ({ acquireRoot, onSpawn }: Start) => {
+    const stubRoot = acquireRoot();
     folder = stubRoot;
     onSpawn!(exit.promise);
     let closing: Promise<void> | undefined;
@@ -120,6 +138,7 @@ test("failed creation keeps one retryable inventory while rollback is locked", a
   const { typing, input, source } = fixture(t);
   const base = path.join(path.dirname(source), ".graphql-desk");
   const capture = { ...input, files: [{ relative_path: "graphql_desk-stubs/py.typed", text: "partial\n" }] };
+  t.mock.method(pyright, "startManagedPyright", async ({ acquireRoot }: Start) => { acquireRoot(); assert.fail("unexpected launch"); });
   const write = t.mock.method(fs, "writeFileSync", () => { throw new Error("no space"); });
   const lock = t.mock.method(fs, "unlinkSync", () => { throw new Error("locked"); });
   await assert.rejects(typing.publish(capture), /locked/);
@@ -136,7 +155,8 @@ test("failed creation keeps one retryable inventory while rollback is locked", a
 test("supersession, failed verification and a blocked retirement never permit a second reader", async t => {
   const { typing, input, state, source } = fixture(t);
   let folder = "", launches = 0;
-  t.mock.method(pyright, "startManagedPyright", async ({ stubRoot, onSpawn }: Start) => {
+  t.mock.method(pyright, "startManagedPyright", async ({ acquireRoot, onSpawn }: Start) => {
+    const stubRoot = acquireRoot();
     ++launches;
     folder = stubRoot;
     const exit = signal();

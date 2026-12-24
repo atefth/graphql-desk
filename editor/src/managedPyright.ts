@@ -12,7 +12,7 @@ import {
 type Options = {
   python: string;
   workspace: string;
-  stubRoot: string;
+  acquireRoot(): string;
   isTrusted(): boolean;
   onSpawn?(closed: Promise<void>, pid?: number): Promise<void> | void;
 };
@@ -31,22 +31,35 @@ async function bounded<T>(work: Promise<T>, ms: number) {
 // The caller owns a private, fixed inventory of empty import placeholders.
 // Replace the session before changing the inventory. Only a confirmed process exit
 // releases those paths, never a diagnostics event or a shutdown response.
-export async function startManagedPyright({ python, workspace, stubRoot, isTrusted, onSpawn }: Options) {
+export class ManagedPyrightSetupError extends Error {
+  constructor() {
+    super("GraphQL Desk could not verify Pyright. Install pyright==1.1.414 alongside GraphQL Desk in the selected Python environment, then reload the VS Code window.");
+  }
+}
+
+export async function startManagedPyright({ python, workspace, acquireRoot, isTrusted, onSpawn }: Options) {
   function trusted() {
     try { return isTrusted() === true; } catch { return false; }
   }
-  if (![python, workspace, stubRoot].every(path.isAbsolute) || !trusted()) {
+  if (![python, workspace].every(path.isAbsolute) || !trusted()) {
     throw new Error("Managed Pyright requires a trusted workspace and absolute paths");
   }
-  const { stdout } = await promisify(execFile)(python, ["-I", "-B", "-X", "utf8", "-m", "graphql_desk.managed_pyright"], {
-    cwd: path.dirname(python), windowsHide: true, timeout: 10000, maxBuffer: 65536,
-  });
-  const result = JSON.parse(stdout);
+  let result: { version: string; server: string; sdk: string };
+  try {
+    const { stdout } = await promisify(execFile)(python, ["-I", "-B", "-X", "utf8", "-m", "graphql_desk.managed_pyright"], {
+      cwd: path.dirname(python), windowsHide: true, timeout: 10000, maxBuffer: 65536,
+    });
+    result = JSON.parse(stdout);
+  } catch { throw new ManagedPyrightSetupError(); }
   if (result?.version !== "1.1.414" || typeof result.server !== "string" ||
       typeof result.sdk !== "string" || !path.isAbsolute(result.sdk) || path.basename(result.sdk) !== "graphql_desk" ||
-      !path.isAbsolute(result.server) || path.basename(result.server) !== "langserver.index.js" || !trusted()) {
-    throw new Error("Managed Pyright is unavailable");
+      !path.isAbsolute(result.server) || path.basename(result.server) !== "langserver.index.js") {
+    throw new ManagedPyrightSetupError();
   }
+  if (!trusted()) throw new Error("Managed Pyright startup interrupted");
+  // A missing checker must not create files or recover an older reader's slot.
+  const stubRoot = acquireRoot();
+  if (!path.isAbsolute(stubRoot)) throw new Error("Invalid managed import directory");
   const env = { ...process.env };
   for (const name of Object.keys(env)) {
     if (/^(NODE_OPTIONS|NODE_PATH|ELECTRON_RUN_AS_NODE)$/i.test(name)) delete env[name];
@@ -185,5 +198,5 @@ export async function startManagedPyright({ python, workspace, stubRoot, isTrust
     }));
     return current() && version === expected ? reply : null;
   }
-  return { publish, diagnostics, hover, close };
+  return { publish, diagnostics, hover, close, isCurrent: (expected: number) => current() && !updating && version === expected };
 }

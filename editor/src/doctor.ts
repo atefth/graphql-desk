@@ -16,6 +16,7 @@ type WorkerHealth = {
 };
 type DoctorOptions = {
   folder?: WorkspaceFolder;
+  managedPyright?: boolean;
   workerHealth?: (folder: WorkspaceFolder) => unknown;
   verifyPublication?: (folder: WorkspaceFolder) => unknown;
   isCurrent?: () => boolean | PromiseLike<boolean>;
@@ -61,13 +62,16 @@ function liveVersions(vscode: DoctorHost) {
   };
 }
 
-function versionChecks(versions: ReturnType<typeof liveVersions>) {
+function versionChecks(versions: ReturnType<typeof liveVersions>, managedReady?: boolean) {
   return [
     check("active-editor", versions.vscode && versions.graphql_desk ? "ready" : "unavailable",
       versions.vscode && versions.graphql_desk ? `VS Code ${versions.vscode}; GraphQL Desk ${versions.graphql_desk}.` :
         "Run Doctor from the active GraphQL Desk extension in a supported VS Code host."),
     check("active-python-extension", versions.python ? "ready" : "unavailable", versions.python ?
       `Python extension ${versions.python}.` : "Activate the Python extension and select a Python environment."),
+    managedReady !== undefined ? check("active-checker", managedReady ? "ready" : "unavailable", managedReady ?
+      "GraphQL Desk Pyright 1.1.414 is serving the current snapshot." :
+      "Check pyright==1.1.414 in the selected Python environment and open a project file to refresh live typing.") :
     check("active-checker", versions.pylance ? "ready" : "unavailable", versions.pylance ?
       `Pylance ${versions.pylance} is active; this does not acknowledge a specific typing generation.` :
       "Install or activate Pylance; an installed Pyright distribution does not establish an active editor checker."),
@@ -79,7 +83,7 @@ function versionChecks(versions: ReturnType<typeof liveVersions>) {
  * verifyPublication rechecks the selected owned artifacts against this session.
  * isCurrent must revalidate the same source/config/schema/interpreter observation.
  */
-async function collectEditorDoctor(vscode: DoctorHost, { folder, workerHealth, verifyPublication, isCurrent }: DoctorOptions = {}) {
+async function collectEditorDoctor(vscode: DoctorHost, { folder, managedPyright, workerHealth, verifyPublication, isCurrent }: DoctorOptions = {}) {
   const unavailable = (message: string) => ({ checks: [check("live-bridge", "unavailable", message)], runtime: null,
     versions: liveVersions(vscode), exitCode: 1 });
   if (!trusted(vscode)) return unavailable("Trust the workspace before running editor Doctor.");
@@ -116,12 +120,14 @@ async function collectEditorDoctor(vscode: DoctorHost, { folder, workerHealth, v
       typeof publication.ownership === "boolean" && typeof publication.current === "boolean";
     checks.push(check("generated-ownership", verified && publication.ownership ? "ready" : "unavailable",
       verified && publication.ownership ? "Selected generated artifacts and effective import ownership are verified." :
+        managedPyright ? "No current managed reader with verified import files is available." :
         "Generated artifacts or the effective stub path are unverified; resolve ownership or recovery before retrying."));
     checks.push(check("live-bridge", verified && publication.ownership && publication.current ? "ready" : "degraded",
       verified && publication.ownership && publication.current ?
         "This editor session selected a verified generation matching its current captured inputs." :
         "No verified current publication is selected; refresh GraphQL Desk and run Doctor again."));
-    checks.push(...versionChecks(versions));
+    checks.push(...versionChecks(versions, managedPyright ?
+      !!(verified && publication.ownership && publication.current && runtime.pyright_version === "1.1.414") : undefined));
     return { checks, runtime, versions,
       exitCode: Number(checks.some(item => item.status !== "ready")) };
   } catch {

@@ -233,6 +233,7 @@ async function runHost(version: string, suite: string, factorySuite: boolean, te
   const profileSettings = path.join(profile, "User");
   await fs.mkdir(profileSettings, { recursive: true });
   await fs.writeFile(path.join(profileSettings, "settings.json"), JSON.stringify({
+    ...(suite === "managedFeedback" ? {} : { "graphqlDesk.managedPyright": false }),
     "extensions.autoUpdate": "off",
     "extensions.autoCheckUpdates": false,
     "telemetry.telemetryLevel": "off",
@@ -242,7 +243,7 @@ async function runHost(version: string, suite: string, factorySuite: boolean, te
     "files.autoSave": "off",
     "python.defaultInterpreterPath": python,
     "graphqlDesk.pythonPath": factorySuite || suite === "standaloneDocuments" || suite === "managedFeedback" ? python : "",
-    ...(suite === "managedFeedback" ? { "graphqlDesk.managedPyright": true, "python.analysis.stubPath": "custom" } : {}),
+    ...(suite === "managedFeedback" ? { "python.analysis.stubPath": "custom" } : {}),
     "python.experiments.enabled": false,
     "python.analysis.aiHoverSummaries": false,
     ...(suite === "ownedAnalysis" ? { "python.analysis.typeCheckingMode": "strict", "python.analysis.stubPath": stubRoot } : {}),
@@ -597,7 +598,9 @@ async function runHost(version: string, suite: string, factorySuite: boolean, te
             else if (entry.isFile() && /\.log$/i.test(entry.name)) {
               const text = await fs.readFile(file, "utf8").catch(() => "");
               const pythonServerLog = /python language server/i.test(entry.name);
-              for (const line of text.split(/\r?\n/)) if (pythonServerLog || /stub.?path|graphql_desk|pyrightconfig|pyproject\.toml/i.test(line)) {
+              for (const line of text.split(/\r?\n/)) if (pythonServerLog ||
+                  (suite === "managedFeedback" && /GraphQL Desk trace|Live typing skipped|Managed Pyright/i.test(line)) ||
+                  /stub.?path|graphql_desk|pyrightconfig|pyproject\.toml/i.test(line)) {
                 pylanceLogLines.push(`${entry.name}: ${line}`);
               }
             }

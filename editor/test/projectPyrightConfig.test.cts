@@ -62,7 +62,7 @@ type TestWindow = {
   onDidChangeVisibleTextEditors?: () => { dispose(): void };
 };
 type TestConfig = {
-  get(name: string, fallback?: SettingValue): SettingValue;
+  get(name: string, fallback?: SettingValue): SettingValue | false;
   inspect(name?: string): PythonLayers;
   update(name: string, value: SettingValue, target?: number): Promise<void>;
 };
@@ -629,7 +629,10 @@ function fixture(t: test.TestContext, { json, toml, dirty = false, pythonStubPat
     workspace: {
       isTrusted: true,
       workspaceFolders: [folder],
-      getConfiguration: (_section?: string, _uri?: TestUri) => pythonConfiguration,
+      // Project stubPath ownership is exercised only by the explicit Pylance mode.
+      getConfiguration: (section?: string, _uri?: TestUri) => section === "graphqlDesk"
+        ? { ...pythonConfiguration, get: (name: string, fallback?: SettingValue) => name === "managedPyright" ? false : fallback }
+        : pythonConfiguration,
       workspaceFile: undefined as TestUri | undefined,
       onDidChangeWorkspaceFolders: undefined as (() => { dispose(): void }) | undefined,
       onDidChangeConfiguration(listener: ConfigurationListener) { configurationListeners.add(listener); return { dispose: () => configurationListeners.delete(listener) }; },
