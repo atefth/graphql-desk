@@ -215,6 +215,7 @@ def registered_document_validator(
             original_owner=original_owner,
             client_directives=client_directives,
             include_deprecations=include_deprecations,
+            editor=reuse is not None,
         )
         if not diagnostics and reuse is not None:
             reuse.remember(document, context, client_directives)
@@ -271,6 +272,7 @@ def _validate_registered_document(
     original_owner: Callable[[DocumentIdentity, IndexedDocument], _OriginalOwner],
     client_directives: tuple[str, ...],
     include_deprecations: bool,
+    editor: bool = False,
 ) -> tuple[GraphDiagnostic, ...]:
     identity = DocumentIdentity(document.call.module, document.call.range)
     if owners.get(identity) != document:
@@ -303,7 +305,10 @@ def _validate_registered_document(
     errors = (
         (error, "graphql-validation")
         for error in validate_document(
-            context.schema, validated, client_directives=client_directives
+            context.schema,
+            validated,
+            client_directives=client_directives,
+            _editor=editor,
         )
     )
     warnings = (

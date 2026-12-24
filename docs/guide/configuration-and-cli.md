@@ -138,13 +138,58 @@ Other implemented settings:
 | `authoring_roots` | Dedicated selected source roots excluded from a source-free persisted build. |
 | `schema_refresh_interval` | Zero by default; positive seconds enable trusted remote polling. |
 | `disable_preprocessing` | Accepted generation metadata; current Python output types/bytes do not change. |
-| `cache_enabled`, `cache_output` | Reserved for optional persistent acceleration; enabling the unsupported cache fails explicitly. |
+| `cache_enabled`, `cache_output` | [Optional saved type cache](#saved-type-cache). Disabled by default. When enabled, each schema needs a distinct project-local JSON path outside the generated package. |
 
 Unknown keys and substitutions are rejected. Python uses call expressions, not
 tagged templates; `templateIsCallExpression=false` is rejected. The
 [configuration implementation](../implementation/configuration.md) and
 [canonical contract](../contracts/config-cli-and-lifecycle.md) give the complete
 validation and precedence rules.
+
+## Saved type cache
+
+For repeated generation on an unchanged project, add these settings under
+`[tool.graphql-desk]` alongside your existing schema and output settings.
+
+```toml
+cache_enabled = true
+cache_output = ".graphql-desk/cache/default.json"
+```
+
+With named schemas keep `cache_enabled` at project level and put a different
+`cache_output` in each schema entry. Warm the package and its indexes together.
+For a project with `schema_output = "api_generated/default.pyi"`, run
+
+```console
+graphql-desk turbo -c pyproject.toml -o .graphql-desk/cache/default.json -w
+graphql-desk generate-output --output api_generated/default.pyi
+```
+
+`generate turbo` is an alias for `turbo`. Use `--config` (`-c`) to select the
+project. Omit `--output` (`-o`) to write all selected indexes, even when stdout
+is redirected. An explicit path must match one configured cache destination.
+Use `--schema` to select one schema. As with ordinary generation, that selection
+replaces the whole owned package. Use the same selection on subsequent calls.
+
+`turbo` generates the type package and records its manifest digest and a combined
+input digest in each versioned JSON index. Generation verifies the package files
+against the manifest before reuse. The input digest covers the generator source,
+Python and graphql-core versions, effective configuration including scalar mappings,
+schema contents and every selected Python and standalone source including fragments.
+Schema loading still occurs. A change to any input invalidates the package as a
+unit. The index contains no Python code, schema text, operations or credentials.
+
+After a change, ordinary generation falls back to rendering. Run `turbo` again to
+refresh the indexes. Missing or corrupt indexes also fall back to rendering.
+An unrecognized cache file or a changed generated file is preserved. Cache
+publication can fail after package publication. Fix the destination and run
+`turbo` again. The terminal `doctor` reports index availability without writing.
+Only generation verifies freshness.
+
+Errors prevent warming. Warnings skip publication and `--fail-on-warn` (`-w`)
+makes them fail the command. If caching is disabled, `turbo` reports that it
+is disabled. Remove `cache_enabled` to return to ordinary generation.
+Redirected single-stub output, live typing and inference work without the index.
 
 ## Optional standalone GraphQL documents
 
@@ -223,6 +268,7 @@ on the applicable subcommand; `init` instead takes an existing directory.
 | --- | --- |
 | `init [directory]` | WIP interactive setup with preview/confirmation. Preserves unrelated TOML; no installs or generated package creation. |
 | `generate-output --output api_generated/default.pyi` | Generates the configured schema/factory/result/variable/source companions. Explicit output must match the selected schema path. |
+| `turbo`, `generate turbo` | [Warm the saved type cache](#saved-type-cache) and generate the selected package. |
 | `generate-schema INPUT [--output schema.graphql]` | Converts SDL/introspection JSON or downloads a URL to SDL. Repeat `--header 'Name: value'` when needed. |
 | `generate-persisted` | Writes configured server manifests and ID-only typed bindings; see the release guide. |
 | `check` | Source/schema diagnostics. `--level` filters display only; errors still fail. `--fail-on-warn` also fails warnings. |

@@ -9,19 +9,23 @@ from typing import Literal
 
 from graphql import (
     DocumentNode,
+    FieldNode,
     FragmentDefinitionNode,
+    FragmentSpreadNode,
     GraphQLError,
     GraphQLSchema,
+    InlineFragmentNode,
+    ListTypeNode,
+    NamedTypeNode,
+    NonNullTypeNode,
     OperationDefinitionNode,
-    ParallelVisitor,
+    SelectionSetNode,
     TypeInfo,
-    TypeInfoVisitor,
     ValidationContext,
     assert_valid_schema,
     parse,
     print_ast,
     validate,
-    visit,
 )
 from graphql.validation.rules.fragments_on_composite_types import (
     FragmentsOnCompositeTypesRule,
@@ -53,19 +57,61 @@ _RULES = (
     NoFragmentCyclesRule,
 )
 
-# These five rules read type references and spread ancestry. Names are read
-# directly on their owners. No rule inspects argument values or directives.
-_FRAGMENT_KEYS: dict[str, tuple[str, ...]] = {
-    "document": ("definitions",),
-    "operation_definition": ("variable_definitions", "selection_set"),
-    "fragment_definition": ("variable_definitions", "type_condition", "selection_set"),
-    "variable_definition": ("type",),
-    "list_type": ("type",),
-    "non_null_type": ("type",),
-    "selection_set": ("selections",),
-    "field": ("selection_set",),
-    "inline_fragment": ("type_condition", "selection_set"),
-}
+
+class _FragmentChecks:
+    """Run the five pinned rules only at type references and spread ancestors."""
+
+    def __init__(self, schema: GraphQLSchema, document: DocumentNode) -> None:
+        def stop(error: GraphQLError) -> None:
+            raise error
+
+        self.info = TypeInfo(schema)
+        context = ValidationContext(schema, document, self.info, stop)
+        self.types = KnownTypeNamesRule(context)
+        self.composites = FragmentsOnCompositeTypesRule(context)
+        self.names = KnownFragmentNamesRule(context)
+        self.spreads = PossibleFragmentSpreadsRule(context)
+        self.cycles = NoFragmentCyclesRule(context)
+
+    def check(self, node: _Executable) -> None:
+        self.info.enter(node)
+        # _parse excludes SDL, so the type-name rule needs no SDL ancestry.
+        for variable in node.variable_definitions or ():
+            name = variable.type
+            while isinstance(name, (ListTypeNode, NonNullTypeNode)):
+                name = name.type
+            assert isinstance(name, NamedTypeNode)
+            self.types.enter_named_type(name, None, variable, None, [])
+        if isinstance(node, FragmentDefinitionNode):
+            self.types.enter_named_type(node.type_condition, None, node, None, [])
+            self.composites.enter_fragment_definition(node)
+            self.cycles.enter_fragment_definition(node)
+        self.selections(node.selection_set)
+        self.info.leave(node)
+
+    def selections(self, selections: SelectionSetNode) -> None:
+        self.info.enter_selection_set(selections)
+        for node in selections.selections:
+            if isinstance(node, FieldNode):
+                if node.selection_set:
+                    self.info.enter_field(node)
+                    self.selections(node.selection_set)
+                    self.info.leave_field()
+            elif isinstance(node, FragmentSpreadNode):
+                self.names.enter_fragment_spread(node)
+                self.spreads.enter_fragment_spread(node)
+            else:
+                assert isinstance(node, InlineFragmentNode)
+                self.info.enter_inline_fragment(node)
+                if node.type_condition:
+                    self.types.enter_named_type(
+                        node.type_condition, None, node, None, []
+                    )
+                self.composites.enter_inline_fragment(node)
+                self.spreads.enter_inline_fragment(node)
+                self.selections(node.selection_set)
+                self.info.leave_inline_fragment()
+        self.info.leave_selection_set()
 
 
 def _fragment_errors(
@@ -73,16 +119,14 @@ def _fragment_errors(
 ) -> list[GraphQLError]:
     if compact:
         assert_valid_schema(schema)
-        info = TypeInfo(schema)
-
-        def stop(error: GraphQLError) -> None:
-            raise error
-
-        context = ValidationContext(schema, document, info, stop)
-        rules = ParallelVisitor([rule(context) for rule in _RULES])
+        checks = _FragmentChecks(schema, document)
         try:
-            visit(document, TypeInfoVisitor(info, rules), _FRAGMENT_KEYS)
-        except GraphQLError:
+            for node in document.definitions:
+                assert isinstance(
+                    node, (OperationDefinitionNode, FragmentDefinitionNode)
+                )
+                checks.check(node)
+        except (GraphQLError, RecursionError):
             # Delegate error ordering, locations and the error cap to graphql-core.
             pass
         else:
@@ -489,7 +533,7 @@ def _index_fragments(
                         (item.target, False) for item in reversed(call.fragments)
                     )
                     continue
-                local = parsed[identity]
+                local = parsed.pop(identity)
                 nodes = list(local.nodes)
                 facts = list(local.facts)
                 fragments = {
@@ -642,7 +686,8 @@ def _index_fragments(
                         )
                     ),
                 )
-                completed[identity] = document, tuple(nodes)
+                # Only fragment-only documents can supply nodes to later calls.
+                completed[identity] = document, None if local.selected else tuple(nodes)
             except _Invalid as error:
                 failed.add(identity)
                 diagnostics.append(error.diagnostic)

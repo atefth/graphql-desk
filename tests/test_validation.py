@@ -1,6 +1,7 @@
 """Shared directive/fragment policy retains ordinary validation and AST origins."""
 
 import unittest
+from unittest.mock import patch
 
 from graphql import FieldNode, Source, build_schema, parse
 
@@ -8,6 +9,45 @@ from graphql_desk.validation import validate_document
 
 
 class ValidationTests(unittest.TestCase):
+    def test_editor_checks_variables_in_the_operation_walk(self) -> None:
+        schema = build_schema(
+            "input Filter { ids: [ID!]! } "
+            "type Query { find(filter: Filter, id: ID! = 1): String }"
+        )
+        document = parse(
+            "query Q($id: ID, $ids: [ID!]!, $show: Boolean!) { "
+            "result: find(id: $id, filter: {ids: $ids}) @include(if: $show) }"
+        )
+        with (
+            patch("graphql_desk.validation.validate") as fallback,
+            patch("graphql.validation.validation_context.visit") as second_walk,
+        ):
+            self.assertEqual(validate_document(schema, document, _editor=True), ())
+        fallback.assert_not_called()
+        second_walk.assert_not_called()
+
+    def test_editor_matches_full_validation_for_operations_and_imported_uses(
+        self,
+    ) -> None:
+        schema = build_schema("type Query { value(id: ID!): String }")
+        for text, valid in (
+            ("query A($x: ID!) { ...F } fragment F on Query { value(id: $x) }", True),
+            ("query A($x: ID) { ...F } fragment F on Query { value(id: $x) }", False),
+            ("query A($x: ID!) { value(id: $x) } query B { value(id: 1) }", True),
+            ("query A($x: ID!) { value(id: $x) } query B { value(id: $x) }", False),
+            ("query A($x: ID!) { value(id: 1) }", False),
+            ("query A($x: ID) { value(id: $x) }", False),
+            ("{ v: value(id: 1) v: value(id: 2) }", False),
+            ("{ " + " ".join(f"bad{i}" for i in range(110)) + " }", False),
+        ):
+            with self.subTest(text=text):
+                document = parse(text)
+                expected = validate_document(schema, document)
+                self.assertEqual(not expected, valid)
+                self.assertEqual(
+                    validate_document(schema, document, _editor=True), expected
+                )
+
     def test_client_names_only_suppress_unknown_directive_errors(self) -> None:
         schema = build_schema("type Query { value: String }")
         source = Source("{ missing @client @local }", name="original.graphql")

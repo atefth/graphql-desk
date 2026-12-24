@@ -51,11 +51,28 @@ def map_source_io(
     workers = _SOURCE_READ_WORKERS
     if workers == 1 or len(items) < _SOURCE_READ_BATCH:
         return map(read, items)
-    rows: list[_Result] = []
+    rows: list[_Result | None] = [None] * len(items)
+
+    def fill(indices: range) -> tuple[int, Exception] | None:
+        for index in indices:
+            try:
+                rows[index] = read(items[index])
+            except Exception as error:
+                return index, error
+        return None
+
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for start in range(0, len(items), _SOURCE_READ_BATCH):
-            rows.extend(pool.map(read, items[start : start + _SOURCE_READ_BATCH]))
-    return rows
+            # One task per worker, with adjacent reads in different tasks.
+            stop = min(start + _SOURCE_READ_BATCH, len(items))
+            stripes = (
+                range(first, stop, workers)
+                for first in range(start, min(start + workers, stop))
+            )
+            failures = [f for f in pool.map(fill, stripes) if f is not None]
+            if failures:
+                raise min(failures, key=lambda failure: failure[0])[1]
+    return cast(list[_Result], rows)
 
 
 @dataclass(frozen=True)

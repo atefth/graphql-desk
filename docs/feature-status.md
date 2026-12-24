@@ -88,7 +88,7 @@ Persisted operations and independent editor conveniences are **required** and be
 | Extra | Status / classification |
 |---|---|
 | Standalone `.graphql` authoring/discovery | Optional extra; not started. Embedded static Python remains required |
-| Persistent turbo cache and its CLI | Optional extra; not started. Correct live inference and incremental recomputation cannot depend on it |
+| Persistent turbo cache and its CLI | [Optional saved package reuse](guide/configuration-and-cli.md#saved-type-cache) with a versioned index. Live inference remains independent. |
 | Saved client/model generation | Separate optional integration/evaluation; not implemented. Turms/Ariadne research does not select a backend. Isolate tools; Ariadne0.19 cannot share core3.3 environment |
 | Additional editors/unclaimed platforms | Optional evaluation only; no support promise without tests. Browser-only constraints and remote-host verification remain explicit |
 

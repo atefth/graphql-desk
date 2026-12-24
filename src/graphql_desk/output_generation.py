@@ -24,8 +24,8 @@ def publish_output_package(
     *,
     generated_package: str,
     disable_preprocessing: bool,
-) -> None:
-    """Atomically replace only a verified GraphQL Desk-owned package tree."""
+) -> str:
+    """Publish an owned package and return the exact committed manifest digest."""
     paths = _validated_files(files)
     if _MANIFEST in paths:
         raise ValueError("Generated output cannot replace its ownership manifest")
@@ -51,7 +51,7 @@ def publish_output_package(
         **files,
         _MANIFEST: json.dumps(manifest, sort_keys=True, indent=2) + "\n",
     }
-    _validate_existing(root, generated_package)
+    verified_manifest(root, generated_package)
     root = root.absolute()
     root.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(
@@ -69,7 +69,7 @@ def publish_output_package(
             if root.exists():
                 # Recheck immediately before the directory swap. A user may
                 # have changed generated files while the replacement was staged.
-                _validate_existing(root, generated_package)
+                verified_manifest(root, generated_package)
                 backup_directory = Path(
                     tempfile.mkdtemp(prefix=".graphql-desk-previous-", dir=root.parent)
                 )
@@ -126,6 +126,7 @@ def publish_output_package(
             raise
         if backup_directory is not None:
             shutil.rmtree(backup_directory)
+    return hashlib.sha256(contents[_MANIFEST].encode()).hexdigest()
 
 
 def _validated_files(files: Mapping[str, str]) -> set[str]:
@@ -150,21 +151,22 @@ def _validated_files(files: Mapping[str, str]) -> set[str]:
     return paths
 
 
-def _validate_existing(root: Path, generated_package: str) -> None:
+def verified_manifest(root: Path, generated_package: str) -> str | None:
     root = root.absolute()
     if not root.exists():
-        return
+        return None
     if not root.is_dir() or root.is_symlink():
         raise ValueError("Generated package is not a safe directory")
     manifest_path = root / _MANIFEST
     if not manifest_path.exists():
         if any(root.iterdir()):
             raise ValueError("Generated package is not GraphQL Desk-owned")
-        return
+        return None
     if manifest_path.is_symlink() or not manifest_path.is_file():
         raise ValueError("Generated package manifest is not a regular file")
     try:
-        value = cast(object, json.loads(manifest_path.read_text(encoding="utf-8")))
+        raw = manifest_path.read_bytes()
+        value = cast(object, json.loads(raw.decode("utf-8")))
     except (OSError, UnicodeError, json.JSONDecodeError):
         raise ValueError("Generated package manifest is invalid") from None
     if not isinstance(value, dict):
@@ -224,3 +226,4 @@ def _validate_existing(root: Path, generated_package: str) -> None:
             or hashlib.sha256(target.read_bytes()).hexdigest() != digest
         ):
             raise ValueError("Generated package changed; preserved")
+    return hashlib.sha256(raw).hexdigest()

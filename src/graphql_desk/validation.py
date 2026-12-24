@@ -5,15 +5,25 @@ import re
 from graphql import (
     DirectiveNode,
     DocumentNode,
+    FragmentDefinitionNode,
     GraphQLError,
     GraphQLSchema,
     KnownDirectivesRule,
     Node,
     NoUnusedFragmentsRule,
+    OperationDefinitionNode,
+    ParallelVisitor,
+    TypeInfo,
+    TypeInfoVisitor,
+    ValidationContext,
+    assert_valid_schema,
     specified_rules,
     validate,
+    visit,
 )
+from graphql.language.ast import QUERY_DOCUMENT_KEYS
 from graphql.validation.rules.custom.no_deprecated import NoDeprecatedCustomRule
+from graphql.validation.validation_context import VariableUsage, VariableUsageVisitor
 
 # GraphQLSP's pinned built-in unknown-directive suppression list.
 _CLIENT_DIRECTIVES = frozenset(
@@ -38,11 +48,36 @@ _CLIENT_DIRECTIVES = frozenset(
 )
 
 
+# The pinned rules read names and aliases on their owners. graphql-core also
+# excludes descriptions from validation, since they are not input literals.
+_EDITOR_KEYS = {
+    kind: tuple(k for k in keys if k not in ("name", "alias", "description"))
+    for kind, keys in QUERY_DOCUMENT_KEYS.items()
+}
+
+
+class _EditorContext(ValidationContext):
+    variables: VariableUsageVisitor
+
+    def get_variable_usages(
+        self, node: OperationDefinitionNode | FragmentDefinitionNode
+    ) -> list[VariableUsage]:
+        # At operation exit the parallel visitor has seen exactly the first
+        # operation. graphql-core appends referenced fragment uses to this copy.
+        if (
+            isinstance(node, OperationDefinitionNode)
+            and node is self.document.definitions[0]
+        ):
+            return self.variables.usages.copy()
+        return super().get_variable_usages(node)
+
+
 def validate_document(
     schema: GraphQLSchema,
     document: DocumentNode,
     *,
     client_directives: tuple[str, ...] = (),
+    _editor: bool = False,
 ) -> tuple[GraphQLError, ...]:
     """Validate supplied AST nodes, preserving their original source locations.
 
@@ -72,17 +107,35 @@ def validate_document(
                 return
             super().enter_directive(node, key, parent, path, ancestors)
 
-    return tuple(
-        validate(
-            schema,
-            document,
-            [
-                KnownClientDirectives if rule is KnownDirectivesRule else rule
-                for rule in specified_rules
-                if rule is not NoUnusedFragmentsRule
-            ],
+    rules = [
+        KnownClientDirectives if rule is KnownDirectivesRule else rule
+        for rule in specified_rules
+        if rule is not NoUnusedFragmentsRule
+    ]
+    if (
+        _editor
+        and document.definitions
+        and isinstance(document.definitions[0], OperationDefinitionNode)
+    ):
+        assert_valid_schema(schema)
+        info = TypeInfo(schema)
+
+        def stop(error: GraphQLError) -> None:
+            raise error
+
+        context = _EditorContext(schema, document, info, stop)
+        context.variables = VariableUsageVisitor(info)
+        visitors = ParallelVisitor(
+            [context.variables, *(rule(context) for rule in rules)]
         )
-    )
+        try:
+            visit(document, TypeInfoVisitor(info, visitors), _EDITOR_KEYS)
+        except GraphQLError:
+            # Keep graphql-core's diagnostic ordering, locations and error cap.
+            pass
+        else:
+            return ()
+    return tuple(validate(schema, document, rules))
 
 
 def validate_deprecations(

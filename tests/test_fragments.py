@@ -442,6 +442,11 @@ class FragmentTests(unittest.TestCase):
             "query { user { ...Missing } }",
             "query { user { ... on Missing { id } } }",
             "query { user { ... on String { id } } }",
+            "fragment F on Missing { id }",
+            "fragment F on String { id }",
+            "query { node { ... on User { ... { ... on Org { title } } } } }",
+            "query { node { ... on User { id } } user { ... on Org { title } } }",
+            "fragment F on Node { ... on User { friend { ...Missing } } }",
             "query { user { alias: friend { ...F } } } fragment F on Org { title }",
             "fragment F on User { ...G } fragment G on User { ...F }",
             "query { user { " + " ".join(f"...Bad{i}" for i in range(110)) + " } }",
@@ -458,7 +463,8 @@ class FragmentTests(unittest.TestCase):
 
         # A valid path must not also pay for a second, complete traversal.
         source = (
-            "query Q($show: Boolean!) { user { ...F @include(if: $show) } } "
+            "query Q($show: Boolean!) { user { ...F @include(if: $show) } "
+            "node { ... on User { name } ... on Org { title } } } "
             "fragment F on Node { ... on User { friend { id } } }"
         )
         sources = self.resolve(module("q", f"q=graphql({source!r})"))

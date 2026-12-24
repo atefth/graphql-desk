@@ -15,7 +15,7 @@ Precedence: command options override their corresponding project keys for that c
 | `generated_package` | `graphql_desk_generated`, importable package directory under the project root; require a valid Python package identifier and reject paths outside the project | Python generated schema/factory binding |
 | `schema_output` | Required for configured editor/type generation: explicit writable `.pyi` path inside `generated_package`; one-off stdout/schema conversion may omit it | `tadaOutputLocation`; Python schema metadata/type output |
 | `persisted_output` | Absent; required when generation has no explicit output/stdout destination | `tadaPersistedLocation` |
-| `cache_enabled` | `false`; optional acceleration only; enabling before support exists produces an explicit configuration error | Optional persistent cache |
+| `cache_enabled` | `false` by default. Enabled projects must configure each index. | Optional persistent cache |
 | `cache_output` | Absent; required if optional persistent cache is enabled | `tadaTurboLocation`; optional acceleration only |
 | `template` | Absent; additional imported callable identity to recognize alongside supported graphql factories; resolution must not execute imports | Additional authoring callable, retained in Python form |
 | `track_field_usage` | `true` | `trackFieldUsage` |
@@ -43,7 +43,7 @@ Executable: `graphql-desk`; equivalent `python -m graphql_desk`. `--config/-c` r
 | `scan` | `scan --config/-c --format/-f json --graph --output/-o --fail-on-warn/-w`; interactive terminal report otherwise; pipe/output implies JSON, graph implies machine graph. Experimental-equivalent maturity |
 | `init [dir]` | `init [dir]`; directory defaults cwd; writes minimal schema/output config and setup instructions without overwriting existing keys/files; conflicts abort with a proposed edit. Upstream WIP-equivalent setup, no silent package installation |
 | `doctor` | `doctor --config/-c`; checks effective config, schema access, interpreter/checker/editor versions, mapping declarations and source-visible mapped symbols, stub import ownership and bridge health; redacted actionable report, failure exit nonzero. Upstream WIP-equivalent |
-| `turbo`, `generate turbo` | Optional only. If delivered, `turbo --config/-c --output/-o --fail-on-warn/-w`; disabled/enabled identical semantic output. Until delivered clearly report unsupported optional acceleration; no impact on parity release eligibility |
+| `turbo`, `generate turbo` | Optional [saved package acceleration](../guide/configuration-and-cli.md#saved-type-cache) with `--config/-c`, `--output/-o`, `--fail-on-warn/-w`. Enabled and disabled generation must agree. Disabled or unavailable acceleration has explicit diagnostics. |
 
 For scalar and enum mappings, `doctor` checks symbols in configured project sources first, then reads matching `.pyi`/`.py` files from the running interpreter's import paths. It recognizes PEP 561 `*-stubs` packages, respects complete versus explicitly partial stub packages, and never imports configured application modules. The editor performs the same bounded capture for configured mapping symbols and imported external class bases in captured project sources. Binary-only symbols, unsupported namespace-only stub packages, and symbols without inspectable source remain unverified; static class declarations prove availability, not checker assignability or runtime identity.
 

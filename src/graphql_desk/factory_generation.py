@@ -1640,11 +1640,7 @@ def _generate_factory_artifacts(
                     inputs, outputs, _ = mapped_type_declarations(
                         context.schema, scalars, enums
                     )
-                    reserved = (
-                        set(context.schema.type_map)
-                        | set(inputs.values())
-                        | set(outputs.values())
-                    )
+                    reserved = set(inputs.values()) | set(outputs.values())
                     generated = {
                         name + "Identity",
                         name + "FragmentRef",
@@ -1664,7 +1660,9 @@ def _generate_factory_artifacts(
                             )
                         ),
                     }
-                    if reserved & generated:
+                    if reserved & generated or any(
+                        symbol in context.schema.type_map for symbol in generated
+                    ):
                         raise ValueError(
                             "Schema aliases collide with fragment helper declarations"
                         )

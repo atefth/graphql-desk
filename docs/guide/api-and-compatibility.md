@@ -32,11 +32,14 @@ An arbitrary client method does not infer these generics automatically; use an
 explicit typed adapter such as the [worked bindings](../../scripts/client_bindings.py).
 
 The callable CLI surface in `graphql_desk.cli` includes `check`, `generate_output`,
-`generate_persisted`, `generate_schema`, their structured error types, and
+`generate_persisted`, `generate_schema`, `generate_turbo`, their structured errors, and
 `main(argv) -> int`. `check` returns diagnostics; generators return `None` or raise
 sanitized structured errors. `graphql_desk.scan.scan_project` returns an
-experimental project report. Imports do not dispatch commands. Optional turbo
-commands are not implemented just because the target contract names them.
+experimental project report. Imports do not dispatch commands.
+
+`generate_turbo(config=None, schema=None, output=None, fail_on_warn=False, environment=None)`
+takes keyword arguments and raises `OutputGenerationError` on failure.
+Its `diagnostics` tuple includes setup errors for disabled or unavailable caching.
 
 ## Advanced internal utilities
 
@@ -144,7 +147,7 @@ The old writer is retired. Turning off GraphQL Desk’s checker leaves GraphQL
 editing available without live Python feedback from GraphQL Desk.
 
 To opt into standalone `.graphql` files, [list them in the project configuration](configuration-and-cli.md#optional-standalone-graphql-documents).
-Persistent turbo caching remains unsupported. The
+The [saved type cache](configuration-and-cli.md#saved-type-cache) is optional. The
 [saved model evaluation](../../examples/saved-generator-evaluation/evidence.json)
 is separate from core generation. Neither Ariadne Codegen nor Turms is a
 required backend.

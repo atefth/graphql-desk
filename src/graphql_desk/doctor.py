@@ -9,6 +9,7 @@ from typing import Literal, TypedDict
 
 from graphql import GraphQLSchema
 
+from . import turbo
 from .config import ProjectConfig, SchemaConfig
 from .editor_analysis import EditorAnalysis
 from .editor_snapshot import ConfigurationDiagnostic, EditorSnapshot
@@ -521,6 +522,24 @@ def collect_project_health(
         )
     )
     for schema in schemas:
+        if schema.cache_output is not None:
+            status: Literal["ready", "degraded"] = "ready"
+            message = "Turbo is disabled. Generation does not require a cache."
+            if config.cache_enabled:
+                try:
+                    snapshot = turbo.read_index(schema.cache_output)
+                except (ValueError, RuntimeError, OSError):
+                    snapshot = None
+                if snapshot is None:
+                    status = "degraded"
+                    message = "Index unavailable. Check cache_output and run turbo."
+                else:
+                    message = (
+                        "Index present. Generation verifies freshness before reuse."
+                    )
+            checks.append(
+                _check(f"turbo.{schema.name}", status, message, config.path.as_uri())
+            )
         try:
             loaded = (
                 load_local_schema(schema.origin.local_path)

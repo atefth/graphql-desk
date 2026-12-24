@@ -17,6 +17,7 @@ from graphql_desk.cli import (
     PersistedGenerationError,
     generate_output,
     generate_persisted,
+    generate_turbo,
     main,
 )
 from graphql_desk.persisted import editor_sha256_id, manifest_document_bytes
@@ -125,6 +126,164 @@ class CLITests(unittest.TestCase):
         self.assertIn("configuration: unavailable", err)
         self.assertNotIn("PRIVATE_MARKER", err)
 
+    def test_turbo_reuses_only_exact_inputs_and_intact_outputs(self) -> None:
+        original = self.config.read_text("utf8")
+        enabled = original + 'cache_enabled=true\ncache_output="cache/types.json"\n'
+        package = self.root / "graphql_desk_generated"
+        cache = self.root / "cache/types.json"
+        fragment = self.root / "card.py"
+        source = self.root / "queries.py"
+        factory = "from graphql_desk_generated.default import graphql\n"
+        fragment.write_text(
+            factory + 'card = graphql("fragment Card on Query { title }")\n', "utf8"
+        )
+        query = (
+            factory
+            + 'from card import card\nq = graphql("query Q { ...Card }", (card,))\n'
+        )
+        source.write_text(query, "utf8")
+
+        def files() -> dict[Path, bytes]:
+            return {
+                p.relative_to(package): p.read_bytes()
+                for p in package.rglob("*")
+                if p.is_file()
+            }
+
+        generate_output(config=self.config)
+        baseline = files()
+        self.assertIn("disabled", self.invoke(["turbo"])[2])
+        self.assertFalse(cache.exists())
+        self.config.write_text(enabled, "utf8")
+        self.assertIn("Index unavailable", self.invoke(["doctor"])[2])
+        self.assertFalse(cache.exists())
+        self.assertEqual(
+            self.invoke(
+                ["generate", "turbo", "-c", str(self.config), "-o", str(cache), "-w"]
+            ),
+            (0, "", ""),
+        )
+        self.assertEqual(files(), baseline)
+        self.assertIn("Index present", self.invoke(["doctor"])[2])
+        self.assertNotIn("Card", cache.read_text("utf8"))
+        with patch(
+            "graphql_desk.cli.generate_project_factory_artifacts",
+            side_effect=AssertionError("cache miss"),
+        ):
+            generate_output(config=self.config)
+        self.assertEqual(files(), baseline)
+
+        from graphql_desk.factory_generation import generate_project_factory_artifacts
+
+        with patch(
+            "graphql_desk.cli.generate_project_factory_artifacts",
+            wraps=generate_project_factory_artifacts,
+        ) as render:
+            for path, replacement in (
+                (source, query.replace("query Q", "query Other")),
+                (
+                    fragment,
+                    fragment.read_text("utf8").replace("{ title }", "{ alias: title }"),
+                ),
+                (self.schema, "type Query { title: String! }"),
+                (self.config, enabled + 'scalars={String="builtins.str"}\n'),
+            ):
+                old = path.read_text("utf8")
+                path.write_text(replacement, "utf8")
+                render.reset_mock()
+                generate_output(config=self.config)
+                render.assert_called_once()
+                path.write_text(old, "utf8")
+                generate_turbo(config=self.config)
+            with patch("graphql_desk.turbo.graphql.__version__", "future"):
+                render.reset_mock()
+                generate_output(config=self.config)
+                render.assert_called_once()
+
+        stub = package / "default.pyi"
+        stub.write_text("user change", "utf8")
+        with self.assertRaises(OutputGenerationError):
+            generate_output(config=self.config)
+        self.assertEqual(stub.read_text("utf8"), "user change")
+
+    def test_all_selected_indexes_must_match_the_same_package(self) -> None:
+        self.config.write_text(
+            "[tool.graphql-desk]\ncache_enabled=true\n"
+            + "".join(
+                f'[[tool.graphql-desk.schemas]]\nname="{name}"\nschema="schema.graphql"\n'
+                f'schema_output="graphql_desk_generated/{name}.pyi"\n'
+                f'cache_output="{name}.json"\n'
+                for name in ("alpha", "beta")
+            ),
+            "utf8",
+        )
+        generate_turbo(config=self.config)
+        with patch(
+            "graphql_desk.cli.generate_project_factory_artifacts",
+            side_effect=AssertionError("cache miss"),
+        ):
+            generate_output(config=self.config)
+        (self.root / "beta.json").unlink()
+        with patch(
+            "graphql_desk.cli.publish_output_package", return_value=""
+        ) as publish:
+            generate_output(config=self.config)
+            publish.assert_called_once()
+        with self.assertRaises(OutputGenerationError):
+            generate_turbo(config=self.config, output=self.root / "alpha.json")
+
+    def test_disabled_cache_does_not_restrict_reserved_paths(self) -> None:
+        self.config.write_text(
+            self.config.read_text("utf8")
+            + 'cache_enabled=false\ncache_output="test/../types.json"\n',
+            "utf8",
+        )
+        generate_output(config=self.config)
+        self.assertIn("Turbo is disabled", self.invoke(["doctor"])[2])
+        self.assertFalse((self.root / "types.json").exists())
+
+    def test_turbo_invalidates_beyond_the_introspection_depth(self) -> None:
+        self.config.write_text(
+            self.config.read_text("utf8")
+            + 'cache_enabled=true\ncache_output="types.json"\n',
+            "utf8",
+        )
+        schema = "type Query { s: String i: Int field: [[[[[[[[[[String]]]]]]]]]] }"
+        self.schema.write_text(schema, "utf8")
+        generate_turbo(config=self.config)
+        cache = self.root / "types.json"
+        before = json.loads(cache.read_bytes())["inputs"]
+        self.schema.write_text(schema.replace("[String]", "[Int]"), "utf8")
+        generate_turbo(config=self.config)
+        self.assertNotEqual(before, json.loads(cache.read_bytes())["inputs"])
+
+    def test_turbo_preserves_unowned_files_and_skips_warnings(self) -> None:
+        config = self.config.read_text("utf8")
+        cache = self.root / "types.json"
+        self.config.write_text(
+            config + 'cache_enabled=true\ncache_output="types.json"\n', "utf8"
+        )
+        cache.write_text("not ours", "utf8")
+        with self.assertRaises(OutputGenerationError) as raised:
+            generate_turbo(config=self.config)
+        self.assertIn("Turbo unavailable", raised.exception.diagnostics[0])
+        generate_output(config=self.config)
+        self.assertEqual(cache.read_text("utf8"), "not ours")
+        cache.unlink()
+        self.assertEqual(self.invoke(["turbo", "--output", "other.json"])[0], 1)
+        self.assertFalse((self.root / "other.json").exists())
+        generate_turbo(config=self.config)
+        before = cache.read_bytes()
+        (self.root / "queries.py").write_text(
+            "from graphql_desk import graphql\ngraphql(load_query())\n", "utf8"
+        )
+        self.assertEqual(self.invoke(["turbo", "--fail-on-warn"])[0], 1)
+        self.assertIn("Skipping cache publication", self.invoke(["turbo"])[2])
+        self.assertEqual(cache.read_bytes(), before)
+        _, _, enabled = self.invoke(["generate-output"])
+        self.config.write_text(config, "utf8")
+        self.assertEqual(self.invoke(["generate-output"])[2], enabled)
+
     def test_generate_output_writes_stable_owned_package_from_project_sources(
         self,
     ) -> None:
@@ -197,7 +356,7 @@ class CLITests(unittest.TestCase):
     def test_generate_output_rechecks_package_before_replacement(self) -> None:
         generate_output(config=self.config)
         package = self.root / "graphql_desk_generated"
-        validate_patch = patch("graphql_desk.output_generation._validate_existing")
+        validate_patch = patch("graphql_desk.output_generation.verified_manifest")
         validate_mock = validate_patch.start()
         self.addCleanup(validate_patch.stop)
         validate_existing = validate_patch.get_original()[0]

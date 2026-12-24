@@ -879,6 +879,27 @@ class EditorSnapshotTests(unittest.TestCase):
                 is_editor_snapshot_current(serial, candidates=paths, buffers=(overlay,))
             )
 
+    def test_parallel_io_reports_first_input_failure_across_stripes(self) -> None:
+        later = threading.Event()
+        visited: list[int] = []
+
+        def read(index: int) -> int:
+            visited.append(index)
+            if index == 2:
+                later.set()
+                raise ValueError("later input")
+            if index == 1:
+                self.assertTrue(later.wait(5))
+                raise ValueError("earlier input")
+            return index
+
+        with (
+            patch.object(editor_snapshot, "_SOURCE_READ_WORKERS", 2),
+            self.assertRaisesRegex(ValueError, "earlier input"),
+        ):
+            tuple(editor_snapshot.map_source_io(read, tuple(range(65))))
+        self.assertNotIn(64, visited)
+
     def test_parallel_rechecks_overlap_and_reject_a_changed_saved_file(self) -> None:
         self.project()
         paths = tuple(self.write(f"q{i:03}.py", _QUERY) for i in range(65))
