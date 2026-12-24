@@ -92,6 +92,15 @@ class LiteralAstTests(unittest.TestCase):
         self.assertIn("loc:A.Location", text)
         self.assertIn("loc:None", text)
 
+    def test_editor_name_sharing_keeps_mixed_location_views_distinct(self) -> None:
+        document = parse("{ x x }")
+        extra = parse("fragment F on Query { x }", no_location=True)
+        stubs = EditorAstStubs(1024 * 1024)
+        stubs.add(
+            0, replace(document, definitions=document.definitions + extra.definitions)
+        )
+        self.assertEqual(stubs.finish()[0].count("value:L['x']"), 2)
+
     def test_editor_ast_module_byte_boundary_and_rollover(self) -> None:
         docs = [
             parse(f'query {name} {{ field(label: "café 😀") }}')

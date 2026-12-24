@@ -10,6 +10,7 @@ from typing import cast
 from graphql import (
     DocumentNode,
     FragmentDefinitionNode,
+    NameNode,
     Node,
     OperationDefinitionNode,
     OperationType,
@@ -84,7 +85,7 @@ def _append_document(
         for definition in document.definitions
     ):
         raise ValueError("Only executable GraphQL definitions are supported")
-    names: dict[tuple[int, bool], str] = {}
+    names: dict[tuple[int | str, bool], str] = {}
     attributes_by_type: dict[type[Node], tuple[str, ...]] = {}
     editor = children is not None
     indent, colon, class_var, literal, ast = (
@@ -146,7 +147,13 @@ def _append_document(
         raise ValueError(f"Unsupported AST attribute type: {type(value).__name__}")
 
     def declaration(node: Node, *, constant: bool = False) -> str:
-        identity = (id(node), constant)
+        # A name projects only its spelling and location presence. Keep the
+        # standalone renderer's node count intact for ordinal class names.
+        identity = (
+            (node.value, node.loc is not None)
+            if editor and type(node) is NameNode
+            else (id(node), constant)
+        )
         if identity in names:
             return names[identity]
         root = isinstance(node, DocumentNode)

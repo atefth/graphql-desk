@@ -390,7 +390,13 @@ def _render_operation_types(
         if len(matches) != 1:
             raise ValueError(f"Unknown selected operation: {operation!r}")
         selected = matches[0]
-    reserved = set(schema.type_map) | set(inputs.values()) | set(outputs.values())
+    reserved = set(inputs.values()) | set(outputs.values())
+
+    def reserve(symbol: str) -> None:
+        if symbol in schema.type_map or symbol in reserved:
+            raise ValueError(f"Colliding generated declaration name: {symbol!r}")
+        reserved.add(symbol)
+
     declarations: list[str] = []
     shapes: dict[_TypedDictShape, str] = {}
     imports_pool = False
@@ -404,9 +410,7 @@ def _render_operation_types(
         share_leaf: bool = False,
     ) -> None:
         nonlocal imports_pool
-        if class_name in reserved:
-            raise ValueError(f"Colliding generated declaration name: {class_name!r}")
-        reserved.add(class_name)
+        reserve(class_name)
         ending = ", closed=True" if closed else ""
         if packed:
             body = ",".join(f"{key!r}:{annotation}" for key, annotation in fields)
@@ -991,42 +995,25 @@ def _render_operation_types(
                         needs_reader_readonly = True
                         declare(fixture_name, fixture_fields, share_leaf=share_leaf)
                     else:
-                        if fixture_name in reserved:
-                            raise ValueError(
-                                "Colliding generated declaration name: "
-                                f"{fixture_name!r}"
-                            )
-                        reserved.add(fixture_name)
+                        reserve(fixture_name)
                         needs_fixture_mapping = True
                         declarations.append(
                             f"{fixture_name}{assign}{mapping}[str, object]"
                         )
         if branches != [class_name]:
-            if class_name in reserved:
-                raise ValueError(
-                    f"Colliding generated declaration name: {class_name!r}"
-                )
-            reserved.add(class_name)
+            reserve(class_name)
             if not branches:
                 needs_never = True
             declarations.append(class_name + assign + (union.join(branches) or never))
         if reader_branches is not None and reader_inputs != [class_name + "Input"]:
             input_alias = class_name + "Input"
-            if input_alias in reserved:
-                raise ValueError(
-                    f"Colliding generated declaration name: {input_alias!r}"
-                )
-            reserved.add(input_alias)
+            reserve(input_alias)
             declarations.append(
                 input_alias + assign + (union.join(reader_inputs) or never)
             )
         if fixture_input and fixture_inputs != [fixture_type(class_name)]:
             fixture_alias = fixture_type(class_name)
-            if fixture_alias in reserved:
-                raise ValueError(
-                    f"Colliding generated declaration name: {fixture_alias!r}"
-                )
-            reserved.add(fixture_alias)
+            reserve(fixture_alias)
             declarations.append(
                 fixture_alias + assign + (union.join(fixture_inputs) or never)
             )
