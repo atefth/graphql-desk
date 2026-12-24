@@ -2,6 +2,7 @@
 
 import base64
 import csv
+import errno
 import hashlib
 import io
 import os
@@ -448,6 +449,25 @@ only-include=["src/graphql_desk", "docs/release",
             with checker.task_directory(self.root) as work:
                 (work / "partial").touch()
                 (work / "Rename.log").touch()
+        self.assertEqual(attempts, 2)
+        self.assertFalse(work.exists())
+
+    def test_task_cleanup_handles_late_editor_output(self) -> None:
+        remove = shutil.rmtree
+        attempts = 0
+
+        def late_write(path: Path) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                (path / "dist").mkdir()
+                (path / "dist" / "late.log").touch()
+                raise OSError(errno.ENOTEMPTY, "Directory not empty")
+            remove(path)
+
+        with patch("scripts.check_distributions.shutil.rmtree", late_write):
+            with checker.task_directory(self.root) as work:
+                pass
         self.assertEqual(attempts, 2)
         self.assertFalse(work.exists())
 

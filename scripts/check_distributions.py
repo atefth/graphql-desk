@@ -3,6 +3,7 @@
 import base64
 import configparser
 import csv
+import errno
 import hashlib
 import io
 import json
@@ -363,7 +364,7 @@ def task_directory(
     try:
         yield path
     finally:
-        # Windows can keep a VS Code log open briefly after the host exits.
+        # After host exit, VS Code can still hold a log or finish a late write.
         for attempt in range(6):
             check_repository_path(root, path)
             current = path.stat()
@@ -374,7 +375,11 @@ def task_directory(
                 shutil.rmtree(path)
                 break
             except OSError as error:
-                if getattr(error, "winerror", None) != 32 or attempt == 5:
+                busy = (
+                    error.errno == errno.ENOTEMPTY
+                    or getattr(error, "winerror", None) == 32
+                )
+                if not busy or attempt == 5:
                     raise
                 time.sleep(0.1 * (attempt + 1))
 
