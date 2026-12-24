@@ -680,6 +680,7 @@ def _capture_projects(
                 workspace=base,
                 config_texts=config_texts,
                 _captured_paths=captured_paths,
+                _map_candidates=map_source_io,
             ),
         )
         for config in sorted(configs.values(), key=lambda item: str(item.path))

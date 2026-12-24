@@ -1000,6 +1000,32 @@ class EditorSnapshotTests(unittest.TestCase):
             prepare_editor_snapshot(workspace=self.root, candidates=paths)
         self.assertEqual(calls[paths[-1]], 1)
 
+    def test_parallel_selection_rejects_retarget_before_source_reads(self) -> None:
+        self.project()
+        paths = tuple(self.write(f"q{i:03}.py", _QUERY) for i in range(65))
+        resolve = cast(Callable[[Path], Path], getattr(source_selection, "_resolved"))
+        second = threading.Event()
+
+        def recheck(path: Path) -> Path:
+            if path == paths[0]:
+                self.assertTrue(second.wait(5))
+                return paths[-1]
+            if path == paths[1]:
+                second.set()
+            return resolve(path)
+
+        with (
+            patch.object(editor_snapshot, "_SOURCE_READ_WORKERS", 2),
+            patch.object(source_selection, "_resolved", side_effect=recheck) as check,
+            patch.object(
+                editor_snapshot, "_read", wraps=getattr(editor_snapshot, "_read")
+            ) as read,
+            self.assertRaisesRegex(ValueError, "candidate changed during selection"),
+        ):
+            acquire_editor_snapshot(workspace=self.root, candidates=paths, generation=1)
+        self.assertNotIn(call(paths[-1]), check.call_args_list)
+        self.assertFalse(any(call(path) in read.call_args_list for path in paths))
+
     def test_parallel_source_reads_reject_changes_and_stop_on_failure(self) -> None:
         self.project()
         paths = tuple(self.write(f"q{i:03}.py", _QUERY) for i in range(65))

@@ -4,7 +4,7 @@ import keyword
 import os
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -116,6 +116,9 @@ def _module(relative: Path) -> tuple[str, bool]:
     return ".".join(parts), package
 
 
+_Candidate = tuple[Path, Path, list[Path]]
+
+
 def select_project_sources(
     config: ProjectConfig,
     candidates: tuple[Path, ...],
@@ -125,6 +128,10 @@ def select_project_sources(
     include_stubs: bool = False,
     validate_entrypoints: bool = True,
     _captured_paths: Mapping[str, str] | None = None,
+    _map_candidates: Callable[
+        [Callable[[Path], _Candidate | None], tuple[Path, ...]],
+        Iterable[_Candidate | None],
+    ] = map,
 ) -> tuple[SourceFile, ...]:
     """Select supplied paths; never enumerate directories or read Python text.
 
@@ -181,7 +188,9 @@ def select_project_sources(
         candidates,
         key=lambda item: (item.suffix != ".pyi", item.as_posix()),
     )
-    for candidate in ordered_candidates:
+    build = root / "build" / "graphql-desk"
+
+    def inspect(candidate: Path) -> _Candidate | None:
         supplied = root / candidate
         path = _resolved(supplied)
         # Editor discovery already checked these paths around config capture.
@@ -191,31 +200,38 @@ def select_project_sources(
             path
         ):
             raise ValueError("Source candidate changed during selection")
-        lexical_roots = [
-            base for base in roots if supplied.absolute().is_relative_to(base)
-        ]
-        matches = [base for base in roots if path.is_relative_to(base)]
-        if lexical_roots and not any(
-            path.is_relative_to(base) for base in lexical_roots
-        ):
-            raise ValueError("Source symlink escapes its configured root")
-        if not matches:
-            continue
         direct = _captured_paths is not None and str(supplied) == str(path)
+        matches = [base for base in roots if path.is_relative_to(base)]
+        if not direct:
+            lexical_roots = [
+                base for base in roots if supplied.absolute().is_relative_to(base)
+            ]
+            if lexical_roots and not any(base in matches for base in lexical_roots):
+                raise ValueError("Source symlink escapes its configured root")
+        if not matches:
+            return None
         if not direct or not path.is_file():
             if supplied.is_symlink() and not supplied.exists():
                 raise ValueError("Source symlink is broken")
             if path.exists() and not path.is_file():
                 raise ValueError("Source candidate must be a file")
         if path.suffix != ".py" and not (include_stubs and path.suffix == ".pyi"):
-            continue
+            return None
         identity = Path(os.path.normcase(str(path))) if direct else _identity(path)
         if (
             path.is_relative_to(package)
-            or path.is_relative_to(root / "build" / "graphql-desk")
+            or path.is_relative_to(build)
             or identity in outputs
         ):
+            return None
+        return path, identity, matches
+
+    # Only the independent filesystem checks can overlap. Ownership and name
+    # collisions still depend on input order and share a single config capture.
+    for facts in _map_candidates(inspect, tuple(ordered_candidates)):
+        if facts is None:
             continue
+        path, identity, matches = facts
         eligible: list[Path] = []
         for base in matches:
             relative = path.relative_to(base)
