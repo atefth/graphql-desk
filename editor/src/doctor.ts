@@ -22,6 +22,7 @@ type DoctorOptions = {
   isCurrent?: () => boolean | PromiseLike<boolean>;
 };
 
+const liveTypingDisabled = "GraphQL Desk live Python feedback is off. Install pyright==1.1.414 in the selected Python environment, enable graphqlDesk.managedPyright and reload this window.";
 const LIVE_CHECKS = new Set(["generated-ownership", "active-editor", "active-python-extension", "active-checker", "live-bridge"]);
 const VERSION = /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,127}$/;
 const check = (name: string, status: CheckStatus, message: string): Check => ({ name, status, message, project: null });
@@ -105,6 +106,13 @@ async function collectEditorDoctor(vscode: DoctorHost, { folder, managedPyright,
     if (!["configuration", "project-ownership"].every(name => checks.some(item => item.name === name))) {
       checks.push(check("configuration", "unavailable", "The worker did not verify effective project configuration and ownership."));
     }
+    if (managedPyright === false) {
+      const versions = liveVersions(vscode);
+      checks.push(check("live-bridge", "unavailable", liveTypingDisabled));
+      checks.push(check("generated-ownership", "unavailable", "Live typing is disabled. Existing files are left untouched."));
+      checks.push(...versionChecks(versions, false));
+      return { checks, runtime, versions, exitCode: 1 };
+    }
     const firstPublication = await verifyPublication(folder);
     if (!await current()) return unavailable("Editor inputs changed during artifact verification; run Doctor again.");
     const versions = liveVersions(vscode);
@@ -135,4 +143,4 @@ async function collectEditorDoctor(vscode: DoctorHost, { folder, managedPyright,
   }
 }
 
-export = { collectEditorDoctor, validWorkerHealth };
+export = { collectEditorDoctor, liveTypingDisabled, validWorkerHealth };

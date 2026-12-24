@@ -30,11 +30,30 @@ unknown field is reported, and that the repaired source produces a result
 stub and runs against a local schema. This also ran locally on Windows 11
 with CPython 3.13.7 and uv 0.13.2.
 
+## Live typing with managed Pyright
+
+The [installed Windows runs](https://github.com/atefth/graphql-desk/issues/355#issuecomment-8034607056)
+used VS Code 1.141.0 and 1.142.0 with Pylance active. The
+[editor fixture](../../editor/test/managedFeedback.host.cts) changes an unsaved
+selection from `label: name` to `label: nickname`. In a second, unchanged Python
+file, the hover becomes nullable and **GraphQL Desk Pyright** reports a return
+type error. Selecting a missing field clears the previous result. Repairing the
+query restores feedback. Editor Doctor verifies the current checker and imports.
+
+The [shutdown check](../../editor/test/run-host.cts) verifies that the reader
+directory disappears and a user file survives. Separate tests cover
+[missing dependencies and delayed exit](../../editor/test/managedTyping.test.cts)
+and [restart while a reader still uses its files](../../editor/test/managedRecovery.test.cts).
+See [setup and recovery](configuration-and-cli.md#managed-pyright-preview)
+before testing this in an existing project.
+
 ## Config routing and owner-record replacement
 
-The following history records earlier development-host failures and fixes.
-For the installed extension, see the package checks above and the
-[Doctor results](https://github.com/atefth/graphql-desk/issues/65#issuecomment-7017916279).
+The following history covers the earlier Pylance writer. Its configuration
+changes and test counts describe that workflow only.
+The [custom stub path replay](../implementation/doctor.md#reproduce-the-custom-stub-path-check)
+and [Doctor results](https://github.com/atefth/graphql-desk/issues/65#issuecomment-7017916279)
+also cover that earlier route.
 
 For [#329](https://github.com/atefth/graphql-desk/issues/329), the initial independent
 editor suite passed **472 tests** on 2026-11-06. After the standalone-folder
@@ -176,7 +195,7 @@ checks remain unchanged. This fixture correction does not prove reader safety.
 | Same-source typing/client/errors | [Worked original source](../../examples/typed_client/authoring/operations.py), verifier, [client fixtures](../../tests/test_client_bindings.py) | Local core and gql execution; broader bindings cover mutations/subscriptions/cancellation. No network-transport or arbitrary-client inference promise. |
 | Fragment helpers | [Typing guide](typing-and-fragments.md), verifier, [reader fixtures](../../tests/test_fragment_helpers.py), [tuple helper fixtures](../../tests/test_testing_helpers.py) | Runtime identity and precise saved-reader path demonstrated. Live SDK tuple overlays and conservative abstract/raw-input cases use their own fixtures; this example does not create an automatic mypy overlay. |
 | Retained/omitted persisted builds | [Release guide](persisted-and-releases.md), [ID-only app](../../examples/typed_client/app.py), verifier, [wheel tests](../../tests/test_release_artifacts.py), [manifest tests](../../tests/test_persisted_manifest.py) | Real local wheel and isolated archive import; no universal APQ protocol, server registration or complete distribution matrix. |
-| Config/CLI/doctor | [Command guide](configuration-and-cli.md), [CLI tests](../../tests/test_cli.py), [captured doctor tests](../../tests/test_doctor_worker.py), [custom stub path replay](../implementation/doctor.md#reproduce-the-custom-stub-path-check) | Both pinned Windows editors reported ready on the tested route. Terminal Doctor exited 1 without an attached editor. |
+| Config/CLI/doctor | [Command guide](configuration-and-cli.md), [CLI tests](../../tests/test_cli.py), [captured doctor tests](../../tests/test_doctor_worker.py), [live checker evidence](#live-typing-with-managed-pyright) | Both pinned Windows editors reported ready on the tested route. Terminal Doctor exited 1 without an attached editor. |
 | Internal exports | [API guide](api-and-compatibility.md), [full internal reference](../implementation/internal-api.md), [internal fixtures](../../tests/test_internal.py) | Advanced surface without a stability promise; explicit loads/subscriptions own their side effects. Optional cache utilities remain unsupported. |
 | Diagnostics and scan | [Command guide](configuration-and-cli.md), [scan acceptance fixture](../../tests/fixtures/scan_acceptance/README.md), [scan tests](../../tests/test_scan_acceptance.py), [upstream scan comparison](../../tests/fixtures/upstream_scan/README.md) | Experimental static analysis covers the supplied source and import graph. Runtime usage can differ. |
 | Maturity/platform/migration | [Migration example](api-and-compatibility.md#migrate-from-untyped-python-or-gqltada), [support contract](../contracts/support-performance-and-evidence.md), [CI workflow](../../.github/workflows/ci.yml) | Desktop startup evidence covers the pinned editors on Windows 11, Ubuntu and macOS. Remote workspaces remain unverified. |

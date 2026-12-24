@@ -35,7 +35,7 @@
           "type": "boolean",
           "default": true,
           "scope": "window",
-          "description": "Run GraphQL Desk's own Pyright for live Python hovers and diagnostics. Requires pyright==1.1.414 in the selected Python environment. Disable to use legacy Pylance stub publication, which can remove files while Pylance still reads them. Reload the window after changing this setting."
+          "description": "Run GraphQL Desk's own Pyright for live Python hovers and diagnostics. Requires pyright==1.1.414 in the selected Python environment. Turning this off disables live Python feedback. GraphQL editing stays available. Existing Pylance files and settings are left untouched. Reload the window after changing this setting."
         },
         "graphqlDesk.pythonPath": {
           "type": "string",

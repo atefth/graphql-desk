@@ -5,7 +5,7 @@ import os = require("node:os");
 import path = require("node:path");
 import { pathToFileURL } from "node:url";
 import type { WorkspaceFolder } from "vscode";
-import extension = require("../src/extension");
+import extension = require("./legacyExtension.cjs");
 const { analysisRequestIsCurrent, operationDependencyImpact, planQuarantine, readPublishedArtifacts, typingFingerprint } = extension;
 import moduleArtifacts = require("../src/ownedAnalysisArtifacts");
 import moduleStubPath = require("../src/managedStubPath");

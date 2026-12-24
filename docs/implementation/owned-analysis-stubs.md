@@ -1,5 +1,13 @@
 # Managed live typing artifacts
 
+> Historical design for the retired Pylance writer. Current versions leave
+> these files and settings untouched. See the [current checker and upgrade guide](../guide/configuration-and-cli.md#upgrading-from-pylance).
+> The [old client](../../editor/test/legacyExtension.cts) exists only for isolated
+> component tests and is excluded from the VSIX. Native publication tests
+> exercise that fixture, including its limitations. The [live reader tests](../../editor/test/managedFeedback.host.cts)
+> and [installed extension tests](../../editor/test/installedPylance.host.cts)
+> exercise the current product.
+
 GraphQL Desk uses the existing analysis worker to produce the multi-file `.pyi`
 tree that Pylance needs. In a trusted file workspace, the extension publishes
 those artifacts under the Pylance stub root in a namespaced package. If no

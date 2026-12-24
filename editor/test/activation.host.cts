@@ -35,6 +35,15 @@ export async function run() {
   assert.ok(workspace && path.isAbsolute(workspace), "An isolated test workspace is required");
   assert.ok(resultPath && path.isAbsolute(resultPath), "An isolated observations path is required");
   const branchFixture = ["# 😀", "from graphql_desk import gql", "def read(enabled):", "    if enabled:", "        # query note", "        query = gql('query ExtractBranch { user { id name } }')", ""].join("\r\n");
+  assert.equal(vscode.workspace.getConfiguration("graphqlDesk").get("managedPyright"), false);
+  const settings = path.join(workspace, ".vscode", "settings.json");
+  const originalSettings = await fs.readFile(settings);
+  const base = path.join(workspace, ".graphql-desk");
+  const generation = path.join(base, "live-typings", "generations", "g-previous");
+  await fs.mkdir(generation, { recursive: true });
+  const retained = path.join(generation, "example.pyi");
+  await fs.writeFile(retained, "name: str", { flag: "wx" });
+  const original = await fs.stat(retained, { bigint: true });
   const fixtures = {
     "schema.graphql": schema,
     "pyproject.toml": '[tool.graphql-desk]\nschema="schema.graphql"\nclient_directives=["local"]\nschema_output="graphql_desk_generated/default.pyi"\n',
@@ -180,6 +189,12 @@ export async function run() {
     "Repairing the GraphQL selection must clear the resolved validation error");
   const selected = fixtureDocument("selected.py");
   await vscode.window.showTextDocument(selected);
+  const legacyDocument = await vscode.workspace.openTextDocument(retained);
+  const dirty = new vscode.WorkspaceEdit();
+  dirty.insert(legacyDocument.uri, new vscode.Position(0, 0), "# user edit\n");
+  assert.ok(await vscode.workspace.applyEdit(dirty));
+  const pendingText = legacyDocument.getText();
+  assert.match(pendingText, /^# user edit\r?\nname: str$/);
   const position = selected.positionAt(selected.getText().indexOf("name") + 1);
   await until(() => vscode.commands.executeCommand<vscode.Hover[]>("vscode.executeHoverProvider", selected.uri, position), value => /Display name/.test(hoverText(value)), "Activated GraphQL hover");
   const pythonHover = await until(() => vscode.commands.executeCommand<vscode.Hover[]>("vscode.executeHoverProvider", selected.uri, selected.positionAt(selected.getText().indexOf("outside") + 2)), value => /outside/.test(hoverText(value)) && /int|Literal/.test(hoverText(value)), "Pylance native hover must coexist");
@@ -311,6 +326,15 @@ export async function run() {
   await assert.rejects(fs.stat(path.join(workspace, "graphql_desk_generated")), { code: "ENOENT" });
   const extensionModule: typeof import("../src/extension") = require("../src/extension");
   await extensionModule.deactivate();
+  assert.ok(legacyDocument.isDirty);
+  assert.equal(legacyDocument.getText(), pendingText);
+  assert.equal(await fs.readFile(retained, "utf8"), "name: str");
+  const after = await fs.stat(retained, { bigint: true });
+  assert.equal(after.ino, original.ino);
+  assert.equal(after.mtimeNs, original.mtimeNs);
+  assert.deepEqual(await fs.readFile(settings), originalSettings);
+  assert.deepEqual(await fs.readdir(base), ["live-typings"]);
+  assert.deepEqual(await fs.readdir(path.dirname(generation)), ["g-previous"]);
   assert.ok(!(await vscode.commands.getCommands(true)).includes("graphqlDesk.extractFragment"));
   await fs.writeFile(resultPath, JSON.stringify({ outcome: "read-only-activation-observed", vscode: vscode.version, actualActivation: true, actualWorker: true, officialSelectedEnvironment: true, blankInterpreterOverride: true, diagnostics: true, configurationDiagnostics: true, completion: true, hover: true, definitions: true, configuredDirectives: true, dirtyConfiguration: true, dirtyFragment: true, sourceRepair: true, incompleteGraphqlRecovery: true, recoveryDirtyBufferPreserved: true, dirtySchema: true, associatedUntitled: true, explicitRemoteRefresh: true, authenticatedRemoteRecovery: true, credentialRotation: true, authenticatedPolling: true, remoteTypingRetention: true, noAutomaticHttp: true, nativePylanceCoexistence: true, diskUnchanged: true, dirtyBuffersPreserved: true }, null, 2));
 }

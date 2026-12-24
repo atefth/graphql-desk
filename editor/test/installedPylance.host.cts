@@ -22,10 +22,6 @@ const canonical = (file: string) => {
   const value = fs.realpathSync.native(file);
   return process.platform === "win32" ? value.toLowerCase() : value;
 };
-const within = (root: string, file: string) => {
-  const relative = path.relative(canonical(root), canonical(file));
-  return Boolean(relative) && !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep);
-};
 const json = (file: string): Record<string, unknown> => JSON.parse(fs.readFileSync(file, "utf8"));
 function inventory(root: string) {
   const result: Record<string, "directory" | [string, string, string]> = {};
@@ -60,7 +56,6 @@ export async function run() {
   const configFile = path.join(workspace, "pyrightconfig.json");
   const settingsFile = path.join(workspace, ".vscode/settings.json");
   const sourceFile = path.join(workspace, "main.py");
-  const effectiveRoute = () => json(configFile).stubPath;
   const tools = { ...fixture.pylanceTools, [fixture.productId]: { version: fixture.productVersion, directory: fixture.product } };
   let watcher: fs.FSWatcher | undefined;
   let failure: unknown;
@@ -81,6 +76,10 @@ export async function run() {
     assert.ok(folders);
     assert.equal(folders.length, 1);
     assert.equal(canonical(folders[0].uri.fsPath), canonical(workspace));
+    const managed = vscode.workspace.getConfiguration("graphqlDesk").inspect<boolean>("managedPyright");
+    assert.equal(managed?.defaultValue, true);
+    assert.equal(managed?.workspaceValue, undefined);
+    assert.equal(managed?.globalValue, undefined);
     const pristine = inventory(workspace);
     const originalConfig = json(configFile);
     const originalSettings = json(settingsFile);
@@ -103,26 +102,23 @@ export async function run() {
     const hover = async () => (await vscode.commands.executeCommand<vscode.Hover[]>("vscode.executeHoverProvider", uri,
       document.positionAt(text.indexOf("selected ="))) ?? []).flatMap(item => item.contents)
       .map(item => typeof item === "string" ? item : item.value).join("\n");
-    const errors = () => vscode.languages.getDiagnostics(uri).filter(item => item.severity === vscode.DiagnosticSeverity.Error)
+    const errors = () => vscode.languages.getDiagnostics(uri).filter(item =>
+      item.source === "GraphQL Desk Pyright" && item.severity === vscode.DiagnosticSeverity.Error)
       .map(item => ({ line: item.range.start.line, source: item.source, code: typeof item.code === "object" ? item.code.value : item.code, message: item.message }));
     const configured = () => vscode.workspace.getConfiguration("python", uri).get("analysis.stubPath");
     result.precision = await until(async () => {
-      const route = effectiveRoute();
-      if (typeof route !== "string" || !/^\.graphql-desk\/live-typings\/generations\/g-/.test(route) || configured() !== route) return false;
-      const root = path.resolve(workspace, route);
-      if (!fs.existsSync(root) || !within(workspace, root) || !fs.existsSync(path.join(root, "complete.json"))) return false;
       const selected = await hover();
       const diagnostics = errors();
-      result.lastTyping = { selected, diagnostics, route };
+      result.lastTyping = { selected, diagnostics };
       if (!/\bselected:\s*(?:String|str)\b(?!\s*\|)/.test(selected) || diagnostics.length !== 1 ||
-          !diagnostics.every(item => item.line === badLine && item.source === "Pylance" && item.code === "reportArgumentType" && /int/.test(item.message))) return false;
-      const definitions = await vscode.commands.executeCommand<(vscode.Location | vscode.LocationLink)[]>("vscode.executeDefinitionProvider", uri,
-        document.positionAt(text.indexOf("graphql('query")));
-      const definition = (definitions ?? []).map(item => ("targetUri" in item ? item.targetUri : item.uri).fsPath)
-        .find(file => file && fs.existsSync(file) && within(root, file));
-      if (!definition) return false;
-      return { selected, diagnostics, route, definition: path.relative(workspace, definition) };
-    }, "precise installed Pylance result, rejected variable and selected-generation definition");
+          !diagnostics.every(item => item.line === badLine && item.code === "reportArgumentType" && /int/.test(item.message))) return false;
+      return { selected, diagnostics };
+    }, "managed Pyright result and rejected variable with Pylance active");
+    assert.equal(vscode.extensions.getExtension("ms-python.vscode-pylance")?.isActive, true);
+    assert.equal(configured(), originalSettings["python.analysis.stubPath"]);
+    assert.deepEqual(json(configFile), originalConfig);
+    assert.deepEqual(json(settingsFile), originalSettings);
+    assert.equal(fs.readdirSync(path.join(workspace, ".graphql-desk", "reader-managed")).length, 1);
     assert.equal(product.isActive, true);
     assert.equal(document.getText(), text);
     assert.equal(document.version, version);
@@ -156,33 +152,9 @@ export async function run() {
     assert.deepEqual(json(configFile), originalConfig);
     assert.deepEqual(json(settingsFile), originalSettings);
     assert.equal(configured(), originalSettings["python.analysis.stubPath"]);
-    const after = inventory(workspace);
-    for (const [name, value] of Object.entries(pristine)) {
-      if (["pyrightconfig.json", path.join(".vscode", "settings.json")].includes(name)) continue;
-      assert.deepEqual(after[name], value, "Deactivation changed original " + name);
-    }
-    const retained = Object.keys(after).filter(name => !(name in pristine));
-    const managed = path.join(".graphql-desk", "live-typings");
-    const generations = path.join(managed, "generations");
-    const allowed = new Set([".graphql-desk", managed, generations, path.join(managed, "project-config-owner.json")]);
-    const { generationFiles }: typeof import("../src/analysisGenerations") =
-      require(path.join(fixture.product, "src/analysisGenerations.js"));
-    let verifiedGenerations = 0;
-    if (fs.existsSync(path.join(workspace, generations))) {
-      for (const name of fs.readdirSync(path.join(workspace, generations))) {
-        assert.match(name, /^g-\d+-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
-        const relative = path.join(generations, name);
-        const proof = generationFiles(vscode, workspace, path.join(workspace, relative));
-        allowed.add(relative);
-        allowed.add(path.join(relative, "complete.json"));
-        for (const file of proof.files.keys()) allowed.add(path.join(relative, ...file.split("/")));
-        for (const directory of proof.directories.keys()) allowed.add(path.join(relative, ...directory.split("/")));
-        verifiedGenerations += 1;
-      }
-    }
-    assert.deepEqual(retained.filter(name => !allowed.has(name)), [], "Retained foreign paths after deactivation");
+    assert.deepEqual(inventory(workspace), pristine, "Changed files or retained reader artifacts after shutdown");
     result.restoration = { originalSourceAndNeighborIdentities: true, projectConfig: true,
-      workspaceSettings: true, retainedOwnedPaths: retained.length, verifiedGenerations, foreignPaths: 0 };
+      workspaceSettings: true, retainedOwnedPaths: 0, foreignPaths: 0 };
     verifyVersions();
     result.passed = true;
   } catch (error) {

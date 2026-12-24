@@ -54,13 +54,17 @@ If Pylance still points to an old generation, it can show stale types alongside
 GraphQL Desk results. Both providers can report the same error. Check the source
 in Problems before relying on a diagnostic.
 
-To use the legacy workflow, explicitly set `"graphqlDesk.managedPyright": false`
-in VS Code settings and reload the window. This setting applies to the whole
-window. The legacy workflow can manage `python.analysis.stubPath` or the project
-Pyright configuration that takes precedence. It can remove older generations
-while Pylance is still reading them, which can interrupt live typing. See
-[reader lifetime tracking](https://github.com/atefth/graphql-desk/issues/355)
-and [owned output and recovery](../implementation/owned-analysis-stubs.md).
+The old Pylance writer has been retired. An existing
+`"graphqlDesk.managedPyright": false` setting now disables GraphQL Desk’s live
+Python feedback for the window. GraphQL editing still works. Doctor reports that
+live typing is off. To enable it, install the pinned checker in the selected
+environment, change the setting to `true` and reload the window.
+
+GraphQL Desk no longer rotates `python.analysis.stubPath`, rewrites project
+configuration for live typing or restarts Pylance. Old files belong to the
+previous setup and may still be in use. Review those paths manually before
+removing anything. The [historical ownership notes](../implementation/owned-analysis-stubs.md)
+explain how to recognize them.
 
 ## Schema, types and source selection
 

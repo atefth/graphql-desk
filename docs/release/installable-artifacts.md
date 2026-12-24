@@ -301,6 +301,14 @@ and macOS. To create a repository-local cache online, run
 pinned `--code`. The native VS Code CLI provisions exactly
 `ms-python.python@2026.10.0`, `ms-python.vscode-pylance@2026.4.1`,
 `ms-python.debugpy@2026.6.0`, and `ms-python.vscode-python-envs@1.40.0`.
+The same provisioning step caches the locked Pyright and nodeenv wheels in
+the repository-local `UV_CACHE_DIR`. Keep that cache for the offline run. With
+`--pylance-extensions`, the verifier installs these hash-checked dependencies
+offline into the disposable wheel environment. This checks GraphQL Desk’s
+managed Pyright hover and variable error with Pylance active, verifies Doctor
+and confirms that existing settings and files are preserved after shutdown.
+Native Pylance publication results above are historical.
+
 The verifier checks the installed target platform for native tools, copies
 the verified directories into a disposable profile, and checks each tool’s
 ID, version and location before and after the test. The Ubuntu and macOS jobs

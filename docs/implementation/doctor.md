@@ -44,8 +44,14 @@ to disk.
 With managed Pyright enabled (the default), editor Doctor verifies the current
 reader, its open document versions and private import files. It requires the
 selected environment to report Pyright 1.1.414. An active Pylance extension
-cannot substitute for that check. The legacy Pylance path below applies when
-`graphqlDesk.managedPyright` is explicitly disabled.
+cannot substitute for that check. If `graphqlDesk.managedPyright` is false, Doctor
+reports live typing as disabled and provides setup instructions. It leaves
+previous settings and files alone.
+
+### Historical Pylance checks
+
+The remaining Pylance publication notes and custom-path replay describe the
+retired writer. They apply only to earlier versions.
 
 Only the live host supplies VS Code and active GraphQL Desk, Python, and Pylance
 extension versions, through their public metadata. An installed Pyright or mypy
