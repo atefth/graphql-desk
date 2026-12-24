@@ -664,9 +664,24 @@ def _provenance_identity(
 
 
 def _operation_provenance(
-    records: tuple[object, ...], snapshots: dict[ModuleDependency, str]
+    records: tuple[object, ...],
+    snapshots: dict[ModuleDependency, str],
+    *,
+    wire: bool,
 ) -> list[dict[str, object]]:
-    from .factory_generation import OperationProvenance
+    from .factory_generation import OperationProvenance, SchemaCoordinateDependency
+
+    # The encoder only reads this reply. Keep one detached copy per frozen fact
+    # while preserving independent mutable rows for direct worker callers.
+    coordinates: dict[int, dict[str, object]] = {}
+
+    def coordinate(item: SchemaCoordinateDependency) -> dict[str, object]:
+        if not wire:
+            return vars(item).copy()
+        key = id(item)
+        if key not in coordinates:
+            coordinates[key] = vars(item).copy()
+        return coordinates[key]
 
     points: dict[ModuleDependency, set[int]] = {}
     for record in records:
@@ -712,9 +727,12 @@ def _operation_provenance(
         serialized["source_exports"] = [
             vars(item).copy() for item in record.source_exports
         ]
+        if record.schema_dependencies != "unknown":
+            serialized["schema_dependencies"] = tuple(
+                coordinate(item) for item in record.schema_dependencies
+            )
         for key, items in (
             ("mapping_dependencies", record.mapping_dependencies),
-            ("schema_dependencies", record.schema_dependencies),
             ("config_dependencies", record.config_dependencies),
         ):
             if items != "unknown":
@@ -1025,8 +1043,13 @@ class EditorWorker:
     """
 
     def __init__(
-        self, *, config_workspace: Path | None = None, compact_operations: bool = False
+        self,
+        *,
+        config_workspace: Path | None = None,
+        compact_operations: bool = False,
+        _wire: bool = False,
     ) -> None:
+        self._wire = _wire
         self._compact_operations = compact_operations
         self._workspace: Path | None = None
         self._generation = 0
@@ -1566,7 +1589,7 @@ class EditorWorker:
                         ]
                         + parser_diagnostics,
                         "provenance": _operation_provenance(
-                            artifacts.provenance, snapshots
+                            artifacts.provenance, snapshots, wire=self._wire
                         ),
                     }
                 )
@@ -2017,6 +2040,7 @@ def _compact_artifact_provenance(provenance: object) -> dict[str, object]:
     module_indexes: dict[tuple[str, str, str, int], int] = {}
     coordinates: list[dict[str, object]] = []
     coordinate_indexes: dict[tuple[str, str], int] = {}
+    shared_coordinates: dict[int, int] = {}
 
     def module_ref(value: object) -> int:
         index = module_indexes.setdefault(_wire_module_identity(value), len(modules))
@@ -2025,11 +2049,15 @@ def _compact_artifact_provenance(provenance: object) -> dict[str, object]:
         return index
 
     def coordinate_ref(value: object) -> int:
+        known = shared_coordinates.get(id(value))
+        if known is not None:
+            return known
         coordinate = _object(value, {"coordinate", "fingerprint"})
         key = (_string(coordinate["coordinate"]), _string(coordinate["fingerprint"]))
         index = coordinate_indexes.setdefault(key, len(coordinates))
         if index == len(coordinates):
             coordinates.append(coordinate)
+            shared_coordinates[id(coordinate)] = index
         return index
 
     def identity(value: object) -> dict[str, object]:
@@ -2230,7 +2258,9 @@ def serve(
 ) -> None:
     """Read bounded UTF-8 lines; synchronous cancellation requires caller shutdown."""
     worker = EditorWorker(
-        config_workspace=config_workspace, compact_operations=compact_operations
+        config_workspace=config_workspace,
+        compact_operations=compact_operations,
+        _wire=True,
     )
     while line := reader.readline(MAX_LINE_BYTES + 1):
         value: object = None

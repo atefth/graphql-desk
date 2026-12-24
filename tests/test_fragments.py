@@ -436,6 +436,40 @@ class FragmentTests(unittest.TestCase):
                 )
                 self.assertTrue(result.diagnostics)
 
+    def test_compact_fragment_visit_matches_full_validation(self) -> None:
+        for source in (
+            "query Q($x: [[Missing!]!]!) { user { id } }",
+            "query { user { ...Missing } }",
+            "query { user { ... on Missing { id } } }",
+            "query { user { ... on String { id } } }",
+            "query { user { alias: friend { ...F } } } fragment F on Org { title }",
+            "fragment F on User { ...G } fragment G on User { ...F }",
+            "query { user { " + " ".join(f"...Bad{i}" for i in range(110)) + " } }",
+        ):
+            with self.subTest(source=source):
+                sources = self.resolve(module("q", f"q=graphql({source!r})"))
+                expected = index_fragments(sources, schemas=self.schemas)
+                self.assertTrue(expected.diagnostics)
+                compact = index_fragments(
+                    sources, schemas=self.schemas, _compact_operations=True
+                )
+                self.assertEqual(compact.diagnostics, expected.diagnostics)
+                self.assertFalse(compact.documents)
+
+        # A valid path must not also pay for a second, complete traversal.
+        source = (
+            "query Q($show: Boolean!) { user { ...F @include(if: $show) } } "
+            "fragment F on Node { ... on User { friend { id } } }"
+        )
+        sources = self.resolve(module("q", f"q=graphql({source!r})"))
+        with patch("graphql_desk.fragments.validate", wraps=validate) as full:
+            result = index_fragments(
+                sources, schemas=self.schemas, _compact_operations=True
+            )
+            self.assertEqual(result.diagnostics, ())
+            self.assertEqual(len(result.documents), 1)
+            full.assert_not_called()
+
     def test_fragment_errors_keep_python_anchor_and_syntax_excerpt(self) -> None:
         for source, message in (
             ("fragment F on Missing { id }", "Unknown type 'Missing'."),

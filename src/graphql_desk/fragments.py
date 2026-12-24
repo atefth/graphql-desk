@@ -13,9 +13,15 @@ from graphql import (
     GraphQLError,
     GraphQLSchema,
     OperationDefinitionNode,
+    ParallelVisitor,
+    TypeInfo,
+    TypeInfoVisitor,
+    ValidationContext,
+    assert_valid_schema,
     parse,
     print_ast,
     validate,
+    visit,
 )
 from graphql.validation.rules.fragments_on_composite_types import (
     FragmentsOnCompositeTypesRule,
@@ -46,6 +52,42 @@ _RULES = (
     PossibleFragmentSpreadsRule,
     NoFragmentCyclesRule,
 )
+
+# These five rules read type references and spread ancestry. Names are read
+# directly on their owners. No rule inspects argument values or directives.
+_FRAGMENT_KEYS: dict[str, tuple[str, ...]] = {
+    "document": ("definitions",),
+    "operation_definition": ("variable_definitions", "selection_set"),
+    "fragment_definition": ("variable_definitions", "type_condition", "selection_set"),
+    "variable_definition": ("type",),
+    "list_type": ("type",),
+    "non_null_type": ("type",),
+    "selection_set": ("selections",),
+    "field": ("selection_set",),
+    "inline_fragment": ("type_condition", "selection_set"),
+}
+
+
+def _fragment_errors(
+    schema: GraphQLSchema, document: DocumentNode, *, compact: bool
+) -> list[GraphQLError]:
+    if compact:
+        assert_valid_schema(schema)
+        info = TypeInfo(schema)
+
+        def stop(error: GraphQLError) -> None:
+            raise error
+
+        context = ValidationContext(schema, document, info, stop)
+        rules = ParallelVisitor([rule(context) for rule in _RULES])
+        try:
+            visit(document, TypeInfoVisitor(info, rules), _FRAGMENT_KEYS)
+        except GraphQLError:
+            # Delegate error ordering, locations and the error cap to graphql-core.
+            pass
+        else:
+            return []
+    return validate(schema, document, rules=_RULES)
 
 
 @dataclass(frozen=True)
@@ -531,10 +573,10 @@ def _index_fragments(
                                 "Fragment dependency versions conflict",
                             )
                         dependencies[key] = dependency
-                errors = validate(
+                errors = _fragment_errors(
                     local.context.schema,
                     DocumentNode(definitions=tuple(nodes)),
-                    rules=_RULES,
+                    compact=compact_operations,
                 )
                 if errors:
                     if call.source_format == "graphql":
