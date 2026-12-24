@@ -7,6 +7,10 @@ import { requiredEnv } from "./recoveryHost.cjs";
 
 export async function run() {
   const workspace = requiredEnv("GRAPHQL_DESK_TEST_WORKSPACE");
+  const setting = vscode.workspace.getConfiguration("graphqlDesk").inspect<boolean>("managedPyright");
+  assert.equal(setting?.defaultValue, true);
+  assert.equal(setting?.workspaceValue, undefined);
+  assert.equal(setting?.globalValue, undefined);
   const base = path.join(workspace, ".graphql-desk");
   await fs.mkdir(base);
   await fs.writeFile(path.join(base, "keep.txt"), "mine");
@@ -61,6 +65,10 @@ export async function run() {
       assert.equal((await fs.readdir(path.join(base, entries[1]))).length, 1);
     }
     assert.equal(await fs.readFile(configPath, "utf8"), config);
+  }
+  const doctor = await vscode.commands.executeCommand<{ checks: { name: string; status: string }[] }>("graphqlDesk.doctor");
+  for (const name of ["active-checker", "live-bridge", "generated-ownership"]) {
+    assert.equal(doctor.checks.find(check => check.name === name)?.status, "ready", JSON.stringify(doctor.checks));
   }
   await fs.writeFile(requiredEnv("GRAPHQL_DESK_RESULT_PATH"), JSON.stringify({ outcome: "managed-feedback-observed" }));
 }

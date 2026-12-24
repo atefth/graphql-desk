@@ -41,7 +41,8 @@ async function crashed(t: test.TestContext) {
     return true;
   });
   const roots: string[] = [];
-  t.mock.method(pyright, "startManagedPyright", async ({ stubRoot, onSpawn }: Start) => {
+  t.mock.method(pyright, "startManagedPyright", async ({ acquireRoot, onSpawn }: Start) => {
+    const stubRoot = acquireRoot();
     const pid = child + roots.length;
     roots.push(stubRoot);
     let release!: () => void;

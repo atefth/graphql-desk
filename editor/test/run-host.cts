@@ -233,6 +233,7 @@ async function runHost(version: string, suite: string, factorySuite: boolean, te
   const profileSettings = path.join(profile, "User");
   await fs.mkdir(profileSettings, { recursive: true });
   await fs.writeFile(path.join(profileSettings, "settings.json"), JSON.stringify({
+    ...(suite === "managedFeedback" ? {} : { "graphqlDesk.managedPyright": false }),
     "extensions.autoUpdate": "off",
     "extensions.autoCheckUpdates": false,
     "telemetry.telemetryLevel": "off",
@@ -242,7 +243,7 @@ async function runHost(version: string, suite: string, factorySuite: boolean, te
     "files.autoSave": "off",
     "python.defaultInterpreterPath": python,
     "graphqlDesk.pythonPath": factorySuite || suite === "standaloneDocuments" || suite === "managedFeedback" ? python : "",
-    ...(suite === "managedFeedback" ? { "graphqlDesk.managedPyright": true, "python.analysis.stubPath": "custom" } : {}),
+    ...(suite === "managedFeedback" ? { "python.analysis.stubPath": "custom" } : {}),
     "python.experiments.enabled": false,
     "python.analysis.aiHoverSummaries": false,
     ...(suite === "ownedAnalysis" ? { "python.analysis.typeCheckingMode": "strict", "python.analysis.stubPath": stubRoot } : {}),

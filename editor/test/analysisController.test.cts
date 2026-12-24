@@ -1562,7 +1562,8 @@ test("failed Pyright startup never triggers a retry from its own file events", a
   });
   t.after(() => controller.dispose());
   const watcher = required(fixture.watchers.find(item => item.pattern.pattern === "**/*"));
-  t.mock.method(managedPyright, "startManagedPyright", async ({ stubRoot }: { stubRoot: string }) => {
+  t.mock.method(managedPyright, "startManagedPyright", async ({ acquireRoot }: { acquireRoot(): string }) => {
+    const stubRoot = acquireRoot();
     for (const file of [path.dirname(stubRoot), stubRoot, path.join(stubRoot, "pkg"), path.join(stubRoot, "pkg/query.pyi")]) {
       watcher.fire(Uri.file(file));
     }

@@ -13,7 +13,7 @@ const python = process.env.GRAPHQL_DESK_PYTHON ??
 
 test("managed Pyright requires trust before interpreter discovery", async () => {
   await assert.rejects(startManagedPyright({
-    python: path.resolve("absent"), workspace: __dirname, stubRoot: __dirname, isTrusted: () => false,
+    python: path.resolve("absent"), workspace: __dirname, acquireRoot: () => __dirname, isTrusted: () => false,
   }), /trusted workspace/);
 });
 
@@ -34,7 +34,7 @@ test("one owned Pyright reader follows unsaved types, rejects stale feedback and
   await fs.writeFile(config, original);
   const sources = new Map([[source, "from generated import result\nselected = result\nconfirmed: str = selected\n"]]);
   let trusted = true;
-  const session = await startManagedPyright({ python, workspace, stubRoot, isTrusted: () => trusted });
+  const session = await startManagedPyright({ python, workspace, acquireRoot: () => stubRoot, isTrusted: () => trusted });
   started = session;
   const publish = (type: string) => session.publish(new Map([[stub, "result: " + type + "\n"]]), sources);
   const position = { line: 1, character: 2 };
@@ -145,7 +145,7 @@ test("a stalled write retires its checker and waits for process close", async t 
   const stubRoot = path.join(workspace, ".graphql-desk", "reader");
   await fs.mkdir(stubRoot, { recursive: true });
   const launched = t.mock.method(childProcess, "spawn");
-  const session = await startManagedPyright({ python, workspace, stubRoot, isTrusted: () => true });
+  const session = await startManagedPyright({ python, workspace, acquireRoot: () => stubRoot, isTrusted: () => true });
   reader = session;
   const child = launched.mock.calls.at(-1)?.result;
   assert.ok(child?.stdin);

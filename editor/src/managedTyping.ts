@@ -50,19 +50,25 @@ export function createManagedTyping(vscode: Host, workspace: string, removed?: (
       if (!current()) return null;
       if (active) validateManagedImports(files);
       if (!active) {
-        const imports = createManagedImports(vscode, workspace, files, partial => {
-          active = { imports: partial, inventory, released: true };
-        }, removed, recovery);
-        const session: Session = { imports, inventory, released: true };
-        active = session;
-        session.reader = await startManagedPyright({
-          python, workspace, stubRoot: session.imports.root, isTrusted: trusted,
+        let session!: Session;
+        const reader = await startManagedPyright({
+          python, workspace, isTrusted: trusted,
+          acquireRoot() {
+            if (!current()) throw new Error("Managed Pyright startup interrupted");
+            const imports = createManagedImports(vscode, workspace, files, partial => {
+              active = { imports: partial, inventory, released: true };
+            }, removed, recovery);
+            active = session = { imports, inventory, released: true };
+            return imports.root;
+          },
           async onSpawn(closed, pid) {
             session.released = false;
             void closed.then(() => { session.released = true; });
-            if (recovery) await imports.checkpoint(pid ?? 0);
+            if (recovery) await session.imports.checkpoint(pid ?? 0);
           },
         });
+        session.reader = reader;
+        active = session;
       }
       const { imports, reader } = active;
       if (!reader || !current()) return null;
@@ -78,6 +84,11 @@ export function createManagedTyping(vscode: Host, workspace: string, removed?: (
       imports.verify();
       const valid = () => current() && active?.reader === reader && !active.released;
       return {
+        verify() {
+          if (!valid() || !reader.isCurrent(version)) return false;
+          imports.verify();
+          return true;
+        },
         async hover(file: string, position: Position) {
           if (!valid()) return null;
           const result = await reader.hover(file, position, version);

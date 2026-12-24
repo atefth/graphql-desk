@@ -94,8 +94,9 @@ lifecycle and public release acceptance have separate checks.
 
 ## Run the development editor extension
 
-Install GraphQL Desk into the Python environment selected by VS Code's Python
-extension. Provision the JavaScript dependencies from the checkout:
+Select the locked Python environment in VS Code, or install GraphQL Desk
+and `pyright==1.1.414` together in the selected environment. The Python
+package alone does not install the checker. Build the extension from the checkout.
 
 ```console
 cd editor
@@ -105,28 +106,27 @@ npm run build
 
 Launch a VS Code development window with `--extensionDevelopmentPath` pointing to
 the absolute path of that `editor` directory, and open the configured Python
-workspace. This is a source-development workflow, not a packaged VSIX installer.
-The extension requires a desktop workspace extension host. Install the Python and
-Pylance extensions through their normal distribution; GraphQL Desk does not bundle
-them. The [editor implementation notes](../implementation/editor-providers.md)
+workspace. This runs the extension directly from the checkout.
+Use a desktop workspace extension host. Install the Python extension to select
+an interpreter. Install Pylance separately through its normal distribution if
+you use it. GraphQL Desk bundles neither extension. The
+[editor implementation notes](../implementation/editor-providers.md)
 describe the pinned host checks and reproduction harness.
 
 A blank `graphqlDesk.pythonPath` uses the Python extension's selected executable.
-An override must be an absolute interpreter path with GraphQL Desk installed.
-The extension uses a managed `.graphql-desk` workspace directory for generated
-typing. When it owns the setting, it can manage `python.analysis.stubPath`, or a
-project Pyright configuration that takes precedence, while preserving unrelated
-settings and prior custom typing roots. Foreign or changed files cause a conflict;
-do not edit generated artifacts or clear recovery state to force a successful
-report. See [owned-output and recovery notes](../implementation/owned-analysis-stubs.md).
+An override must point to an absolute interpreter path with both packages installed.
+The default checker keeps temporary import files in `.graphql-desk/reader-managed/`.
+It leaves existing Pylance settings and older generated files in place.
+Keep generated files and recovery records intact if a conflict occurs. See
+[managed Pyright setup and recovery](configuration-and-cli.md#managed-pyright-preview)
+and [upgrading from Pylance](configuration-and-cli.md#upgrading-from-pylance).
 
 Trust is required for interpreter processes, managed writes and remote schema
 requests. Untrusted workspaces have limited lexical support. Typing alone does not
 fetch a remote schema by default; use **GraphQL Desk: Refresh Schema**. A positive
 `schema_refresh_interval` explicitly enables trusted polling.
 
-Run **GraphQL Desk: Doctor** for the active host's report. A selected interpreter
-or an active Pylance extension alone does not prove that fresh generated types
-were consumed. Unknown ownership or bridge verification remains degraded. Full
-lifecycle, reader-retention and release gates remain open; use the
+Run **GraphQL Desk: Doctor** to verify the active checker and current typing
+snapshot. A missing checker or stale snapshot prevents a healthy report. Full lifecycle,
+reader safety and release acceptance remain open. See the
 [compatibility guide](api-and-compatibility.md) before relying on this for a team.

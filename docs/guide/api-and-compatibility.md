@@ -137,9 +137,11 @@ other editors and browser-only VS Code are not initial support promises. Keep
 Pylance user-installed under its normal terms. See the exact pins and budgets in
 the [support contract](../contracts/support-performance-and-evidence.md).
 
-Doctor can report degraded health with an active Pylance extension when it
-cannot confirm that Pylance consumed fresh types. See the [Doctor replay](../implementation/doctor.md#reproduce-the-custom-stub-path-check)
-and [reader lifetime tracking](https://github.com/atefth/graphql-desk/issues/355).
+Those installation checks do not establish live feedback on every platform.
+For the default checker, follow the [managed Pyright setup](configuration-and-cli.md#managed-pyright-preview).
+If you previously used Pylance, see [upgrade and fallback guidance](configuration-and-cli.md#upgrading-from-pylance).
+The [Doctor replay](../implementation/doctor.md#reproduce-the-custom-stub-path-check)
+covers the legacy Pylance workflow.
 
 To opt into standalone `.graphql` files, [list them in the project configuration](configuration-and-cli.md#optional-standalone-graphql-documents).
 Persistent turbo caching remains unsupported. The
