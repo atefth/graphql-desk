@@ -25,7 +25,7 @@ network requests, project imports, output writes or background scheduling.
 | `minifyIntrospection`, `preprocessIntrospection` | `minify_introspection`, `preprocess_introspection`; JSON introspection and a typed Python `SchemaMap` |
 | `outputIntrospectionFile`, `extractIntrospectionHeader` | Pure `output_introspection_file`, `extract_introspection_header`; Python `.py`/`.pyi` and leading `#` comments |
 | Root parser/scalar/opaque marker type capabilities (`parseDocument`, `$tada`, `__mapType`) | Standard `parse`/`DocumentNode`, existing exact generated parser companions, `ScalarMapping`, `FragmentIdentity`/`FragmentRef`/`FragmentDocument`, and `SchemaMap`; no runtime marker keys |
-| Optional `setupCache`/`AbstractSetupCache` and turbo utilities | Unsupported until #83/#84; no acceleration dependency for required typing or these utilities |
+| Optional `setupCache`/`AbstractSetupCache` and turbo utilities | Python exposes [saved package caching](../guide/configuration-and-cli.md#saved-type-cache) through `graphql_desk.cli.generate_turbo`. There is no separate public cache class. |
 
 `parse_config` accepts a settings mapping or TOML text with an explicit
 `config_path`. `load_config` selects an explicit `pyproject.toml` or nearest project;

@@ -18,7 +18,7 @@ from typing import Literal, NoReturn, cast
 import tomlkit
 from graphql import GraphQLError, print_schema
 
-from . import config_files
+from . import config_files, turbo
 from .config import (
     ProjectConfig,
     SchemaConfig,
@@ -40,7 +40,11 @@ from .fragments import (
     index_fragments,
     unused_colocated_fragment_diagnostics,
 )
-from .output_generation import OutputGenerationConflict, publish_output_package
+from .output_generation import (
+    OutputGenerationConflict,
+    publish_output_package,
+    verified_manifest,
+)
 from .persisted_bindings import generated_header, render_persisted_bindings
 from .persisted_manifest import collect_persisted_manifests
 from .project import (
@@ -328,6 +332,11 @@ def _parser() -> argparse.ArgumentParser:
     doctor.add_argument(
         "--schema", default=argparse.SUPPRESS, help="Select one configured schema"
     )
+    warm = commands.add_parser("turbo", help="Warm the configured type cache")
+    warm.add_argument("-c", "--config", default=argparse.SUPPRESS)
+    warm.add_argument("--schema", default=argparse.SUPPRESS)
+    warm.add_argument("-o", "--output", help="Select the configured cache_output")
+    warm.add_argument("-w", "--fail-on-warn", action="store_true")
     persisted = commands.add_parser(
         "generate-persisted",
         help="Generate persisted operation manifests and typed bindings",
@@ -1577,6 +1586,8 @@ def _generate_output(
     disable_preprocessing: bool | None,
     environment: Mapping[str, str],
     stdout_is_terminal: bool,
+    warm: bool = False,
+    fail_on_warn: bool = False,
 ) -> int:
     selected = effective_project(Path.cwd(), explicit_config=config_path)
     if selected is None:
@@ -1602,11 +1613,18 @@ def _generate_output(
             else original.disable_preprocessing or disable_preprocessing
         ),
     )
+    if warm and not config.cache_enabled:
+        print("Turbo is disabled. Set cache_enabled and cache_output.", file=sys.stderr)
+        return 1
     if explicit_output is not None:
         destination = Path(explicit_output)
         if not destination.is_absolute():
             destination = Path.cwd() / destination
-        if destination.resolve() != schemas[0].schema_output.resolve():
+        if warm:
+            if destination.absolute() != schemas[0].cache_output:
+                print("--output must match cache_output.", file=sys.stderr)
+                return 1
+        elif destination.resolve() != schemas[0].schema_output.resolve():
             raise ValueError(
                 "--output must be the selected schema_output inside generated_package"
             )
@@ -1654,6 +1672,33 @@ def _generate_output(
     if standalone_issues:
         _report_diagnostics(standalone_issues, standalone_modules)
         return 1
+    package = config.root.joinpath(*config.generated_package.split("."))
+    indexes: dict[Path, config_files.ConfigSnapshot | None] = {}
+    key: str | None = None
+    if config.cache_enabled and not to_stdout:
+        try:
+            for schema in schemas:
+                assert schema.cache_output is not None
+                indexes[schema.cache_output] = turbo.read_index(schema.cache_output)
+            if warm or all(indexes.values()):
+                key = turbo.input_key(
+                    config, modules + standalone_modules, schema_contexts
+                )
+        except (OSError, RuntimeError, ValueError):
+            if warm:
+                print(
+                    "Turbo unavailable. Check cache_output and ownership.",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            if not warm and key is not None and package.resolve() == package:
+                manifest = verified_manifest(package, config.generated_package)
+                if manifest and all(
+                    idx and idx.data == turbo.index_text(key, manifest).encode()
+                    for idx in indexes.values()
+                ):
+                    return 0
     sources = resolve_project(
         modules,
         bindings=(
@@ -1679,6 +1724,14 @@ def _generate_output(
         project_id=project_id,
     )
     diagnostics = artifacts.diagnostics
+    if warm and (diagnostics or sources.diagnostics):
+        problems = tuple(dict.fromkeys((*diagnostics, *sources.diagnostics)))
+        _report_diagnostics(problems, modules)
+        if fail_on_warn or any(item.code not in _WARNING_CODES for item in problems):
+            print("Diagnostics prevent warming the type cache.", file=sys.stderr)
+            return 1
+        print("Warnings found. Skipping cache publication.", file=sys.stderr)
+        return 0
     if diagnostics:
         _report_diagnostics(diagnostics, modules)
         standalone_owners = {
@@ -1708,13 +1761,42 @@ def _generate_output(
         if not item.relative_path.startswith(package_prefix):
             raise ValueError("Generated output escapes generated_package")
         package_files[item.relative_path.removeprefix(package_prefix)] = item.text
-    publish_output_package(
-        config.root.joinpath(*config.generated_package.split(".")),
+    manifest = publish_output_package(
+        package,
         package_files,
         generated_package=config.generated_package,
         disable_preprocessing=config.disable_preprocessing,
     )
+    if warm:
+        assert key is not None
+        for path, snapshot in indexes.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            config_files.capture_config_directories(path.parent)
+            _stage_outputs(
+                {path: turbo.index_text(key, manifest)},
+                expected={path: snapshot},
+                directory_identity=path.parent.lstat(),
+            )
     return 0
+
+
+def generate_turbo(
+    *,
+    config: Path | str | None = None,
+    schema: str | None = None,
+    output: Path | str | None = None,
+    fail_on_warn: bool = False,
+    environment: Mapping[str, str] | None = None,
+) -> None:
+    """Warm the persistent type cache, raising OutputGenerationError on failure."""
+    _write_types(
+        config=config,
+        schema=schema,
+        output=output,
+        environment=environment,
+        warm=True,
+        fail_on_warn=fail_on_warn,
+    )
 
 
 def generate_output(
@@ -1727,6 +1809,27 @@ def generate_output(
     environment: Mapping[str, str] | None = None,
 ) -> None:
     """Generate configured schema and operation typing files."""
+    _write_types(
+        config=config,
+        schema=schema,
+        output=output,
+        environment=environment,
+        disable_preprocessing=disable_preprocessing,
+        silent=silent,
+    )
+
+
+def _write_types(
+    *,
+    config: Path | str | None,
+    schema: str | None,
+    output: Path | str | None,
+    environment: Mapping[str, str] | None,
+    disable_preprocessing: bool | None = None,
+    silent: bool = False,
+    warm: bool = False,
+    fail_on_warn: bool = False,
+) -> None:
     diagnostics = StringIO()
     try:
         with redirect_stderr(diagnostics):
@@ -1735,6 +1838,8 @@ def generate_output(
                 schema,
                 str(output) if output is not None else None,
                 disable_preprocessing=disable_preprocessing,
+                warm=warm,
+                fail_on_warn=fail_on_warn,
                 environment=os.environ if environment is None else environment,
                 stdout_is_terminal=True,
             )
@@ -1998,6 +2103,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         command_line = list(sys.argv[1:] if argv is None else argv)
         for position in range(len(command_line) - 1):
             alias = command_line[position : position + 2]
+            if alias == ["generate", "turbo"]:
+                command_line[position : position + 2] = ["turbo"]
+                break
             if alias == ["generate", "persisted"]:
                 command_line[position : position + 2] = ["generate-persisted"]
                 break
@@ -2037,6 +2145,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 headers=_schema_header_arguments(arguments.header),
                 environment=dict(os.environ),
                 stdout_is_terminal=sys.stdout.isatty(),
+            )
+        if arguments.command == "turbo":
+            return _generate_output(
+                config_path,
+                schema_name,
+                arguments.output,
+                disable_preprocessing=None,
+                environment=os.environ,
+                stdout_is_terminal=True,
+                warm=True,
+                fail_on_warn=arguments.fail_on_warn,
             )
         if arguments.command == "generate-output":
             return _generate_output(

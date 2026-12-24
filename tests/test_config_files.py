@@ -304,9 +304,7 @@ class ConfigFileTests(unittest.TestCase):
                 old_root.rename(self.root)
 
         self.addCleanup(restore_root)
-        capture = cast(
-            Callable[..., ConfigSnapshot], getattr(config_files, "_capture_config")
-        )
+        capture = config_files.capture_config
         swapped = False
 
         def capture_then_swap(path: Path, *, writable: bool = False) -> ConfigSnapshot:
@@ -319,7 +317,7 @@ class ConfigFileTests(unittest.TestCase):
             return snapshot
 
         request = self.request()
-        with patch("graphql_desk.config_files._capture_config", capture_then_swap):
+        with patch("graphql_desk.config_files.capture_config", capture_then_swap):
             reply = self.worker.handle(request)
         self.assertTrue(swapped)
         self.assertFalse(reply["ok"])

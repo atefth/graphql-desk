@@ -338,7 +338,7 @@ def _check_directories(directories: DirectoryAnchor) -> None:
             raise ValueError("Configuration directory changed")
 
 
-def _capture_config(path: Path, *, writable: bool = False) -> ConfigSnapshot:
+def capture_config(path: Path, *, writable: bool = False) -> ConfigSnapshot:
     identity = path.lstat()
     if not stat.S_ISREG(identity.st_mode) or identity.st_size > MAX_CONFIG_BYTES:
         raise ValueError("Configuration must be a bounded regular file")
@@ -368,7 +368,7 @@ def _proof(snapshot: ConfigSnapshot) -> list[str]:
 
 def _matches_proof(path: Path, proof: list[str]) -> bool:
     try:
-        return _proof(_capture_config(path)) == proof
+        return _proof(capture_config(path)) == proof
     except (OSError, ValueError):
         return False
 
@@ -415,7 +415,7 @@ class ConfigFileStage:
         if len(data) > MAX_CONFIG_BYTES or not _HASH.fullmatch(expected_hash):
             raise ValueError("Invalid configuration content or fingerprint")
         _check_directories(self.directories)
-        original = _capture_config(self.target, writable=True)
+        original = capture_config(self.target, writable=True)
         original.data.decode("utf-8")
         self.original = _proof(original)
         if self.original[-2] != expected_hash:

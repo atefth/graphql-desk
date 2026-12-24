@@ -337,7 +337,12 @@ def _mappings(
 
 
 def _schema(
-    table: dict[str, object], name: str, root: Path, package: Path
+    table: dict[str, object],
+    name: str,
+    root: Path,
+    package: Path,
+    *,
+    cache_enabled: bool,
 ) -> SchemaConfig:
     output = _path(table.get("schema_output"), root, "schema_output")
     expected = package / f"{name}.pyi"
@@ -354,6 +359,12 @@ def _schema(
         if path.suffix != ".graphql":
             raise ValueError("documents must resolve to .graphql paths")
         documents.append(path)
+    if cache_enabled and "cache_output" in table:
+        raw = _string(table["cache_output"], "cache_output").replace(
+            "${configDir}", str(root)
+        )
+        if (root / raw).absolute() != _path(raw, root, "cache_output"):
+            raise ValueError("cache_output cannot use redirected paths")
     return SchemaConfig(
         name=name,
         origin=_origin(table.get("schema"), root),
@@ -494,8 +505,6 @@ def parse_project_settings(
     if template_fragment_composition and "template" not in table:
         raise ValueError("template_fragment_composition requires template")
     cache_enabled = _boolean(table, "cache_enabled", False)
-    if cache_enabled:
-        raise ValueError("Persistent cache is not implemented; disable cache_enabled")
     schemas: list[SchemaConfig] = []
     if "schemas" in table:
         if table.keys() & _SCHEMA_KEYS:
@@ -511,11 +520,27 @@ def parse_project_settings(
                 raise ValueError("Schema names must be GraphQL identifiers")
             if name in {"sources", "persisted", "parsers", "__init__"}:
                 raise ValueError("Schema name collides with a generated namespace")
-            schemas.append(_schema(item, name, root, package))
+            schemas.append(
+                _schema(item, name, root, package, cache_enabled=cache_enabled)
+            )
     else:
-        schemas.append(_schema(table, "default", root, package))
+        schemas.append(
+            _schema(table, "default", root, package, cache_enabled=cache_enabled)
+        )
     if len({item.name for item in schemas}) != len(schemas):
         raise ValueError("Schema names must be unique")
+    if cache_enabled:
+        for schema in schemas:
+            cache = schema.cache_output
+            if (
+                cache is None
+                or cache.suffix != ".json"
+                or cache.is_relative_to(package)
+            ):
+                raise ValueError(
+                    "Set cache_output to a project JSON file outside generated_package"
+                )
+            _inside(cache, root, "cache_output")
     used = {os.path.normcase(str(path)), os.path.normcase(str(path.resolve()))}
     for schema in schemas:
         if schema.origin.local_path is not None:
