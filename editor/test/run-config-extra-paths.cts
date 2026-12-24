@@ -49,6 +49,7 @@ async function main() {
     const userSettings = path.join(profile, "User");
     await fs.mkdir(userSettings, { recursive: true });
     await fs.writeFile(path.join(userSettings, "settings.json"), JSON.stringify({
+      "graphqlDesk.managedPyright": false,
       "extensions.autoUpdate": "off",
       "extensions.autoCheckUpdates": false,
       "telemetry.telemetryLevel": "off",

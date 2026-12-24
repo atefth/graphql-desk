@@ -1562,7 +1562,8 @@ test("failed Pyright startup never triggers a retry from its own file events", a
   });
   t.after(() => controller.dispose());
   const watcher = required(fixture.watchers.find(item => item.pattern.pattern === "**/*"));
-  t.mock.method(managedPyright, "startManagedPyright", async ({ stubRoot }: { stubRoot: string }) => {
+  t.mock.method(managedPyright, "startManagedPyright", async ({ acquireRoot }: { acquireRoot(): string }) => {
+    const stubRoot = acquireRoot();
     for (const file of [path.dirname(stubRoot), stubRoot, path.join(stubRoot, "pkg"), path.join(stubRoot, "pkg/query.pyi")]) {
       watcher.fire(Uri.file(file));
     }
@@ -1581,6 +1582,35 @@ test("failed Pyright startup never triggers a retry from its own file events", a
   watcher.fire(Uri.file(removed[0]));
   assert.equal(invalidations, 1);
   await typing.close();
+});
+
+for (const replacement of ["disk", "dirty"]) test(`a late file search ignores retired modules but includes a ${replacement} replacement`, async t => {
+  const fixture = await setup(t);
+  const controller = createAnalysisController(fixture.vscode);
+  t.after(() => controller.dispose());
+  const snapshot = controller.snapshot(fixture.main);
+  const bundle = required(await controller.analyze(snapshot));
+  const name = ".graphql-desk/reader-managed/old/pkg/__init__.py";
+  const file = path.join(fixture.root, name);
+  // findFiles can return a listing from before the reader retired during an edit.
+  fixture.candidates(["main.py", name]);
+  controller.noteOwnedGenerationRemoval(file);
+  assert.equal(await controller.isCurrent(bundle, snapshot), true);
+  const watcher = required(fixture.watchers.find(item => item.pattern.pattern === "**/*"));
+  watcher.fire(Uri.file(file));
+  // A single retiring reader can overflow the ordinary watcher history.
+  for (let index = 0; index < 513; ++index) {
+    const sibling = path.join(path.dirname(file), `other${index}.pyi`);
+    controller.noteOwnedGenerationRemoval(sibling);
+    watcher.fire(Uri.file(sibling));
+  }
+  assert.equal(await controller.isCurrent(bundle, snapshot), true);
+  if (replacement === "dirty") fixture.document(name, "user = True\n").isDirty = true;
+  else {
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, "user = True\n");
+  }
+  assert.equal(await controller.isCurrent(bundle, snapshot), false, "a replacement is a new input");
 });
 
 test("a verified generation removal can be the first watcher notification", async t => {

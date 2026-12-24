@@ -1,10 +1,11 @@
 import path = require("node:path");
 import type { Diagnostic, TextDocument, Uri } from "vscode";
 import { createManagedTyping } from "./managedTyping";
+import { ManagedPyrightSetupError } from "./managedPyright";
 
 type Reader = ReturnType<typeof createManagedTyping>;
 type Snapshot = NonNullable<Awaited<ReturnType<Reader["publish"]>>>;
-type Session = { reader: Reader; retiring: boolean; closing?: Promise<void> };
+type Session = { reader: Reader; retiring: boolean; closing?: Promise<void>; warnedPython?: string };
 type Feedback = { documents: Map<TextDocument, number>; current(): boolean; snapshot?: Snapshot };
 
 export function createManagedFeedback(vscode: typeof import("vscode"), log: (message: string) => void, removed?: (file: string) => void, recovery?: import("./managedImports").Recovery) {
@@ -117,10 +118,19 @@ export function createManagedFeedback(vscode: typeof import("vscode"), log: (mes
       }
       diagnostics.set(results);
       entry.snapshot = snapshot;
+      session.warnedPython = undefined;
       return true;
-    } catch {
-      if (entry.current()) throw new Error("Check pyright 1.1.414 in the selected Python environment and the managed import directory");
-      return false;
+    } catch (error) {
+      if (!entry.current()) return false;
+      const session = sessions.get(workspace);
+      if (session && error instanceof ManagedPyrightSetupError) {
+        if (session.warnedPython !== python) {
+          session.warnedPython = python;
+          void vscode.window.showWarningMessage(error.message);
+        }
+        throw error;
+      }
+      throw new Error("Check pyright 1.1.414 in the selected Python environment and the managed import directory");
     } finally { if (!entry.snapshot) clear(workspace, entry); }
   }
   async function close() {
@@ -137,5 +147,10 @@ export function createManagedFeedback(vscode: typeof import("vscode"), log: (mes
     for (const { reader } of sessions.values()) if (reader.owns(filename)) return true;
     return false;
   }
-  return { invalidate, publish, remove, close, isReaderOutput };
+  function verifiedSnapshot(workspace: string) {
+    const entry = active.get(workspace);
+    try { return entry?.current() && entry.snapshot?.verify() ? entry.snapshot : undefined; }
+    catch { return undefined; }
+  }
+  return { invalidate, publish, remove, close, isReaderOutput, verifiedSnapshot };
 }

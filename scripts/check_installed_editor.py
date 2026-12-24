@@ -329,6 +329,7 @@ def check_activation(
         )
         settings.update(
             {
+                "graphqlDesk.managedPyright": False,
                 "python.defaultInterpreterPath": str(python),
                 "python.analysis.stubPath": "custom-stubs",
                 "python.analysis.typeCheckingMode": "strict",

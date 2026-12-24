@@ -3,6 +3,7 @@ import assert = require("node:assert/strict");
 import path = require("node:path");
 import * as typing from "../src/managedTyping";
 import { createManagedFeedback } from "../src/managedFeedback";
+import { ManagedPyrightSetupError } from "../src/managedPyright";
 
 type Host = typeof import("vscode");
 type Request = Parameters<ReturnType<typeof typing.createManagedTyping>["publish"]>[0];
@@ -41,7 +42,9 @@ function fixture(t: test.TestContext) {
   }
   let disposed = 0;
   const disposable = { dispose() { disposed++; } };
+  const warnings: string[] = [];
   const host = {
+    window: { showWarningMessage(message: string) { warnings.push(message); } },
     workspace: state,
     languages: {
       createDiagnosticCollection(name: string) {
@@ -60,6 +63,7 @@ function fixture(t: test.TestContext) {
   const calls: Request[] = [], logs: string[] = [];
   let readers = 0;
   const server = {
+    verify: () => true,
     diagnostics: async (_file: string) => [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
       message: "Invalid assignment", severity: 2, code: "reportAssignmentType" }],
     hover: async () => ({ contents: { kind: "plaintext", value: "str\n\x60\x60\x60\n[run](command:danger)" } }),
@@ -72,7 +76,7 @@ function fixture(t: test.TestContext) {
   const ui = createManagedFeedback(host, message => logs.push(message));
   t.after(() => ui.close());
   let current = true;
-  return { ui, a, b, c, reports, calls, state, server, logs, readers: () => readers, disposed: () => disposed,
+  return { ui, a, b, c, reports, calls, state, server, logs, warnings, readers: () => readers, disposed: () => disposed,
     stale() { current = false; },
     publish: (workspace = root) => ui.publish(workspace, "python", [], () => current),
     hover: (doc = a, token = { isCancellationRequested: false }) => registered.provideHover(doc, { line: 0, character: 1 }, token) };
@@ -98,6 +102,34 @@ test("only open folder sources reach managed feedback and hover treats docstring
   f.ui.invalidate();
   assert.equal(f.reports.size, 0);
   assert.equal(await f.hover(), undefined);
+});
+
+test("Doctor only sees feedback with verified imports and current open buffers", async t => {
+  const f = fixture(t);
+  assert.equal(f.ui.verifiedSnapshot(root), undefined);
+  assert.equal(await f.publish(), true);
+  assert.ok(f.ui.verifiedSnapshot(root));
+  f.server.verify = () => { throw new Error("file changed"); };
+  assert.equal(f.ui.verifiedSnapshot(root), undefined);
+  f.server.verify = () => true;
+  f.a.version++;
+  assert.equal(f.ui.verifiedSnapshot(root), undefined);
+});
+
+test("only a current setup failure warns once until recovery", async t => {
+  const f = fixture(t);
+  const original = f.server.diagnostics;
+  f.server.diagnostics = async () => { throw new ManagedPyrightSetupError(); };
+  await assert.rejects(f.publish(), /pyright==1.1.414/);
+  await assert.rejects(f.publish(), /pyright==1.1.414/);
+  assert.equal(f.warnings.length, 1);
+  assert.match(f.warnings[0], /selected Python environment.*reload/);
+  assert.equal(f.reports.size, 0);
+  f.server.diagnostics = original;
+  assert.equal(await f.publish(), true);
+  f.server.diagnostics = async () => { f.stale(); throw new ManagedPyrightSetupError(); };
+  assert.equal(await f.publish(), false);
+  assert.equal(f.warnings.length, 1);
 });
 
 test("invalidation during the final pull never publishes partial results or clears a newer response", async t => {

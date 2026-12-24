@@ -90,6 +90,10 @@ const canonical = (value: string): string => {
   }
   return process.platform === "win32" ? result.toLowerCase() : result;
 };
+function isMissing(filename: string) {
+  try { fs.lstatSync(filename); return false; }
+  catch (error: unknown) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
+}
 const generationRemovalKey = (value: string) => {
   const absolute = path.resolve(value);
   const location = path.join(canonical(path.dirname(absolute)), path.basename(absolute));
@@ -543,9 +547,11 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
       const filename = localPath(document);
       return !filename || !isGeneratedRuntime(filename);
     });
-    // Runtime companions count as sources only if the file is not a GraphQL Desk artifact.
+    // A search started before reader cleanup can still list a retired module.
+    // Only ignore verified removals on disk. Dirty buffers below remain inputs.
     const candidates = new Set(found.filter(uri => uri.scheme === "file").map(uri => canonical(uri.fsPath))
-      .filter(filename => !isGeneratedRuntime(filename)));
+      .filter(filename => !isGeneratedRuntime(filename) &&
+        !(pendingGenerationRemovals.has(filename) && isMissing(filename))));
     const diskCandidates = new Set(candidates);
     for (const document of documents) {
       const filename = localPath(document)!;
@@ -1098,12 +1104,11 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
             ownedAnalysisPaths.delete(filename);
             ownedAnalysisDirectories.delete(filename);
             recentDiskInvalidations.delete(filename);
-            try { fs.lstatSync(resource.fsPath); }
-            catch (error: unknown) {
-              if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-                rememberDiskFingerprint(filename, "missing", true);
-                return;
-              }
+            if (isMissing(resource.fsPath)) {
+              // Keep exact search hits through cleanup bursts larger than the disk event history.
+              if (filename.endsWith(".py")) pendingGenerationRemovals.add(filename);
+              rememberDiskFingerprint(filename, "missing", true);
+              return;
             }
           }
         }
@@ -1240,10 +1245,7 @@ function createAnalysisController(vscode: ControllerHost, { workerFactory = crea
           [".py", ".pyi", ".typed"].includes(path.extname(filename).toLowerCase())) {
         // Pylance can close a clean generated document after its owned file was removed.
         if (!document.isDirty && recentDiskInvalidations.get(filename)?.ownedDeletion) {
-          try { fs.lstatSync(filename); }
-          catch (error: unknown) {
-            if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-          }
+          if (isMissing(filename)) return;
           recentDiskInvalidations.delete(filename);
         }
         const folder = (vscode.workspace.workspaceFolders ?? []).find(item => item.uri.scheme === "file" &&

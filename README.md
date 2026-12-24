@@ -13,6 +13,8 @@ uv run python examples/typed_client/verify.py
 
 See [configuration and CLI](https://github.com/atefth/graphql-desk/blob/main/docs/guide/configuration-and-cli.md), [typing and fragments](https://github.com/atefth/graphql-desk/blob/main/docs/guide/typing-and-fragments.md), and [persisted releases](https://github.com/atefth/graphql-desk/blob/main/docs/guide/persisted-and-releases.md).
 
+For live Python hovers and diagnostics, the extension uses [managed Pyright](https://github.com/atefth/graphql-desk/blob/main/docs/guide/configuration-and-cli.md#managed-pyright-preview) by default. Install `pyright==1.1.414` alongside GraphQL Desk in the selected Python environment. The locked development environment already includes it.
+
 The implementation reuses graphql-core, graphql-language-service, and VS Code/Python/Pylance APIs. The separate saved-generator evaluation is documented in the repository.
 
 [Compatibility and migration](https://github.com/atefth/graphql-desk/blob/main/docs/guide/api-and-compatibility.md) and [acceptance evidence](https://github.com/atefth/graphql-desk/blob/main/docs/guide/evidence.md) explain supported workflows and remaining work.

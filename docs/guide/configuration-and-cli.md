@@ -13,18 +13,24 @@ merge with another configuration. Nested projects have independent ownership.
 
 ## Managed Pyright preview
 
-To try Python hovers and diagnostics without changing Pylance settings, install
-`pyright==1.1.414` alongside GraphQL Desk in the selected Python environment.
-Enable `graphqlDesk.managedPyright` in VS Code and reload the window. This
-setting applies to the whole window and defaults to off. Use a trusted workspace.
-The extension does not install Pyright for you.
+In trusted workspaces, GraphQL Desk runs a private Pyright process per active
+workspace folder by default. It checks open Python files, including unsaved edits,
+using basic type checking and its own import paths. It does not inherit project
+Pyright rules or change `stubPath`. Look for **GraphQL Desk Pyright** in Problems.
+Editor Doctor checks the current managed reader and its private import files.
+An installed package alone does not establish a working reader.
 
-GraphQL Desk starts its own Pyright process per active workspace folder. It
-provides basic type checking for open Python files, including unsaved edits.
-Look for **GraphQL Desk Pyright** in Problems. Pylance and other installed
-providers can still show their own results. The private checker uses its own
-import paths and does not inherit project-specific Pyright rules or change
-`stubPath`. The Pylance publication check in Doctor cannot verify this mode.
+If the checker is missing or fails verification, GraphQL Desk shows setup guidance.
+It does not install dependencies or switch automatically to Pylance. In the
+Python environment selected for that folder, install the pinned Python package
+alongside GraphQL Desk and reload the VS Code window.
+
+```console
+python -m pip install pyright==1.1.414
+```
+
+The locked development environment already includes the checker. A global npm
+installation or the Pylance extension alone cannot supply it.
 
 GraphQL Desk reserves one `.graphql-desk/reader-managed/` directory per folder.
 Only one window can own it at a time. Declarations go to the checker in memory.
@@ -38,11 +44,23 @@ both gone and the entire inventory matches. Remote sessions, an incomplete
 record, a reused process ID, an open file or any unexpected change can block
 recovery. GraphQL Desk preserves the files and refuses to create another copy.
 Close other windows using the folder and retry. If it stays blocked, inspect
-the folder for user changes before any manual cleanup. Older Pylance generations
-are outside this recovery path.
+the folder for user changes before any manual cleanup.
 
-To return to the default Pylance route, turn the setting off and reload the
-window.
+### Upgrading from Pylance
+
+The default leaves previous Pylance settings, project configuration and generated
+files in place. There is no automatic migration or cleanup of older generations.
+If Pylance still points to an old generation, it can show stale types alongside
+GraphQL Desk results. Both providers can report the same error. Check the source
+in Problems before relying on a diagnostic.
+
+To use the legacy workflow, explicitly set `"graphqlDesk.managedPyright": false`
+in VS Code settings and reload the window. This setting applies to the whole
+window. The legacy workflow can manage `python.analysis.stubPath` or the project
+Pyright configuration that takes precedence. It can remove older generations
+while Pylance is still reading them, which can interrupt live typing. See
+[reader lifetime tracking](https://github.com/atefth/graphql-desk/issues/355)
+and [owned output and recovery](../implementation/owned-analysis-stubs.md).
 
 ## Schema, types and source selection
 
@@ -168,9 +186,9 @@ GraphQL assets in the built wheel and allows schema-only SDL.
 In a trusted VS Code workspace, open a declared document for diagnostics,
 completion, hover, and navigation to schema fields and fragments. The editor
 uses the open buffer for live analysis. Saved Python files and generated
-packages stay intact during edits, and the managed Pylance types update as the
-named operation changes. Use fragment rename and extraction from embedded
-Python documents.
+packages stay intact during edits. With the default checker, open the Python
+consumer to see updated types as the named operation changes. Use fragment
+rename and extraction from embedded Python documents.
 
 The experimental `scan` report lists declared operations and fragments at
 their GraphQL file locations. Its graph links Python imports of generated

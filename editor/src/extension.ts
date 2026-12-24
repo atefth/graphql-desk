@@ -524,9 +524,14 @@ function activate(context: ExtensionContext) {
   const output = vscode.window.createOutputChannel("GraphQL Desk");
   // Choose one owner for this window. Switching owners requires a reload so the
   // previous route can drain without handing an active folder to another reader.
-  const feedback = vscode.workspace.getConfiguration("graphqlDesk").get<boolean>("managedPyright", false) === true
+  const feedback = vscode.workspace.getConfiguration("graphqlDesk").get<boolean>("managedPyright", true) !== false
     ? createManagedFeedback(vscode, message => output.appendLine(message), file => controller.noteOwnedGenerationRemoval(file),
       { state: context.workspaceState, machine: vscode.env.remoteName ? "" : vscode.env.machineId }) : undefined;
+  const unavailableReaders = new Set<string>();
+  function clearReaderFailure(root: string) {
+    if (unavailableReaders.delete(root) && !unavailableReaders.size &&
+        status.text === "GraphQL Desk: managed Pyright unavailable") status.hide();
+  }
   const pylanceRestarts = createPylanceRestartBatch(vscode.workspace, roots,
     () => !disposing && !disposed && controller.isTrusted(), () => {
     void (vscode.commands.executeCommand("python.analysis.restartLanguageServer") as Promise<unknown>)
@@ -851,11 +856,14 @@ function activate(context: ExtensionContext) {
       const files = result.projects.flatMap(project => project.files);
       files.push(...result.parser_overlay);
       try {
-        if (files.length) await feedback.publish(folderRoot, result.python, files, isCurrent);
-        else await feedback.remove(folderRoot);
+        if (!files.length) {
+          await feedback.remove(folderRoot);
+          if (isCurrent()) clearReaderFailure(folderRoot);
+        } else if (await feedback.publish(folderRoot, result.python, files, isCurrent)) clearReaderFailure(folderRoot);
       } catch (error) {
         if (isCurrent()) {
           output.appendLine('Managed Pyright unavailable: ' + String(error));
+          unavailableReaders.add(folderRoot);
           status.text = "GraphQL Desk: managed Pyright unavailable";
           status.show();
         }
@@ -1033,6 +1041,7 @@ function activate(context: ExtensionContext) {
       else pendingAnalysis.hide();
     },
     status: message => {
+      if (!message && unavailableReaders.size && vscode.workspace.isTrusted) message = "managed Pyright unavailable";
       if (message) { status.text = `GraphQL Desk: ${message}`; status.show(); }
       else status.hide();
     }, report: message => vscode.window.showInformationMessage(message) }) as Controller;
@@ -1074,6 +1083,7 @@ function activate(context: ExtensionContext) {
       for (const folder of event.removed) {
         const root = path.resolve(folder.uri.fsPath);
         clearInvalidatedDiagnostics(root);
+        clearReaderFailure(root);
         void feedback.remove(root).catch(error => output.appendLine("Reader cleanup deferred: " + String(error)));
       }
       refreshVisible(null, true);
@@ -1096,12 +1106,18 @@ function activate(context: ExtensionContext) {
     let publicationCurrent = () => true;
     const report = await collectEditorDoctor(vscode, {
       folder,
+      managedPyright: !!feedback,
       workerHealth: async () => observation?.report,
       isCurrent: async () => !disposing && !disposed && ticket === generation &&
         observation !== null && observation !== undefined && await observation.isCurrent(),
       verifyPublication: async () => {
         publicationCurrent = () => true;
         const folderRoot = path.resolve(folder!.uri.fsPath);
+        if (feedback) {
+          const snapshot = feedback.verifiedSnapshot(folderRoot);
+          if (snapshot) publicationCurrent = () => feedback.verifiedSnapshot(folderRoot) === snapshot;
+          return { ownership: !!snapshot, current: !!snapshot };
+        }
         await waitForRootReconfigurations(roots);
         const promise = roots.get(folderRoot);
         const managed = promise && await promise;
