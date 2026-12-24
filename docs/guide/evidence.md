@@ -202,8 +202,9 @@ compare 34 accepted and rejected examples in TypeScript, Pyright and mypy.
 The [CLI comparison](../../tests/fixtures/upstream_schema_cli/README.md)
 covers SDL output and persisted manifest differences.
 The [editor comparison](../../tests/fixtures/upstream_editor/README.md)
-checks quick fixes, fragment references and rename ranges against pinned
-GraphQLSP source functions. It does not launch VS Code or apply edits.
+checks field, argument and fragment completions, quick fixes, references
+and rename ranges against pinned GraphQLSP source functions. It does not
+launch VS Code or apply edits.
 
 These are scoped comparisons. Follow [upstream conformance](https://github.com/atefth/graphql-desk/issues/80)
 for the remaining prerequisite of [guide acceptance](https://github.com/atefth/graphql-desk/issues/81).

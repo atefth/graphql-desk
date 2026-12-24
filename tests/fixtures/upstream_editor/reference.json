@@ -1,5 +1,75 @@
 {
   "sourceCommit": "5f277f3fd444af4e7175c3e9afefd73cad465b5d",
+  "completions": [
+    {
+      "query": "{ pokemons { id n|am } }",
+      "entries": [
+        "name",
+        "power",
+        "attacks",
+        "__typename"
+      ]
+    },
+    {
+      "query": "{ pokemons { id |nam } }",
+      "entries": [
+        "name",
+        "power",
+        "attacks",
+        "__typename"
+      ]
+    },
+    {
+      "query": "{ pokemons(l|im: 1) { id } }",
+      "entries": [
+        "limit: "
+      ]
+    },
+    {
+      "query": "{ pokemons(l|im) { id } }",
+      "entries": [
+        "limit: "
+      ]
+    },
+    {
+      "query": "{ pokemons(limit: 1 l|im: 2) { id } }",
+      "entries": []
+    },
+    {
+      "query": "{ pokemons(limit: 1 l|im) { id } }",
+      "entries": []
+    },
+    {
+      "query": "{ pokemons { ...C|a } } fragment Card on Pokemon { id }",
+      "entries": [
+        "Card",
+        "...Card"
+      ]
+    },
+    {
+      "query": "{ pokemons { ...Card ...C|a } } fragment Card on Pokemon { id } fragment Cost on Pokemon { power }",
+      "entries": [
+        "Cost"
+      ]
+    },
+    {
+      "query": "{ pokemons { |nam } } fragment Card on Pokemon { id }",
+      "entries": [
+        "id",
+        "name",
+        "power",
+        "attacks",
+        "__typename",
+        "...Card"
+      ]
+    },
+    {
+      "query": "{ pokemons { ...Card |nam } } fragment Card on Pokemon { id } fragment Cost on Pokemon { power }",
+      "entries": [
+        "...Cost"
+      ]
+    }
+  ],
   "schema": "type Attack{name:String damage:Int}type Pokemon{id:ID!name:String!nickname:String@deprecated(reason:\"Use `name` instead\")level:Int@deprecated(reason:\"This field is replaced by `power`\")power:Int fleeRate:Float@deprecated(reason:\"No longer supported\")attacks:[Attack]}type Query{pokemon(id:ID!):Pokemon pokemons(limit:Int):[Pokemon]}",
   "queries": [
     "query Pok{pokemons{id nam}}",
