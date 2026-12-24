@@ -3219,6 +3219,37 @@ if TYPE_CHECKING:
         row.clear()
         self.assertEqual(self.worker.handle(request), expected)
 
+    def test_wire_reuses_schema_facts_only_within_one_reply(self) -> None:
+        self.source.write_text(
+            "from graphql_desk_generated.default import graphql\n"
+            "one = graphql('query One { disk }')\n"
+            "two = graphql('query Two { other: disk }')\n"
+        )
+        capture = self.capture()
+
+        def schema_rows(identifier: str) -> list[tuple[dict[str, object], ...]]:
+            reply = self.worker.handle(
+                {"op": "artifacts", **capture, "id": identifier, "schema_buffers": []}
+            )
+            (project,) = cast(list[dict[str, object]], reply["projects"])
+            rows = cast(list[dict[str, object]], project["provenance"])
+            return [
+                cast(tuple[dict[str, object], ...], row["schema_dependencies"])
+                for row in rows
+            ]
+
+        for wire in (False, True):
+            self.worker = EditorWorker(_wire=wire)
+            identifier = self.prepare(capture)
+            self.assertTrue(self.analyze(capture, identifier)["ok"])
+            first, second = schema_rows(identifier)
+            self.assertTrue(first)
+            self.assertEqual(first, second)
+            self.assertEqual(first[0] is second[0], wire)
+            expected = deepcopy(first)
+            first[0].clear()
+            self.assertEqual(schema_rows(identifier), [expected, expected])
+
     def test_provenance_preflight_counts_only_known_fingerprint_bytes(self) -> None:
         oversized = cast(
             Callable[[object], bool],
