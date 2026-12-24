@@ -71,7 +71,7 @@ an unlisted dependency to the npm lock or change its SPDX metadata.
 | jsonc-parser | 3.3.1 | MIT | [LICENSE.md](licenses/node-jsonc-parser-license.md.txt) |
 | minimatch | 11.0.10 | BlueOak-1.0.0 | [LICENSE.md](licenses/node-minimatch-license.md.txt) |
 | nullthrows | 1.1.1 | MIT | [LICENSE](licenses/node-nullthrows-license.txt) |
-| semver | 7.8.5 | ISC | [LICENSE](licenses/node-semver-license.txt) |
+| semver | 7.8.6 | ISC | [LICENSE](licenses/node-semver-license.txt) |
 | vscode-jsonrpc | 9.0.3 | MIT | [License.txt](licenses/node-vscode-jsonrpc-license.txt.txt), [thirdpartynotices.txt](licenses/node-vscode-jsonrpc-thirdpartynotices.txt.txt) |
 | vscode-languageclient | 10.1.2 | MIT | [License.txt](licenses/node-vscode-jsonrpc-license.txt.txt) |
 | vscode-languageserver | 10.1.2 | MIT | [License.txt](licenses/node-vscode-jsonrpc-license.txt.txt), [thirdpartynotices.txt](licenses/node-vscode-languageserver-thirdpartynotices.txt.txt) |
