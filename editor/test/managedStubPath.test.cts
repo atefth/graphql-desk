@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import os = require("node:os");
 import path = require("node:path");
 import stubPath = require("../src/managedStubPath");
-import extension = require("../src/extension");
+import extension = require("./legacyExtension.cjs");
 
 const { managedStateKeys, updateManagedState } = stubPath;
 const { drainPublications } = extension;

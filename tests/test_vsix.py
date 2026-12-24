@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.check_distributions import task_directory
-from scripts.check_vsix import INVENTORY, check_archive, stage_inputs
+from scripts.check_vsix import INVENTORY, check_archive, install_checker, stage_inputs
 
 
 class VsixTests(unittest.TestCase):
@@ -67,6 +67,31 @@ class VsixTests(unittest.TestCase):
 
     def verify(self) -> None:
         check_archive(self.archive, self.payload, self.readme)
+
+    def test_checker_uses_the_same_locked_wheels_online_and_offline(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        env = {"UV_CACHE_DIR": str(self.archive.parent)}
+        python = self.archive.parent / "test-python"
+        requirements: list[str] = []
+        for target in (None, python):
+            with task_directory(root) as task, patch("scripts.check_vsix._run") as run:
+                install_checker(root, task, env, target)
+                args = run.call_args_list[0].args
+                self.assertEqual("--offline" in args, target is not None)
+                self.assertEqual("--target" in args, target is None)
+                self.assertIn("--require-hashes", args)
+                if target:
+                    self.assertEqual(args[args.index("--python") + 1], str(target))
+                requirements.append((task / "checker-requirements.txt").read_text())
+        self.assertEqual(requirements[0], requirements[1])
+        self.assertRegex(
+            requirements[0], r"(?m)^pyright==1\.1\.414 --hash=sha256:[0-9a-f]{64}$"
+        )
+        self.assertRegex(
+            requirements[0], r"(?m)^nodeenv==[0-9.]+ --hash=sha256:[0-9a-f]{64}$"
+        )
+        with self.assertRaisesRegex(ValueError, "inside the repository"):
+            install_checker(root, self.archive.parent, {}, python)
 
     def test_verified_archive_matches_locked_payload(self) -> None:
         self.write_archive()

@@ -8,11 +8,17 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import zipfile
 from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
 from typing import Any
 from xml.etree import ElementTree
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 from scripts.check_distributions import (
     check_repository_path,
@@ -382,6 +388,51 @@ def _desktop_cli(
     )
 
 
+def install_checker(
+    root: Path, task: Path, env: dict[str, str], python: Path | None
+) -> None:
+    """Prime the locked checker online or install it in the offline test venv."""
+    check_repository_path(root, Path(env.get("UV_CACHE_DIR", "")))
+    packages = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))["package"]
+    lines: list[str] = []
+    for name in ("nodeenv", "pyright"):
+        (package,) = (item for item in packages if item["name"] == name)
+        (wheel,) = package["wheels"]
+        lines.append(f"{name}=={package['version']} --hash={wheel['hash']}\n")
+    requirements = task / "checker-requirements.txt"
+    _write(task, requirements.name, "".join(lines).encode())
+    target = (
+        ("--offline", "--python", str(python))
+        if python
+        else ("--python", sys.executable, "--target", str(task / "checker"))
+    )
+    _run(
+        "uv",
+        "pip",
+        "install",
+        *target,
+        "--require-hashes",
+        "--no-deps",
+        "--only-binary",
+        ":all:",
+        "-r",
+        str(requirements),
+        cwd=task,
+        env=env,
+    )
+    if python:
+        _run(
+            "uv",
+            "pip",
+            "check",
+            "--offline",
+            "--python",
+            str(python),
+            cwd=task,
+            env=env,
+        )
+
+
 def provision_pylance_tools(
     root: Path, node: str, desktop: Path, cache: Path, env: dict[str, str]
 ) -> None:
@@ -636,6 +687,7 @@ def main() -> None:
                 print(_run(npm, "audit", cwd=directory, env=env).strip(), flush=True)
         if args.provision_only:
             if args.pylance_extensions:
+                install_checker(root, task, env, None)
                 provision_pylance_tools(
                     root, node, args.code[0], args.pylance_extensions, env
                 )
@@ -679,6 +731,8 @@ def main() -> None:
             flush=True,
         )
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        if args.pylance_extensions and python:
+            install_checker(root, task, offline, python)
         for index, code in enumerate(args.code):
             if python is None:
                 version = install_vsix(
@@ -716,7 +770,10 @@ def main() -> None:
                     version = install_vsix(
                         cli, archive, case, case_env, pylance_tools=pylance_tools
                     )
-                    print(f"VS Code {version} checking installed Pylance", flush=True)
+                    print(
+                        f"VS Code {version} checking managed Pyright with Pylance",
+                        flush=True,
+                    )
                     check_activation(
                         root,
                         desktop,

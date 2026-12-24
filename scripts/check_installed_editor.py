@@ -315,6 +315,9 @@ def check_activation(
         "files.autoSave": "off",
     }
     if pylance_tools:
+        legacy = workspace / ".graphql-desk/live-typings/generations/g-legacy"
+        legacy.mkdir(parents=True)
+        (legacy / "neighbor.pyi").write_bytes(b"untouched: str\n")
         (workspace / "custom-stubs").mkdir()
         (workspace / "custom-stubs/neighbor.txt").write_bytes(b"preserve\n")
         (workspace / "pyrightconfig.json").write_bytes(
@@ -329,7 +332,6 @@ def check_activation(
         )
         settings.update(
             {
-                "graphqlDesk.managedPyright": False,
                 "python.defaultInterpreterPath": str(python),
                 "python.analysis.stubPath": "custom-stubs",
                 "python.analysis.typeCheckingMode": "strict",
@@ -434,26 +436,10 @@ def check_activation(
     ) or re.search(r"Creating shared storage database at (?!':memory:')", log):
         raise ValueError("Editor host opened persistent shared storage")
     after = _workspace_contents(workspace)
-    owned_config: set[Path] = (
-        {Path("pyrightconfig.json"), Path(".vscode/settings.json")}
-        if pylance_tools
-        else set()
-    )
-    if any(
-        after.get(path) != value
-        for path, value in before.items()
-        if path not in owned_config
-    ):
+    if any(after.get(path) != value for path, value in before.items()):
         raise ValueError("Editor host changed a fixture source file or setting")
-    for path in owned_config:
-        original = before[path]
-        restored = after.get(path)
-        if (
-            original is None
-            or restored is None
-            or json.loads(restored) != json.loads(original)
-        ):
-            raise ValueError("Installed Pylance did not restore its config settings")
+    if pylance_tools and after != before:
+        raise ValueError("Installed managed reader left workspace artifacts")
     if not trusted and after != before:
         raise ValueError("Restricted editor host created workspace files")
     if not trusted:

@@ -139,9 +139,9 @@ the [support contract](../contracts/support-performance-and-evidence.md).
 
 Those installation checks do not establish live feedback on every platform.
 For the default checker, follow the [managed Pyright setup](configuration-and-cli.md#managed-pyright-preview).
-If you previously used Pylance, see [upgrade and fallback guidance](configuration-and-cli.md#upgrading-from-pylance).
-The [Doctor replay](../implementation/doctor.md#reproduce-the-custom-stub-path-check)
-covers the legacy Pylance workflow.
+If you previously used Pylance, see [upgrade guidance](configuration-and-cli.md#upgrading-from-pylance).
+The old writer is retired. Turning off GraphQL Desk’s checker leaves GraphQL
+editing available without live Python feedback from GraphQL Desk.
 
 To opt into standalone `.graphql` files, [list them in the project configuration](configuration-and-cli.md#optional-standalone-graphql-documents).
 Persistent turbo caching remains unsupported. The

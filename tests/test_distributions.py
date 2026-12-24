@@ -5,6 +5,7 @@ import csv
 import hashlib
 import io
 import os
+import shutil
 import stat
 import subprocess
 import tarfile
@@ -18,6 +19,10 @@ from unittest.mock import patch
 from hatchling.utils.fs import locate_file
 
 from scripts import check_distributions as checker
+
+
+class SharingViolation(PermissionError):
+    winerror = 32
 
 
 class DistributionTests(unittest.TestCase):
@@ -426,6 +431,59 @@ only-include=["src/graphql_desk", "docs/release",
                 self.assertTrue(failure)
             assert work is not None
             self.assertFalse(work.exists())
+
+    def test_task_cleanup_retries_sharing_violation_after_partial_removal(self) -> None:
+        remove = shutil.rmtree
+        attempts = 0
+
+        def busy(path: Path) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                (path / "partial").unlink()
+                raise SharingViolation("log still open")
+            remove(path)
+
+        with patch("scripts.check_distributions.shutil.rmtree", busy):
+            with checker.task_directory(self.root) as work:
+                (work / "partial").touch()
+                (work / "Rename.log").touch()
+        self.assertEqual(attempts, 2)
+        self.assertFalse(work.exists())
+
+    def test_task_cleanup_keeps_persistent_errors_visible(self) -> None:
+        for error, attempts in ((SharingViolation(), 6), (PermissionError(), 1)):
+            with (
+                self.subTest(error=error),
+                patch("scripts.check_distributions.time.sleep") as delay,
+                patch(
+                    "scripts.check_distributions.shutil.rmtree", side_effect=error
+                ) as remove,
+                self.assertRaises(PermissionError),
+                checker.task_directory(self.root),
+            ):
+                pass
+            self.assertEqual(remove.call_count, attempts)
+            self.assertEqual(delay.call_count, attempts - 1)
+
+    def test_task_cleanup_checks_ownership_after_waiting(self) -> None:
+        def replace(_: float) -> None:
+            work.rename(self.root / "original")
+            work.mkdir()
+            (work / "user-file").touch()
+
+        with (
+            patch("scripts.check_distributions.time.sleep", replace),
+            patch(
+                "scripts.check_distributions.shutil.rmtree",
+                side_effect=SharingViolation(),
+            ) as remove,
+            self.assertRaisesRegex(ValueError, "changed; preserved"),
+            checker.task_directory(self.root) as work,
+        ):
+            pass
+        remove.assert_called_once_with(work)
+        self.assertTrue((work / "user-file").exists())
 
     def test_changed_task_identity_is_preserved_without_cleanup(self) -> None:
         with patch("scripts.check_distributions.shutil.rmtree") as remove:

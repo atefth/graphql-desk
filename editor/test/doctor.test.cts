@@ -70,6 +70,16 @@ test("managed Doctor needs current reader proof and the pinned package, independ
   assert.equal(result.checks.find(item => item.name === "active-checker")?.status, "unavailable");
 });
 
+test("disabled live typing never claims Pylance as a checker or reads previous output", async () => {
+  const f = fixture();
+  f.options.managedPyright = false;
+  f.options.verifyPublication = async () => assert.fail("disabled");
+  const report = await f.run();
+  assert.equal(report.exitCode, 1);
+  assert.match(report.checks.find(item => item.name === "live-bridge")!.message, /enable graphqlDesk.managedPyright/);
+  assert.equal(report.checks.find(item => item.name === "active-checker")?.status, "unavailable");
+});
+
 test("untrusted or removed workspaces perform no provider work", async () => {
   for (const untrusted of [true, false]) {
     const f = fixture();

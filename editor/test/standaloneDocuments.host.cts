@@ -19,6 +19,8 @@ export async function run() {
   const result = process.env.GRAPHQL_DESK_RESULT_PATH;
   assert.ok(workspace && path.isAbsolute(workspace));
   assert.ok(result && path.isAbsolute(result));
+  const settings = path.join(workspace, ".vscode", "settings.json");
+  const originalSettings = await fs.readFile(settings, "utf8");
   const raw = '# Café\r\nquery Viewer { user(id: "🐍") { selected: titl ...Card } }\r\n';
   const plainNestedConfig = '[tool.example]\nsetting = true\n';
   const files = {
@@ -116,10 +118,12 @@ export async function run() {
   value => /Query\.freshField: Boolean!/.test(value), "Opening raw GraphQL must discover its nested project without a Python source");
   assert.deepEqual(diagnostics(fresh.uri), []);
 
-  const pylance = await verifyTyping(workspace, document, raw);
+  const managedPyright = await verifyTyping(workspace, document, raw);
+  assert.equal(await fs.readFile(settings, "utf8"), originalSettings);
+  assert.equal(await fs.readFile(uri("pyrightconfig.json").fsPath, "utf8"), files["pyrightconfig.json"]);
   const observations = { outcome: "read-only-standaloneDocuments-observed", vscode: vscode.version, activatedFromGraphql: true,
     unknownField: true, exactRawRange: true, completion: true, crossFileDefinition: true, unsavedHover: true,
-    dirtyNestedOwnership: true, unlistedIgnored: true, nestedGraphqlFirst: true, pylance };
+    dirtyNestedOwnership: true, unlistedIgnored: true, nestedGraphqlFirst: true, managedPyright };
   await fs.writeFile(result, JSON.stringify(observations), "utf8");
   console.log(JSON.stringify(observations));
 }
@@ -154,46 +158,44 @@ async function verifyTyping(workspace: string, document: vscode.TextDocument, sa
   const consumer = path.join(workspace, "consumer.py");
   await fs.writeFile(consumer, consumerSource, { flag: "wx" });
   const python = await vscode.workspace.openTextDocument(vscode.Uri.file(consumer));
-  await vscode.window.showTextDocument(python);
+  await vscode.window.showTextDocument(python, { preview: false });
+  const version = python.version;
   const hoverText = async (line: number) =>
     (await vscode.commands.executeCommand<vscode.Hover[]>("vscode.executeHoverProvider", python.uri, new vscode.Position(line, 2)) ?? [])
       .flatMap(item => item.contents)
       .map(item => typeof item === "string" ? item : item.value)
       .join("\n");
-  const selectedType = async () => (await hoverText(8)).match(/selected:\s*([^\r\n`]+)/)?.[1].trim();
-  const siblingType = async () => (await hoverText(15)).match(/sibling:\s*([^\r\n`]+)/)?.[1].trim();
+  // Pylance may also return an Unknown hover for these private in-memory types.
+  const selectedType = async () => (await hoverText(8)).match(/selected:\s*(String \| None|None \| String|ID)\s*$/m)?.[1];
+  const siblingType = async () => (await hoverText(15)).match(/sibling:\s*(ID)\s*$/m)?.[1];
   const errors = () => vscode.languages.getDiagnostics(python.uri).filter(item =>
-    item.source === "Pylance" && item.severity === vscode.DiagnosticSeverity.Error);
+    item.source === "GraphQL Desk Pyright" && item.severity === vscode.DiagnosticSeverity.Error);
   const errorsOn = (line: number) => errors().filter(item => item.range.start.line === line);
   const diagnosticCode = ({ code }: vscode.Diagnostic) => typeof code === "object" ? code.value : code;
   const oneAssignmentError = (items: vscode.Diagnostic[]) => items.length === 1 && diagnosticCode(items[0]) === "reportAssignmentType";
   async function reportTypingState() {
-    const stubPath = vscode.workspace.getConfiguration("python", python.uri).get<string>("analysis.stubPath", "");
-    const generated = path.resolve(workspace, stubPath, "graphql_desk_generated");
-    const documentStub = await fs.readFile(path.join(generated, "documents", "default.pyi"), "utf8").catch(() => null);
-    console.error(`Standalone Pylance evidence: ${JSON.stringify({ stubPath, documentStub,
-      packageFiles: await fs.readdir(generated).catch(() => []), hover: await hoverText(8),
+    console.error(`Standalone managed Pyright evidence: ${JSON.stringify({ hover: await hoverText(8),
       diagnostics: vscode.languages.getDiagnostics(python.uri).map(({ source, code, message }) => ({ source, code, message })),
     })}`);
   }
   const before = await observe(selectedType, value => value === "String | None" || value === "None | String",
-    "Pylance must infer the nullable standalone operation result").catch(async error => {
+    "Managed Pyright must infer the nullable standalone operation result").catch(async error => {
     await reportTypingState();
     throw error;
   });
-  const [assignment] = await observe(() => errorsOn(9), oneAssignmentError, "Pylance must reject nullable result assignment to str");
+  const [assignment] = await observe(() => errorsOn(9), oneAssignmentError, "Managed Pyright must reject nullable result assignment to str");
   const code = diagnosticCode(assignment);
   assert.equal(code, "reportAssignmentType");
-  assert.equal(await observe(siblingType, value => value === "ID", "Pylance must infer the independently declared sibling"), "ID");
-  const [siblingError] = await observe(() => errorsOn(16), oneAssignmentError, "Pylance must reject sibling str as int");
+  assert.equal(await observe(siblingType, value => value === "ID", "Managed Pyright must infer the independently declared sibling"), "ID");
+  const [siblingError] = await observe(() => errorsOn(16), oneAssignmentError, "Managed Pyright must reject sibling str as int");
   assert.equal(diagnosticCode(siblingError), "reportAssignmentType");
 
   const editor = await vscode.window.showTextDocument(document);
   const title = document.getText().indexOf("selected: title") + "selected: ".length;
   assert.ok(title >= "selected: ".length);
   assert.equal(await editor.edit(edit => edit.replace(new vscode.Range(document.positionAt(title), document.positionAt(title + 5)), "id")), true);
-  const after = await observe(selectedType, value => value === "ID", "An unsaved standalone operation edit must update Pylance's Python result");
-  await observe(() => errorsOn(9), value => value.length === 0, "The precise non-null assignment must clear the old Pylance error");
+  const after = await observe(selectedType, value => value === "ID", "An unsaved standalone operation edit must update the managed Python result");
+  await observe(() => errorsOn(9), value => value.length === 0, "The precise non-null assignment must clear the old managed error");
   assert.deepEqual([...errorsOn(10), ...errorsOn(11)], [], "The precise Result and Variables aliases must both import");
 
   const brace = document.getText().lastIndexOf("}");
@@ -210,6 +212,7 @@ async function verifyTyping(workspace: string, document: vscode.TextDocument, sa
   await observe(() => [...errorsOn(10), ...errorsOn(11)], value => value.length === 0,
     "Repair must restore both named result and variable aliases");
   assert.equal(await fs.readFile(document.uri.fsPath, "utf8"), saved);
+  assert.equal(python.version, version);
   assert.equal(await fs.readFile(consumer, "utf8"), consumerSource);
   return { before, after, assignmentError: code, assignmentErrorCleared: true,
     invalidAliasesWithdrawn: true, siblingStaysPrecise: true, invalidAliasesRepaired: true };

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -362,12 +363,20 @@ def task_directory(
     try:
         yield path
     finally:
-        check_repository_path(root, path)
-        current = path.stat()
-        if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
-            raise ValueError(f"Distribution task changed; preserved: {path}")
-        # stdlib rmtree removes symlinks/junctions themselves, not their targets.
-        shutil.rmtree(path)
+        # Windows can keep a VS Code log open briefly after the host exits.
+        for attempt in range(6):
+            check_repository_path(root, path)
+            current = path.stat()
+            if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
+                raise ValueError(f"Distribution task changed; preserved: {path}")
+            try:
+                # rmtree removes symlinks and junctions without following them.
+                shutil.rmtree(path)
+                break
+            except OSError as error:
+                if getattr(error, "winerror", None) != 32 or attempt == 5:
+                    raise
+                time.sleep(0.1 * (attempt + 1))
 
 
 def run(*arguments: str, cwd: Path, environment: dict[str, str]) -> None:

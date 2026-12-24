@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import analysisWorker = require("../src/analysisWorker");
 import projectConfig = require("../src/projectPyrightConfig");
 import stubPath = require("../src/managedStubPath");
-import extensionApi = require("../src/extension");
+import extensionApi = require("./legacyExtension.cjs");
 import generations = require("../src/analysisGenerations");
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -1154,7 +1154,7 @@ function activateConfigExtension(t: test.TestContext, f: Fixture, state: State, 
   const Module = require("node:module") as {
     _load(this: unknown, request: string, parent?: { filename?: string }, isMain?: boolean): unknown;
   };
-  const filename = require.resolve("../src/extension");
+  const filename = require.resolve("./legacyExtension.cjs");
   const cached = require.cache[filename];
   delete require.cache[filename];
   const lines: string[] = [];
@@ -1186,11 +1186,11 @@ function activateConfigExtension(t: test.TestContext, f: Fixture, state: State, 
   const mocked = t.mock.method(Module, "_load", function(this: unknown, request: string, ...args: [parent?: { filename?: string }, isMain?: boolean]) {
     if (request === "vscode") return f.vscode;
     if (args[0]?.filename === filename) {
-      if (request === "./analysisController") return { createAnalysisController: () => controller };
-      if (request === "./languageFeatures") return { registerLanguageFeatures: provider };
-      if (request === "./highlighting") return { registerHighlighting: provider };
-      if (request === "./renameLanguageClient") return { createRenameLanguageClient: () => ({ start: async () => {}, stop: async () => {} }) };
-      if (request === "./analysisGenerations" && !realPublisher) return { createAnalysisGenerations: () => ({ current: () => [], publish: async () => false }) };
+      if (request === "../src/analysisController") return { createAnalysisController: () => controller };
+      if (request === "../src/languageFeatures") return { registerLanguageFeatures: provider };
+      if (request === "../src/highlighting") return { registerHighlighting: provider };
+      if (request === "../src/renameLanguageClient") return { createRenameLanguageClient: () => ({ start: async () => {}, stop: async () => {} }) };
+      if (request === "../src/analysisGenerations" && !realPublisher) return { createAnalysisGenerations: () => ({ current: () => [], publish: async () => false }) };
     }
     return load.call(this, request, ...args);
   });

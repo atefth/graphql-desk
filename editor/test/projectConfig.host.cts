@@ -161,7 +161,7 @@ async function runFixture() {
   const extension = vscode.extensions.getExtension("graphql-desk.graphql-desk-editor");
   assert.ok(extension);
   await extension.activate();
-  const entry = require.resolve("../src/extension");
+  const entry = require.resolve("./legacyExtension.cjs");
   const canonical = (file: string) => process.platform === "win32" ? file.toLowerCase() : file;
   const active = Object.values(require.cache).filter(module => module && canonical(module.filename) === canonical(entry));
   assert.equal(active.length, 1, "The fixture must instrument the active product module");
@@ -312,7 +312,7 @@ async function runFixture() {
     /Never|NoReturn|Unknown|object/.test(value.text ?? ""), "Failed analysis leaves unavailable typing selected before deactivation");
   const dirtySchema = schemaDocument.getText();
   assert.equal(schemaDocument.isDirty, true);
-  await require("../src/extension").deactivate();
+  await require("./legacyExtension.cjs").deactivate();
   await until(async () => config(), value => value.stubPath === "custom-stubs" && value.extraPaths?.join("\0") === "vendor",
     "Deactivation restores the user's project config");
   await until(pythonStubPath, value => value === "python-custom-stubs", "Deactivation restores the user's Pylance setting");

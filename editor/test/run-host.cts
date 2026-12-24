@@ -233,7 +233,7 @@ async function runHost(version: string, suite: string, factorySuite: boolean, te
   const profileSettings = path.join(profile, "User");
   await fs.mkdir(profileSettings, { recursive: true });
   await fs.writeFile(path.join(profileSettings, "settings.json"), JSON.stringify({
-    ...(suite === "managedFeedback" ? {} : { "graphqlDesk.managedPyright": false }),
+    ...(["managedFeedback", "standaloneDocuments"].includes(suite) ? {} : { "graphqlDesk.managedPyright": false }),
     "extensions.autoUpdate": "off",
     "extensions.autoCheckUpdates": false,
     "telemetry.telemetryLevel": "off",
@@ -529,6 +529,19 @@ async function runHost(version: string, suite: string, factorySuite: boolean, te
     }
   }
   let developmentPath = path.resolve(__dirname, "..");
+  if (factorySuite) {
+    // Keep the retired producer in an isolated component fixture. It is not
+    // distributed and cannot be selected by an installed extension setting.
+    console.log("Historical Pylance component regression (not a product live typing test):", suite);
+    const manifest = JSON.parse(await fs.readFile(path.join(developmentPath, "package.json"), "utf8"));
+    developmentPath = path.join(temporary, "legacy-component");
+    await fs.mkdir(developmentPath);
+    await fs.writeFile(path.join(developmentPath, "package.json"), JSON.stringify({ ...manifest, main: "./index.cjs" }));
+    // Resolve from the host entry so Windows uses the same drive case and
+    // module cache as the observers loaded by VS Code.
+    const entry = path.relative(developmentPath, require.resolve("./legacyExtension.cjs"));
+    await fs.writeFile(path.join(developmentPath, "index.cjs"), 'module.exports = require(' + JSON.stringify(entry) + ');');
+  }
   if (suite === "ownedAnalysis") {
     // The component fixture owns the entire stub directory.
     developmentPath = path.join(temporary, "owned-analysis-component");
@@ -671,6 +684,11 @@ async function runHost(version: string, suite: string, factorySuite: boolean, te
     assert.equal(await fs.readFile(path.join(workspace, ".graphql-desk", "keep.txt"), "utf8"), "mine");
     assert.equal(JSON.parse(await fs.readFile(path.join(workspace, ".vscode/settings.json"), "utf8"))["python.analysis.stubPath"], "custom");
     return;
+  }
+  if (suite === "standaloneDocuments") {
+    await assert.rejects(fs.stat(path.join(workspace, ".graphql-desk", "reader-managed")), { code: "ENOENT" });
+    const settings = JSON.parse(await fs.readFile(path.join(workspace, ".vscode/settings.json"), "utf8"));
+    assert.equal(settings["python.analysis.stubPath"], undefined);
   }
   if (observed.lifecycle) observed.lifecycle.freshWorkspaceUserDataAndExtensions = true;
   else observed.isolatedHostDirectoriesFresh = true;
