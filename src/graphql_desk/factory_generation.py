@@ -1041,6 +1041,29 @@ def _factory_symbols(
     )
 
 
+def _check_selection(document: IndexedDocument, identity: DocumentIdentity) -> None:
+    call = document.call
+    selected = document.selected_operation
+    primary = document.primary_fragment
+    if primary is not None:
+        if (
+            primary.kind != "fragment"
+            or primary.name is None
+            or primary not in document.definitions
+            or primary.document != identity
+            or selected is not None
+            or call.operation is not None
+        ):
+            raise ValueError("Indexed primary fragment identity differs")
+    elif (
+        selected is None
+        or selected.kind == "fragment"
+        or selected not in document.definitions
+        or selected.document != identity
+    ):
+        raise ValueError("Indexed selected operation identity differs")
+
+
 def _generate_factory_artifacts(
     context: SchemaContext,
     index: FragmentIndex,
@@ -1059,6 +1082,7 @@ def _generate_factory_artifacts(
     _editor_validations: EditorValidations | None = None,
     _editor_cache: tuple[EditorSchemaCache, EditorSchemaCache] | None = None,
     _symbols: tuple[TypeSymbolResolution, ...] | None = None,
+    _retry_errors: dict[DocumentIdentity, tuple[GraphDiagnostic, ...]] | None = None,
 ) -> _SchemaArtifacts:
     """Generate one schema's retained runtime/stub files without writing them.
 
@@ -1144,6 +1168,46 @@ def _generate_factory_artifacts(
             carriers[identity] = value
         return value
 
+    cache_key = project_id, context.schema_name
+    render_inputs = None
+    deferred: set[DocumentIdentity] = set()
+    failures = {} if _retry_errors is None else _retry_errors
+
+    def finish(part: _SchemaArtifacts) -> _SchemaArtifacts:
+        if (
+            _editor_cache is not None
+            and render_inputs is not None
+            and not part.artifacts.diagnostics
+        ):
+            _editor_cache[1].remember(cache_key, context, render_inputs, part)
+        return part
+
+    def retry_layout(share_leaves: bool, packed: frozenset[str]) -> _SchemaArtifacts:
+        # Cache the chosen layout under the original request, even if a
+        # second fallback is needed to fit the editor limits.
+        assert editor_asts is not None
+        files.clear()
+        return finish(
+            _generate_factory_artifacts(
+                context,
+                index,
+                modules=modules,
+                project_id=project_id,
+                generated_package=generated_package,
+                scalars=scalars,
+                enums=enums,
+                client_directives=client_directives,
+                disable_masking=disable_masking,
+                editor_stub_bytes=editor_stub_bytes,
+                editor_asts=EditorAstStubs(editor_asts.max_bytes),
+                _share_editor_leaves=share_leaves,
+                _companion_sources=packed,
+                _editor_validations=_editor_validations,
+                _symbols=_symbols,
+                _retry_errors=failures,
+            )
+        )
+
     try:
         schema_text = render_schema_types(context.schema, scalars=scalars, enums=enums)
         mappings = _mapping_symbols(scalars, enums)
@@ -1178,7 +1242,6 @@ def _generate_factory_artifacts(
             _editor_validations=_editor_validations,
         )
         rejected: set[DocumentIdentity] = set()
-        cache_key = project_id, context.schema_name
         cached = _editor_cache[0].parts.get(cache_key) if _editor_cache else None
         preflights = (
             cached[1].unchanged_preflights(snapshots, annotation_symbols)
@@ -1228,34 +1291,31 @@ def _generate_factory_artifacts(
                         _precision_diagnostics(document, snapshot, annotation_symbols)
                     )
             identity = DocumentIdentity(call.module, call.range)
+            _check_selection(document, identity)
             selected = document.selected_operation
-            primary = document.primary_fragment
-            if primary is not None:
-                if (
-                    primary.kind != "fragment"
-                    or primary.name is None
-                    or primary not in document.definitions
-                    or primary.document != identity
-                    or selected is not None
-                    or call.operation is not None
-                ):
-                    raise ValueError("Indexed primary fragment identity differs")
-            elif (
-                selected is None
-                or selected.kind == "fragment"
-                or selected not in document.definitions
-                or selected.document != identity
+            # A compact operation's only local definition is the exact runtime
+            # parse. Validate it as we render, without retaining its token stream.
+            if (
+                _retry_errors is None
+                and cached is None
+                and editor_asts is not None
+                and _editor_validations is not None
+                and _editor_validations.indexed(document)
+                and selected is not None
+                and selected.printed == call.source
+                and not _editor_validations.covers(document, context, client_directives)
             ):
-                raise ValueError("Indexed selected operation identity differs")
-            errors = validate_originals(document)
+                deferred.add(identity)
+                continue
+            errors = failures.get(identity) or validate_originals(document)
             if errors:
+                failures[identity] = errors
                 rejected.add(identity)
                 diagnostics.extend(errors)
         # Only reuse rendering after checking the new capture, before assembly.
         previous_renders: tuple[_DocumentRender, ...] = ()
         previous_documents: tuple[IndexedDocument, ...] = ()
         renders: list[_DocumentRender] = []
-        render_inputs = None
         if _editor_cache is not None and editor_asts is not None and not diagnostics:
             render_inputs = _RenderInputs(
                 tuple(documents),
@@ -1291,42 +1351,6 @@ def _generate_factory_artifacts(
                 previous_documents = cached[1].documents
                 previous_renders = cached[2].renders
                 editor_asts.reuse_from(row.ast for row in previous_renders)
-
-        def finish(part: _SchemaArtifacts) -> _SchemaArtifacts:
-            if (
-                _editor_cache is not None
-                and render_inputs is not None
-                and not part.artifacts.diagnostics
-            ):
-                _editor_cache[1].remember(cache_key, context, render_inputs, part)
-            return part
-
-        def retry_layout(
-            share_leaves: bool, packed: frozenset[str]
-        ) -> _SchemaArtifacts:
-            # Cache the chosen layout under the original request, even if a
-            # second fallback is needed to fit the editor limits.
-            assert editor_asts is not None
-            files.clear()
-            return finish(
-                _generate_factory_artifacts(
-                    context,
-                    index,
-                    modules=modules,
-                    project_id=project_id,
-                    generated_package=generated_package,
-                    scalars=scalars,
-                    enums=enums,
-                    client_directives=client_directives,
-                    disable_masking=disable_masking,
-                    editor_stub_bytes=editor_stub_bytes,
-                    editor_asts=EditorAstStubs(editor_asts.max_bytes),
-                    _share_editor_leaves=share_leaves,
-                    _companion_sources=packed,
-                    _editor_validations=_editor_validations,
-                    _symbols=_symbols,
-                )
-            )
 
         representatives = {identity: identity for identity in owners}
         # Coalesced fragment views also make their consumers indistinguishable.
@@ -1443,6 +1467,15 @@ def _generate_factory_artifacts(
             else:
                 runtime = carrier(document)
                 operation_name = runtime.operation_name
+                if identity in deferred:
+                    deferred.remove(identity)
+                    operation = runtime.ast.definitions[0]
+                    assert isinstance(operation, OperationDefinitionNode)
+                    errors = validate_originals(document, _operation=operation)
+                    if errors:
+                        failures[identity] = errors
+                        # Recompute rejected owners and diagnostic order eagerly.
+                        return retry_layout(_share_editor_leaves, _companion_sources)
                 if (
                     document.selected_operation is not None
                     and operation_name != document.selected_operation.name
@@ -2084,6 +2117,9 @@ def _generate_factory_artifacts(
             put(exports_path + ".py", runtime_text)
             put(exports_path + ".pyi", stub_text)
     except (ValueError, RecursionError, KeyError) as error:
+        if deferred:
+            # Even an earlier rendering error must preserve later diagnostics.
+            return retry_layout(_share_editor_leaves, _companion_sources)
         if documents:
             assert error_call is not None
             call = error_call

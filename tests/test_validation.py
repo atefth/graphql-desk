@@ -3,7 +3,7 @@
 import unittest
 from unittest.mock import patch
 
-from graphql import FieldNode, Source, build_schema, parse
+from graphql import FieldNode, Source, build_schema, parse, validate
 
 from graphql_desk.validation import validate_document
 
@@ -47,6 +47,34 @@ class ValidationTests(unittest.TestCase):
                 self.assertEqual(
                     validate_document(schema, document, _editor=True), expected
                 )
+
+    def test_editor_rule_skips_are_local_to_each_rule_and_subtree(self) -> None:
+        schema = build_schema(
+            "input Filter { ids: [ID!]! } type Query { find(filter: Filter!): String }"
+        )
+        field = "find(filter: {ids: [$id]})"
+        for body, valid in (
+            (f"{field} @local @include(if: true)", True),
+            ("find(filter: {ids: [$id], ids: [1]})", False),
+            (f"{field} @include(if: true) @include(if: true)", False),
+            (f"{field} other: find(filter: {{ids: [false]}})", False),
+            (f"{field} other: find", False),
+            (f"{field} other: find(filter: {{ids: [$unknown]}})", False),
+        ):
+            with self.subTest(body=body):
+                document = parse(f"query Q($id: ID!) {{ {body} }}")
+                expected = validate_document(
+                    schema, document, client_directives=("local",)
+                )
+                self.assertEqual(not expected, valid)
+                with patch(
+                    "graphql_desk.validation.validate", wraps=validate
+                ) as fallback:
+                    actual = validate_document(
+                        schema, document, client_directives=("local",), _editor=True
+                    )
+                self.assertEqual(actual, expected)
+                self.assertEqual(fallback.call_count, int(not valid))
 
     def test_client_names_only_suppress_unknown_directive_errors(self) -> None:
         schema = build_schema("type Query { value: String }")

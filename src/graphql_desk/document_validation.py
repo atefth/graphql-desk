@@ -142,14 +142,21 @@ class RegisteredDocumentValidator:
 
     _context: SchemaContext
     _client_directives: tuple[str, ...]
-    _validate: Callable[[IndexedDocument], tuple[GraphDiagnostic, ...]]
+    _validate: Callable[
+        [IndexedDocument, OperationDefinitionNode | None], tuple[GraphDiagnostic, ...]
+    ]
     _valid: dict[int, IndexedDocument] = field(
         default_factory=dict[int, IndexedDocument], init=False, repr=False
     )
 
-    def __call__(self, document: IndexedDocument) -> tuple[GraphDiagnostic, ...]:
+    def __call__(
+        self,
+        document: IndexedDocument,
+        *,
+        _operation: OperationDefinitionNode | None = None,
+    ) -> tuple[GraphDiagnostic, ...]:
         self._valid.pop(id(document), None)
-        errors = self._validate(document)
+        errors = self._validate(document, _operation)
         if not errors:
             self._valid[id(document)] = document
         return errors
@@ -204,15 +211,37 @@ def registered_document_validator(
             retained[identity] = owner, original
         return original
 
-    def validate(document: IndexedDocument) -> tuple[GraphDiagnostic, ...]:
+    def validate(
+        document: IndexedDocument, operation: OperationDefinitionNode | None
+    ) -> tuple[GraphDiagnostic, ...]:
         reuse = None if include_deprecations else _editor_validations
         if reuse is not None and reuse.covers(document, context, client_directives):
             return ()
+
+        def original(
+            identity: DocumentIdentity, owner: IndexedDocument
+        ) -> _OriginalOwner:
+            if operation is not None and owner is document:
+                fact = document.selected_operation
+                if (
+                    reuse is None
+                    or not reuse.indexed(owner)
+                    or fact is None
+                    or operation.loc is None
+                    or operation.loc.source.body != fact.printed
+                    or fact.printed != owner.call.source
+                    or fact.kind != operation.operation.value
+                    or fact.name != (operation.name.value if operation.name else None)
+                ):
+                    raise ValueError("Mismatched editor operation")
+                return {fact: operation}, operation.loc.source, source_map(owner.call)
+            return original_owner(identity, owner)
+
         diagnostics = _validate_registered_document(
             context,
             document,
             owners=owners,
-            original_owner=original_owner,
+            original_owner=original if operation is not None else original_owner,
             client_directives=client_directives,
             include_deprecations=include_deprecations,
             editor=reuse is not None,

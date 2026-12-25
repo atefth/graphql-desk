@@ -690,6 +690,80 @@ if TYPE_CHECKING:
         self.assertEqual(index.diagnostics, ())
         return config, contexts, modules, index
 
+    def test_cold_editor_validates_runtime_operations_and_replays_errors(self) -> None:
+        config, contexts, _, _ = self.multi_schema()
+        for field, collision in (
+            ("value", False),
+            ("missing", False),
+            ("missing", True),
+        ):
+            with self.subTest(field=field, collision=collision):
+                host = ModuleSnapshot(
+                    "p",
+                    "host",
+                    "file:///host.py",
+                    1,
+                    "from generated.alpha import graphql\n"
+                    'card = graphql("fragment Card on Item @_unmask { id }")\n'
+                    'first = graphql("query One { item { ...Card } }", (card,))\n'
+                    f'second = graphql("query Two {{ item {{ {field} }} }}")\n'
+                    'third = graphql("query Three { item { id } }")\n',
+                )
+                if collision:
+                    host = replace(
+                        host,
+                        source=host.source.replace("first =", "get_book =")
+                        .replace("second =", "GetBook =")
+                        .replace("Two { item { missing", "Two { item { id")
+                        .replace("Three { item { id", "Three { item { missing"),
+                    )
+                resolved = resolve_project(
+                    (host,), bindings=(project_bindings(config, project_id="p"),)
+                )
+
+                def generate(compact: bool) -> FactoryArtifacts:
+                    index = index_fragments(
+                        resolved,
+                        schemas={("p", item.schema_name): item for item in contexts},
+                        _compact_operations=compact,
+                    )
+                    self.assertEqual(len(index.documents), 4)
+                    checks = EditorValidations()
+                    checks.retain(index)
+                    return generate_project_factory_artifacts(
+                        config,
+                        contexts,
+                        index,
+                        modules=(host,),
+                        project_id="p",
+                        editor_stub_bytes=1024**2,
+                        editor_ast_module_bytes=1024**2,
+                        _editor_cache=(EditorSchemaCache(), EditorSchemaCache()),
+                        _editor_validations=checks if compact else None,
+                    )
+
+                expected = generate(False)
+                with patch(
+                    "graphql_desk.document_validation.parse", wraps=parse
+                ) as parsed:
+                    actual = generate(True)
+                self.assertEqual(actual, expected)
+                if collision:
+                    self.assertEqual(
+                        [error.code for error in actual.diagnostics],
+                        ["graphql-validation", "factory-generation"],
+                    )
+                    continue
+                self.assertTrue(actual.files)
+                if field == "value":
+                    self.assertFalse(actual.diagnostics)
+                    # Only the original masked fragment needs a separate parse.
+                    self.assertEqual(parsed.call_count, 1)
+                else:
+                    self.assertIn(
+                        "graphql-validation", {item.code for item in actual.diagnostics}
+                    )
+
     def test_editor_reuses_preflight_only_for_unchanged_sources(self) -> None:
         config, contexts, modules, index = self.multi_schema()
         validations = EditorValidations()
